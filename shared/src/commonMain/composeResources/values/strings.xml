@@ -5845,6 +5845,21 @@
     <string name="chip_content_description">%1$s, chip</string>
     <string name="global_lyrics_offset">Global lyrics offset</string>
     <string name="global_lyrics_offset_description">This offset applies to all songs in addition to each song's adjustment. Positive values show lyrics earlier. Negative values show them later.</string>
+    <string name="tempo_pitch_modes">Modes</string>
+    <string name="tempo_pitch_mode_slowed_reverb">Slowed + Reverb</string>
+    <string name="tempo_pitch_mode_chopped_screwed">Chopped &amp; Screwed</string>
+    <!-- Translators: Label for the reverb wet level in the playback effects. -->
+    <string name="playback_effect_reverb">Reverb</string>
+    <!-- Translators: Percent value for the playback effect levels. %1$d is the percentage; %2$s is the percent symbol. -->
+    <string name="playback_effect_reverb_value">%1$d%2$s</string>
+    <!-- Translators: Label for the reverb room size in the playback effects. -->
+    <string name="playback_effect_room">Room</string>
+    <!-- Translators: Label for the lowpass darkness in the playback effects. -->
+    <string name="playback_effect_darkness">Darkness</string>
+    <!-- Translators: Percent value for the playback effect darkness. %1$d is the percentage; %2$s is the percent symbol. -->
+    <string name="playback_effect_darkness_value">%1$d%2$s</string>
+    <string name="playback_effect_chopped_repeat">Chopped repeat</string>
+    <string name="playback_effect_chopped_repeat_hint">Repeat short slices at intervals</string>
     <string name="tempo_pitch_presets">Saved presets</string>
     <string name="tempo_pitch_save_preset">Save preset</string>
     <string name="tempo_pitch_preset_name">Preset name</string>

@@ -200,6 +200,7 @@ internal class MobilePlayerPlatform(
                                 onPitchChange = if (playbackState.isPitchProcessingAvailable) controller::setPlaybackPitch else null,
                                 speedEnabled = !inRoom,
                                 varispeed = Settings.shared.varispeed,
+                                effectsEnabled = playbackState.isAudioProcessingAvailable,
                                 onDone = onBack,
                             )
                         }
@@ -228,6 +229,7 @@ internal class MobilePlayerPlatform(
                             onPitchChange = if (playbackState.isPitchProcessingAvailable) controller::setPlaybackPitch else null,
                             speedEnabled = !inRoom,
                             varispeed = Settings.shared.varispeed,
+                            effectsEnabled = playbackState.isAudioProcessingAvailable,
                             onDone = {
                                 showTempoPitch = false
                                 onDismiss()

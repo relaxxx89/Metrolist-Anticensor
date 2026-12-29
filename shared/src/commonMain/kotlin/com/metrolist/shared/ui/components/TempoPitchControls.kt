@@ -22,6 +22,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -47,10 +48,19 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.metrolist.shared.equalizer.PlaybackEffectConfig
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.cancel
 import com.metrolist.shared.generated.resources.delete
 import com.metrolist.shared.generated.resources.done
+import com.metrolist.shared.generated.resources.percent_symbol
+import com.metrolist.shared.generated.resources.playback_effect_chopped_repeat
+import com.metrolist.shared.generated.resources.playback_effect_chopped_repeat_hint
+import com.metrolist.shared.generated.resources.playback_effect_darkness
+import com.metrolist.shared.generated.resources.playback_effect_darkness_value
+import com.metrolist.shared.generated.resources.playback_effect_reverb
+import com.metrolist.shared.generated.resources.playback_effect_reverb_value
+import com.metrolist.shared.generated.resources.playback_effect_room
 import com.metrolist.shared.generated.resources.playback_pitch
 import com.metrolist.shared.generated.resources.playback_speed
 import com.metrolist.shared.generated.resources.playback_speed_value
@@ -60,6 +70,9 @@ import com.metrolist.shared.generated.resources.tempo_pitch_decrease
 import com.metrolist.shared.generated.resources.tempo_pitch_delete_preset
 import com.metrolist.shared.generated.resources.tempo_pitch_increase
 import com.metrolist.shared.generated.resources.tempo_pitch_input_range
+import com.metrolist.shared.generated.resources.tempo_pitch_mode_chopped_screwed
+import com.metrolist.shared.generated.resources.tempo_pitch_mode_slowed_reverb
+import com.metrolist.shared.generated.resources.tempo_pitch_modes
 import com.metrolist.shared.generated.resources.tempo_pitch_preset_name
 import com.metrolist.shared.generated.resources.tempo_pitch_presets
 import com.metrolist.shared.generated.resources.tempo_pitch_save_preset
@@ -77,7 +90,46 @@ import com.metrolist.shared.utils.playbackPitchToSemitones
 import com.metrolist.shared.utils.semitonesToPlaybackPitch
 import com.metrolist.shared.utils.stepTempoPitchValue
 import org.jetbrains.compose.resources.stringResource
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
+
+private const val SLOWED_REVERB_SPEED = 0.82f
+private const val CHOPPED_SCREWED_SPEED = 0.62f
+private const val REVERB_WET_MAX_PERCENT = 60f
+private const val DARKNESS_MAX_HZ = 16000f
+private const val DARKNESS_MIN_HZ = 800f
+private val slowedReverbPitch = semitonesToPlaybackPitch(-2.5f)
+private val choppedScrewedPitch = semitonesToPlaybackPitch(-4f)
+private val slowedReverbEffects =
+    PlaybackEffectConfig(
+        reverbWet = 0.32f,
+        reverbRoom = 0.85f,
+        lowpassHz = 7000f,
+    )
+private val choppedScrewedEffects =
+    PlaybackEffectConfig(
+        reverbWet = 0.14f,
+        reverbRoom = 0.6f,
+        lowpassHz = 3000f,
+        chopEnabled = true,
+        chopIntervalMs = 3500,
+        chopSliceMs = 110,
+    )
+
+private fun darknessToLowpassHz(percent: Float): Float {
+    if (percent < 1f) return 0f
+    val ratio = (percent / 100f).coerceIn(0f, 1f)
+    return exp(ln(DARKNESS_MAX_HZ) + ratio * (ln(DARKNESS_MIN_HZ) - ln(DARKNESS_MAX_HZ)))
+}
+
+private fun lowpassHzToDarkness(hz: Float): Int {
+    if (!hz.isFinite() || hz <= 0f || hz >= DARKNESS_MAX_HZ) return 0
+    val ratio =
+        (ln(hz) - ln(DARKNESS_MAX_HZ)) /
+            (ln(DARKNESS_MIN_HZ) - ln(DARKNESS_MAX_HZ))
+    return (ratio * 100f).roundToInt().coerceIn(1, 100)
+}
 
 @Composable
 fun TempoPitchControls(
@@ -87,6 +139,7 @@ fun TempoPitchControls(
     onPitchChange: ((Float) -> Unit)?,
     speedEnabled: Boolean = true,
     varispeed: Boolean = false,
+    effectsEnabled: Boolean = true,
     onDone: () -> Unit,
 ) {
     val speedLabel = stringResource(Res.string.playback_speed)
@@ -102,6 +155,8 @@ fun TempoPitchControls(
         if (linkPitchToSpeed) onPitchChange(currentSpeed)
     }
     val presets = Settings.shared.tempoPitchPresets
+    val effectConfig = Settings.shared.playbackEffectConfig
+    val canApplyMode = speedEnabled && !varispeed && onPitchChange != null
     var savingPreset by rememberSaveable { mutableStateOf(false) }
     val presetName = rememberTextFieldState()
     var deletingPresetId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -120,7 +175,12 @@ fun TempoPitchControls(
                 TextButton(
                     enabled = presetName.text.isNotBlank(),
                     onClick = {
-                        Settings.shared.saveTempoPitchPreset(presetName.text.toString(), speed, pitch)
+                        Settings.shared.saveTempoPitchPreset(
+                            presetName.text.toString(),
+                            speed,
+                            pitch,
+                            Settings.shared.playbackEffectConfig,
+                        )
                         savingPreset = false
                     },
                     shapes = ButtonDefaults.shapes(),
@@ -173,16 +233,123 @@ fun TempoPitchControls(
                 onValueChange = { onPitchChange(semitonesToPlaybackPitch(it)) },
             )
         }
+        Spacer(Modifier.height(16.dp))
+        PlaybackEffectSlider(
+            label = stringResource(Res.string.playback_effect_reverb),
+            valueText =
+                stringResource(
+                    Res.string.playback_effect_reverb_value,
+                    (effectConfig.reverbWet * 100f).roundToInt().coerceIn(0, REVERB_WET_MAX_PERCENT.toInt()),
+                    stringResource(Res.string.percent_symbol),
+                ),
+            value = (effectConfig.reverbWet * 100f).coerceIn(0f, REVERB_WET_MAX_PERCENT),
+            range = 0f..REVERB_WET_MAX_PERCENT,
+            steps = 59,
+            enabled = effectsEnabled,
+            onValueChange = { percent ->
+                Settings.shared.applyPlaybackEffectConfig(
+                    Settings.shared.playbackEffectConfig.copy(reverbWet = percent / 100f),
+                )
+            },
+        )
+        Spacer(Modifier.height(12.dp))
+        PlaybackEffectSlider(
+            label = stringResource(Res.string.playback_effect_room),
+            valueText =
+                stringResource(
+                    Res.string.playback_effect_reverb_value,
+                    (effectConfig.reverbRoom * 100f).roundToInt().coerceIn(0, 100),
+                    stringResource(Res.string.percent_symbol),
+                ),
+            value = (effectConfig.reverbRoom * 100f).coerceIn(0f, 100f),
+            range = 0f..100f,
+            steps = 99,
+            enabled = effectsEnabled,
+            onValueChange = { percent ->
+                Settings.shared.applyPlaybackEffectConfig(
+                    Settings.shared.playbackEffectConfig.copy(reverbRoom = percent / 100f),
+                )
+            },
+        )
+        Spacer(Modifier.height(12.dp))
+        PlaybackEffectSlider(
+            label = stringResource(Res.string.playback_effect_darkness),
+            valueText =
+                stringResource(
+                    Res.string.playback_effect_darkness_value,
+                    lowpassHzToDarkness(effectConfig.lowpassHz),
+                    stringResource(Res.string.percent_symbol),
+                ),
+            value = lowpassHzToDarkness(effectConfig.lowpassHz).toFloat(),
+            range = 0f..100f,
+            steps = 99,
+            enabled = effectsEnabled,
+            onValueChange = { percent ->
+                Settings.shared.applyPlaybackEffectConfig(
+                    Settings.shared.playbackEffectConfig.copy(lowpassHz = darknessToLowpassHz(percent)),
+                )
+            },
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(Res.string.playback_effect_chopped_repeat))
+                Text(
+                    stringResource(Res.string.playback_effect_chopped_repeat_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            ExpressiveSwitch(
+                checked = effectConfig.chopEnabled,
+                onCheckedChange = { enabled ->
+                    Settings.shared.applyPlaybackEffectConfig(
+                        Settings.shared.playbackEffectConfig.copy(chopEnabled = enabled),
+                    )
+                },
+                enabled = effectsEnabled,
+            )
+        }
         TextButton(modifier = Modifier.navigationPopupSource(), onClick = {
             presetName.setTextAndPlaceCursorAtEnd("")
             savingPreset = true
         }, shapes = ButtonDefaults.shapes()) { Text(stringResource(Res.string.tempo_pitch_save_preset)) }
+        Text(stringResource(Res.string.tempo_pitch_modes))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = {
+                    onSpeedChange(SLOWED_REVERB_SPEED)
+                    onPitchChange?.invoke(slowedReverbPitch)
+                    Settings.shared.applyPlaybackEffectConfig(slowedReverbEffects)
+                },
+                enabled = canApplyMode,
+                modifier = Modifier.weight(1f),
+                shapes = ButtonDefaults.shapes(),
+            ) { Text(stringResource(Res.string.tempo_pitch_mode_slowed_reverb)) }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = {
+                    onSpeedChange(CHOPPED_SCREWED_SPEED)
+                    onPitchChange?.invoke(choppedScrewedPitch)
+                    Settings.shared.applyPlaybackEffectConfig(choppedScrewedEffects)
+                },
+                enabled = canApplyMode,
+                modifier = Modifier.weight(1f),
+                shapes = ButtonDefaults.shapes(),
+            ) { Text(stringResource(Res.string.tempo_pitch_mode_chopped_screwed)) }
+        }
         if (presets.isNotEmpty()) {
             Text(stringResource(Res.string.tempo_pitch_presets))
             presets.forEach { preset ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
-                        onClick = { preset.apply(speedEnabled, varispeed, onSpeedChange, onPitchChange) },
+                        onClick = {
+                            preset.apply(speedEnabled, varispeed, onSpeedChange, onPitchChange) {
+                                Settings.shared.applyPlaybackEffectConfig(it)
+                            }
+                        },
                         enabled = preset.canApply(speedEnabled, varispeed, onPitchChange != null),
                         modifier = Modifier.weight(1f),
                         shapes = ButtonDefaults.shapes(),
@@ -203,12 +370,41 @@ fun TempoPitchControls(
                 onClick = {
                     if (speedEnabled) applySpeed(1f)
                     if (!varispeed) onPitchChange?.invoke(1f)
+                    Settings.shared.applyPlaybackEffectConfig(PlaybackEffectConfig.IDENTITY)
                 },
                 shapes = ButtonDefaults.shapes(),
             ) { Text(stringResource(Res.string.reset)) }
             Spacer(Modifier.width(8.dp))
             Button(onClick = onDone, shapes = ButtonDefaults.shapes()) { Text(stringResource(Res.string.done)) }
         }
+    }
+}
+
+@Composable
+private fun PlaybackEffectSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    enabled: Boolean = true,
+    onValueChange: (Float) -> Unit,
+) {
+    val sliderState = rememberSliderState(value = value.coerceIn(range), trackRange = range, steps = steps)
+    sliderState.shouldAutoSnap = false
+    sliderState.value = value.coerceIn(range)
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(label)
+            Spacer(Modifier.weight(1f))
+            Text(valueText)
+        }
+        Slider(
+            state = sliderState,
+            onValueChange = onValueChange,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+        )
     }
 }
 

@@ -7,6 +7,7 @@ import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.equalizer.MAX_AUDIO_BOOST_DB
 import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
+import com.metrolist.shared.equalizer.PlaybackEffectProcessor
 import com.metrolist.shared.playback.automix.AUTOMIX_HANDOFF_TOLERANCE_MS
 import com.metrolist.shared.playback.automix.AutomixSplicer
 import com.metrolist.shared.playback.automix.AutomixTransition
@@ -158,6 +159,7 @@ class AudioRenderer internal constructor(
     private var closed = false
     private var tempoProcessor: AudioTempoProcessor? = null
     private val equalizer = ParametricEqualizer(sampleRate, channelCount)
+    private val playbackEffects = PlaybackEffectProcessor(sampleRate, channelCount)
     private val positionClock = AudioPositionClock(audioFormat.sampleRate)
     private val silenceSkipper = PcmSilenceSkipper(sampleRate, channelCount)
 
@@ -248,7 +250,14 @@ class AudioRenderer internal constructor(
                                 ?: add(RenderedAudioChunk(input, 1f))
                         }
                     }
-                chunks to outputGeneration
+                val previousTailSize = previousTail?.size ?: 0
+                val processed =
+                    if (previousTailSize == 0) {
+                        processPlaybackEffectsLocked(chunks)
+                    } else {
+                        previousTail.orEmpty() + processPlaybackEffectsLocked(chunks.drop(previousTailSize))
+                    }
+                processed to outputGeneration
             }
         if (output.isNotEmpty()) recordOutputUnderrun(generation)
         for (chunk in output) {
@@ -869,6 +878,34 @@ class AudioRenderer internal constructor(
         return equalizerOutput
     }
 
+    private var playbackEffectSamples = ShortArray(0)
+
+    private fun processPlaybackEffectsLocked(chunks: List<RenderedAudioChunk>): List<RenderedAudioChunk> {
+        val effectConfig = Settings.shared.playbackEffectConfig
+        playbackEffects.update(effectConfig)
+        return if (effectConfig.isActive) {
+            chunks.map { RenderedAudioChunk(applyPlaybackEffects(it.data), it.playbackSpeed) }
+        } else {
+            chunks
+        }
+    }
+
+    private fun applyPlaybackEffects(data: ByteArray): ByteArray {
+        val count = data.size / 2
+        if (playbackEffectSamples.size < count) playbackEffectSamples = ShortArray(count)
+        for (i in 0 until count) {
+            playbackEffectSamples[i] = ((data[2 * i].toInt() and 0xff) or (data[2 * i + 1].toInt() shl 8)).toShort()
+        }
+        playbackEffects.processPcm16(playbackEffectSamples, count)
+        val output = ByteArray(data.size)
+        if (data.size % 2 != 0) output[data.size - 1] = data[data.size - 1]
+        for (i in 0 until count) {
+            output[2 * i] = playbackEffectSamples[i].toByte()
+            output[2 * i + 1] = (playbackEffectSamples[i].toInt() shr 8).toByte()
+        }
+        return output
+    }
+
     private var volumeBuffer = ByteArray(0)
 
     /** Scales [length] bytes of [data] from [offset] into a reused buffer that starts at index 0. */
@@ -940,6 +977,7 @@ class AudioRenderer internal constructor(
             positionSpeed = playbackSpeed
             positionClock.reset(mediaMs, lineFrame, playbackSpeed)
             silenceSkipper.reset()
+            playbackEffects.reset()
             sourceFrame = mediaMs * sampleRate / 1000
             normalizedFrom = Long.MAX_VALUE
             normalizedUntil = Long.MAX_VALUE
@@ -1031,6 +1069,7 @@ class AudioRenderer internal constructor(
                 tempoProcessor = null
                 equalizer.reset()
                 silenceSkipper.reset()
+                playbackEffects.reset()
                 line
             }
         synchronized(lineControlLock) {
@@ -1074,15 +1113,18 @@ class AudioRenderer internal constructor(
     }
 
     /** Samples the silence skipper and tempo filter still hold at the end of a stream. */
-    private fun takeStreamTailLocked(): List<RenderedAudioChunk> =
-        buildList {
-            val tail = silenceSkipper.drain()
-            if (tail.isNotEmpty()) {
-                tempoProcessor?.process(tail) { add(RenderedAudioChunk(it, processorSpeed)) }
-                    ?: add(RenderedAudioChunk(tail, 1f))
+    private fun takeStreamTailLocked(): List<RenderedAudioChunk> {
+        val tail =
+            buildList {
+                val drained = silenceSkipper.drain()
+                if (drained.isNotEmpty()) {
+                    tempoProcessor?.process(drained) { add(RenderedAudioChunk(it, processorSpeed)) }
+                        ?: add(RenderedAudioChunk(drained, 1f))
+                }
+                tempoProcessor?.process(null) { add(RenderedAudioChunk(it, processorSpeed)) }
             }
-            tempoProcessor?.process(null) { add(RenderedAudioChunk(it, processorSpeed)) }
-        }
+        return processPlaybackEffectsLocked(tail)
+    }
 
     /** Queues the end of the current stream without waiting for the device to play it. */
     internal fun finishStream(shouldContinue: () -> Boolean): Boolean {
@@ -1115,6 +1157,7 @@ class AudioRenderer internal constructor(
             positionSpeed = playbackSpeed
             positionClock.reset(mediaMs, streamStartFrame, playbackSpeed)
             silenceSkipper.reset()
+            playbackEffects.reset()
             // Continue at the level already heard in the splice. The ramp carries any pending volume or gain change.
             if (automixSplicer != null) {
                 appliedVolume *= automixGainRatio * normalizationGain.coerceAtLeast(1f) / nextNormalizationGain.coerceAtLeast(1f)

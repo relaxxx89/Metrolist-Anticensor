@@ -1170,7 +1170,11 @@ class ExoPlaybackPlayer(
                 Triple(
                     EqualizerProfiles.configuration,
                     Triple(Settings.shared.skipSilence, Settings.shared.crossfadeEnabled, isMixQueue()),
-                    Settings.shared.audioNormalization to Settings.shared.loudnessLevel,
+                    Triple(
+                        Settings.shared.audioNormalization,
+                        Settings.shared.loudnessLevel,
+                        Settings.shared.playbackEffectConfig,
+                    ),
                 )
             }.combine(AudioSpectrumMeter.hasConsumers) { _, _ -> Unit }
                 .collect { applyAudioPreferences() }
@@ -2437,6 +2441,7 @@ class ExoPlaybackPlayer(
                     meterActive = AudioSpectrumMeter.hasConsumers.value,
                     audioResourceAvailable = resource != null,
                     outputFailed = offloadFailed,
+                    playbackEffectsActive = Settings.shared.playbackEffectConfig.isActive,
                 ).canOffload
         val requireGapless =
             nextPlaylistIndex != C.INDEX_UNSET &&
