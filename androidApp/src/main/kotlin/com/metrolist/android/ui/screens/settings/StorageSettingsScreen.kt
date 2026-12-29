@@ -788,6 +788,8 @@ fun StorageSettingsScreen(
                 }
             }
 
+            UncensorSettingsSection()
+
             SettingsSubScreenGroup(
                 title = stringResource(Res.string.music_video_quality),
             ) {

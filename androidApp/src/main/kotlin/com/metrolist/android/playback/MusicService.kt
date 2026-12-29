@@ -74,6 +74,7 @@ import com.metrolist.android.models.readPersistPlayerState
 import com.metrolist.android.models.restorePlayerState
 import com.metrolist.android.models.writePersistPlayerState
 import com.metrolist.android.utils.isAndroidTv
+import com.metrolist.android.uncensor.AndroidLocalUncensor
 import com.metrolist.android.widget.EXTRA_WIDGET_COMMAND_TOKEN
 import com.metrolist.android.widget.MetrolistWidgetManager
 import com.metrolist.android.widget.MusicWidgetReceiver
@@ -2544,7 +2545,8 @@ class MusicService :
             }
         }
         if (!PlaybackNetworkStateStore.current.connected && !request.song.isLocal &&
-            !request.song.id.startsWith("local_") && audioCacheManager.getCachedPlaybackResource(request.song, touch = false) == null
+            !request.song.id.startsWith("local_") && audioCacheManager.getCachedPlaybackResource(request.song, touch = false) == null &&
+            !AndroidLocalUncensor.hasLocalMatch(this, request.song)
         ) {
             if (stagedShouldCommit != null) return false
             if (!player.wantsPlayback || followsRemoteQueue() || offlineQueueTarget(request) != null) {
@@ -2913,7 +2915,8 @@ class MusicService :
             if (stagedShouldCommit != null) return false
             if (!PlaybackNetworkStateStore.current.connected) {
                 if (!playbackSong.isLocal && !playbackSong.id.startsWith("local_") &&
-                    audioCacheManager.getCachedPlaybackResource(playbackSong, touch = false, readSpanProbe = true) == null
+                    audioCacheManager.getCachedPlaybackResource(playbackSong, touch = false, readSpanProbe = true) == null &&
+                    !AndroidLocalUncensor.hasLocalMatch(this, playbackSong)
                 ) {
                     skipUnavailableOfflineSong(sessionId, request)
                 } else {
@@ -2994,7 +2997,8 @@ class MusicService :
         val currentIndex = player.currentMediaItemIndex.value
         val repeatAll = _repeatMode.value == Player.REPEAT_MODE_ALL
         val isPlayable: suspend (SongItem) -> Boolean = { song ->
-            song.isLocal || song.id.startsWith("local_") || song.id in available
+            song.isLocal || song.id.startsWith("local_") || song.id in available ||
+                AndroidLocalUncensor.hasLocalMatch(this, song)
         }
         // Previous keeps moving backwards; without an earlier playable track it returns forwards as before.
         if (request.backward) {
@@ -3841,6 +3845,13 @@ class MusicService :
         }
     }
 
+    private fun uncensorAllowed(wantVideo: Boolean): Boolean =
+        !wantVideo &&
+            !castManager.state.value.isConnected &&
+            !AndroidDeviceConnect.manager.remote.isFollowing &&
+            !AndroidListenTogetherManager.isGuestPlaybackLocked &&
+            !(::videoMode.isInitialized && videoMode.isVideoModeActive.value)
+
     private suspend fun fetchPlaybackResource(
         song: SongItem,
         wantVideo: Boolean = song.isVideoSong,
@@ -3848,6 +3859,11 @@ class MusicService :
     ): PlaybackFetchResult =
         withContext(Dispatchers.IO) {
             val connected = PlaybackNetworkStateStore.current.connected
+            if (uncensorAllowed(wantVideo)) {
+                AndroidLocalUncensor.resource(this@MusicService, song, allowStream = connected)?.let {
+                    return@withContext PlaybackFetchResult(resource = it)
+                }
+            }
             // Video mode stays on across songs, but a plain song has no video of its own, so its saved file wins.
             val skipSavedAudio = wantVideo && connected && (song.isVideoSong || song.isPodcast)
             cachedAudioResource(skipSavedAudio) { audioCacheManager.getCachedPlaybackResource(song, readSpanProbe = readSpanProbe) }

@@ -51,6 +51,7 @@ import com.metrolist.android.quicksettings.MusicRecognizerTileService
 import com.metrolist.android.recognition.MusicRecognitionService
 import com.metrolist.android.scrobble.LastFmSessionNotification
 import com.metrolist.android.ui.GlobalPlaybackNetworkMonitor
+import com.metrolist.android.uncensor.AndroidLocalUncensor
 import com.metrolist.android.update.AppUpdateManager
 import com.metrolist.android.utils.CrashHandler
 import com.metrolist.android.utils.IconUtils
@@ -424,6 +425,7 @@ class App :
             playbackNetworkMonitor.start()
             SoundProof.observe(cacheDir)
         }
+        AndroidLocalUncensor.start(this, get<CoroutineScope>())
 
         val nm = NotificationManagerCompat.from(this)
         nm.createNotificationChannel(

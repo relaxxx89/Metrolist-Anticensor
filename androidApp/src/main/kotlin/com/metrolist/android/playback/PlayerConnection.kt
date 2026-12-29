@@ -755,7 +755,9 @@ class PlayerConnection(
                             flowOf(0f)
                         }
 
-                        resource.profileId == CACHED_AUDIO_PROFILE_ID -> {
+                        resource.profileId == CACHED_AUDIO_PROFILE_ID ||
+                            resource.profileId == "local-uncensor" ||
+                            resource.profileId == "soundcloud-uncensor" -> {
                             flowOf(1f)
                         }
 
