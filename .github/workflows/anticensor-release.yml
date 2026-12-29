@@ -1,0 +1,224 @@
+name: Anticensor Release
+
+on:
+  schedule:
+    # Check for a new upstream Metrolist release every six hours.
+    - cron: '0 */6 * * *'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anticensor-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: MetrolistGroup/Metrolist
+
+jobs:
+  sync:
+    name: Sync upstream release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.state.outputs.version }}
+      upstream_tag: ${{ steps.state.outputs.upstream_tag }}
+      tag: ${{ steps.state.outputs.tag }}
+      commit: ${{ steps.state.outputs.commit }}
+      should_build: ${{ steps.state.outputs.should_build }}
+
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge the latest upstream release
+        id: state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          upstream_tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq .tag_name)"
+          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected upstream release tag: $upstream_tag" >&2
+            exit 1
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream "refs/tags/${upstream_tag}:refs/tags/upstream-${upstream_tag}"
+          upstream_commit="$(git rev-parse "refs/tags/upstream-${upstream_tag}")"
+
+          merged=false
+          if git merge-base --is-ancestor "$upstream_commit" HEAD; then
+            echo "Fork main already contains ${upstream_tag}."
+          else
+            echo "Merging upstream ${upstream_tag} into fork main."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git merge --no-edit -m "chore(sync): merge upstream ${upstream_tag}" "$upstream_commit"; then
+              git merge --abort || true
+              echo "::error::Could not merge upstream ${upstream_tag} automatically. Resolve the conflicts on main and push again."
+              exit 1
+            fi
+            merged=true
+            git push origin HEAD:main
+          fi
+
+          version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
+          if [[ "$version" != "${upstream_tag#v}" ]]; then
+            echo "::error::gradle.properties appVersion (${version}) does not match upstream tag ${upstream_tag}."
+            exit 1
+          fi
+
+          tag="v${version}-anticensor"
+          should_build=true
+          if [[ "$EVENT_NAME" == "schedule" && "$merged" == "false" ]]; then
+            should_build=false
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null \
+              | grep -Fxq "Metrolist-Anticensor-linux-x64-${version}.AppImage"; then
+              echo "Release asset for ${tag} is missing; scheduling a build."
+              should_build=true
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "upstream_tag=${upstream_tag}"
+            echo "tag=${tag}"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "should_build=${should_build}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Linux AppImage
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.sync.outputs.version }}
+      JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+
+    steps:
+      - name: Check out synced fork commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare desktop FFmpeg
+        uses: ./.github/actions/desktop-ffmpeg
+        with:
+          platform: linux-x86_64
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: anticensor-linux-x64
+          persist-configuration-cache: 'false'
+
+      - name: Generate installer icons
+        uses: ./.github/actions/generate-icons
+
+      - name: Build Linux AppImage
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false
+
+      - name: Collect and checksum AppImage
+        id: package
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          source="dist/Metrolist.AppImage"
+          test -x "$source" || { echo "Linux AppImage was not produced or is not executable" >&2; exit 1; }
+          output="dist/Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage"
+          mv "$source" "$output"
+          (cd dist && sha256sum "$(basename "$output")" > "$(basename "$output").sha256")
+          echo "path=${output}" >> "$GITHUB_OUTPUT"
+          echo "checksum=${output}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: anticensor-linux-x64
+          path: |
+            ${{ steps.package.outputs.path }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish fork release
+    needs: [sync, build]
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: anticensor-linux-x64
+          path: release-assets
+
+      - name: Create or update GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.sync.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.sync.outputs.tag }}
+          BUILD_COMMIT: ${{ needs.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Automated Linux x64 build of the Metrolist Anticensor fork."
+            echo
+            echo "- Upstream release: [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${UPSTREAM_TAG})"
+            echo "- Fork version: ${APP_VERSION}"
+            echo "- Fork commit: \`${BUILD_COMMIT}\`"
+            echo "- Asset: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage\`"
+            echo
+            echo "The fork adds local uncensored recording matching and SoundCloud fallback playback to the desktop app (Settings -> Storage -> Metrolist Uncensor)."
+          } > "$notes"
+          if upstream_notes="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${UPSTREAM_TAG}" --jq .body 2>/dev/null)" && [[ -n "$upstream_notes" ]]; then
+            printf '\n---\n\n## Upstream release notes\n\n%s\n' "$upstream_notes" >> "$notes"
+          fi
+
+          shopt -s nullglob
+          assets=(release-assets/*)
+          test "${#assets[@]}" -gt 0 || { echo "No release assets were downloaded" >&2; exit 1; }
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Metrolist Anticensor ${APP_VERSION}" \
+              --notes-file "$notes" \
+              --latest
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --title "Metrolist Anticensor ${APP_VERSION}" \
+              --notes-file "$notes" \
+              --target "$BUILD_COMMIT" \
+              --latest
+          fi
