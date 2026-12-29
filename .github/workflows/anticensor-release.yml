@@ -193,11 +193,6 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Prepare desktop FFmpeg
-        uses: ./.github/actions/desktop-ffmpeg
-        with:
-          platform: windows-x86_64
-
       - name: Prepare CI Gradle
         uses: ./.github/actions/prepare-ci-gradle
         with:
@@ -226,7 +221,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :desktopApp:assembleWindowsRelease \
+          # Use the Maven Bytedeco FFmpeg natives on Windows instead of compiling FFmpeg from sources.
+          env -u CI ./gradlew :desktopApp:assembleWindowsRelease \
             -Pmetrolist.debug=false \
             -Pmetrolist.verifyPackaging=false \
             -Pmetrolist.desktop.arch=x86_64 \
@@ -451,6 +447,7 @@ jobs:
               runuser -u builder -- makepkg --nodeps --noconfirm --noprogress
             '
 
+          sudo chown -R "$(id -u):$(id -g)" arch-build
           mkdir -p dist
           package_file="$(find arch-build -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
           test -n "$package_file" || { echo "Arch package was not produced" >&2; exit 1; }
