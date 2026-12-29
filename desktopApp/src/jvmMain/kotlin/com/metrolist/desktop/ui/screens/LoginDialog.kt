@@ -29,7 +29,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
@@ -92,6 +91,7 @@ import com.metrolist.shared.generated.resources.windows_login_helper
 import com.metrolist.shared.generated.resources.youtube_login_webview_unwritable
 import com.metrolist.shared.generated.resources.youtube_signin_unavailable
 import com.metrolist.shared.playlistimport.awaitProviderCredentials
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.AccountPickerList
 import com.metrolist.shared.ui.components.ContainedLoadingIndicator
 import com.metrolist.shared.ui.hasAuthCookie
@@ -661,11 +661,13 @@ private fun WebViewContent(
     suspend fun extractAuthData(): AuthData? {
         if (hasCompletedLogin) return null
         return awaitProviderCredentials {
-            if (isYouTubeMusicUrl(browser.finishedUrl)) {
-                readWebViewAuthData(browser)
-            } else {
-                null
-            }
+            val pageAuthData =
+                if (isYouTubeMusicUrl(browser.finishedUrl) || isYouTubeMusicUrl(browser.currentUrl)) {
+                    readWebViewAuthData(browser)
+                } else {
+                    null
+                }
+            pageAuthData ?: readWebViewCookieAuthData(browser)
         }
     }
 
@@ -732,27 +734,22 @@ private fun WebViewContent(
     }
 
     LaunchedEffect(browser, completionAttempt) {
-        snapshotFlow { browser.finishedUrl }
-            .collect { finishedUrl ->
-                if (hasCompletedLogin || !isYouTubeMusicUrl(finishedUrl)) {
-                    return@collect
-                }
+        if (hasCompletedLogin) return@LaunchedEffect
 
-                when (loginStage) {
-                    LoginStage.Authenticating -> {
-                        val authData = extractAuthData() ?: return@collect
-                        checkAvailableAccounts(authData)
-                    }
-
-                    LoginStage.SwitchingAccount -> {
-                        val authData = extractAuthData() ?: return@collect
-                        finalizeLogin(authData)
-                    }
-
-                    else -> {
-                    }
-                }
+        when (loginStage) {
+            LoginStage.Authenticating -> {
+                val authData = extractAuthData() ?: return@LaunchedEffect
+                checkAvailableAccounts(authData)
             }
+
+            LoginStage.SwitchingAccount -> {
+                val authData = extractAuthData() ?: return@LaunchedEffect
+                finalizeLogin(authData)
+            }
+
+            else -> {
+            }
+        }
     }
 
     if (validationFailed) {
@@ -994,6 +991,59 @@ internal suspend fun readWebViewAuthData(browser: DesktopBrowser): AuthData? =
         nativeCookies = { browser.storedCookies().map { it.name to it.value } },
         evaluateJavaScript = { script -> withTimeoutOrNull(2000L.milliseconds) { browser.evaluateJavaScript(script) }.orEmpty() },
     )
+
+private suspend fun readWebViewCookieAuthData(browser: DesktopBrowser): AuthData? {
+    val musicCookies = browserCookies(browser, "https://music.youtube.com")
+    val youtubeCookies = browserCookies(browser, "https://www.youtube.com") + browserCookies(browser, "https://youtube.com")
+    val youtubePairs = musicCookies + youtubeCookies
+    if (!hasAuthCookie(buildCookieString(youtubePairs))) return null
+
+    val googleCookies = browserCookies(browser, "https://accounts.google.com") + browserCookies(browser, "https://google.com")
+    val storedCookies =
+        try {
+            browser.storedCookies().map { it.name to it.value }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    val cookie = buildCookieString(buildCookiePairs(youtubePairs, googleCookies + storedCookies))
+    if (!hasAuthCookie(cookie)) return null
+
+    val config = readWebViewConfig(browser)
+    val visitorData =
+        config?.visitorData?.takeIf(String::isNotBlank)
+            ?: Settings.shared.visitorData.takeIf(String::isNotBlank)
+            ?: return null
+    return AuthData(
+        cookie = cookie,
+        visitorData = visitorData,
+        dataSyncId = sanitizeDataSyncId(config?.dataSyncId.orEmpty()),
+        authUser = config?.authUser?.takeIf(String::isNotBlank) ?: "0",
+    )
+}
+
+private suspend fun browserCookies(
+    browser: DesktopBrowser,
+    url: String,
+): List<Pair<String, String>> =
+    try {
+        browser.cookies(url).map { it.name to it.value }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+private suspend fun readWebViewConfig(browser: DesktopBrowser): WebViewAuthConfig? =
+    runCatching {
+        val result =
+            withTimeoutOrNull(2000L.milliseconds) { browser.evaluateJavaScript(LOGIN_WEB_CONFIG_SCRIPT) }
+                .orEmpty()
+                .trim()
+        val decoded = runCatching { Json.decodeFromString<String>(result) }.getOrDefault(result)
+        Json.decodeFromString<WebViewAuthConfig>(decoded)
+    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
 private suspend fun readAuthData(
     cookiesFor: suspend (String) -> List<Pair<String, String>>,
