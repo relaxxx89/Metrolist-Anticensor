@@ -6,6 +6,21 @@
 
 package com.metrolist.shared.uncensor
 
+import androidx.compose.runtime.snapshotFlow
+import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.settings.Settings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -16,9 +31,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 object UncensorCatalog {
-    private const val MAX_BYTES = 5_000_000
+    private const val MAX_BYTES = 8_000_000L
 
     private val trackLink = Regex("""<a href="https://music\.yandex\.ru/track/\d+">(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
     private val artistLink = Regex("""<a href="https://music\.yandex\.ru/artist/\d+">(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
@@ -29,7 +46,7 @@ object UncensorCatalog {
     private val headings = Regex("(?m)^## +")
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val sources =
+    private val baseSources =
         listOf(
             "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md" to ::parseHtmlReadme,
             "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/README.md" to ::parsePipeReadme,
@@ -38,29 +55,131 @@ object UncensorCatalog {
             "https://raw.githubusercontent.com/Mag1c3R/Yandex-Music-UnCensored-Data/main/extra.json" to ::parseListV2,
         )
 
-    fun fetch(
+    private val extraSources =
+        listOf(
+            "https://raw.githubusercontent.com/ItIsJameSSS/jverse/main/list_v2.json" to ::parseListV2,
+            "https://raw.githubusercontent.com/Kajitsy/FckCensorData/main/list_v2.json" to ::parseListV2,
+            "https://raw.githubusercontent.com/yumshanova/FckCensorData/main/list_v2.json" to ::parseListV2,
+            "https://raw.githubusercontent.com/wemkk1/SpotifyLibertyDB/main/list.json" to ::parseSpotify,
+            "https://raw.githubusercontent.com/Yunex-data/Yunex_data03/main/catalog.json" to ::parseCatalog,
+        )
+
+    private val refreshLock = Mutex()
+
+    // Toggling the optional sources never invalidates or refetches the base.
+    fun start(
+        scope: CoroutineScope,
+        onError: (Exception) -> Unit,
+    ) {
+        val settings = Settings.shared
+        for (extra in listOf(false, true)) {
+            scope.launch(Dispatchers.IO) {
+                snapshotFlow { settings.localUncensorEnabled && (!extra || settings.localUncensorExtended) }
+                    .collectLatest { enabled ->
+                        if (!enabled) return@collectLatest
+                        while (true) {
+                            try {
+                                refreshGroup(settings, sharedOkHttpClient, extra)
+                                delay(6.hours)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                onError(error)
+                                delay(15.minutes)
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    suspend fun refresh(
+        settings: Settings = Settings.shared,
+        client: OkHttpClient = sharedOkHttpClient,
+    ) {
+        withContext(Dispatchers.IO) {
+            var failure: Exception? = null
+            for (extra in listOf(false, true)) {
+                try {
+                    refreshGroup(settings, client, extra)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    failure = error
+                }
+            }
+            failure?.let { throw it }
+        }
+    }
+
+    private suspend fun refreshGroup(
+        settings: Settings,
         client: OkHttpClient,
-        maxBytes: Int = MAX_BYTES,
-    ): Set<String> {
-        var result = emptySet<String>()
+        extra: Boolean,
+    ) = refreshLock.withLock {
+        val result = mutableSetOf<String>()
         var lastError: Exception? = null
-        for ((url, parser) in sources) {
+        for ((url, parser) in if (extra) extraSources else baseSources) {
+            currentCoroutineContext().ensureActive()
+            if (!settings.localUncensorEnabled || (extra && !settings.localUncensorExtended)) return@withLock
             try {
                 val request = Request.Builder().url(url).build()
                 client.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "HTTP ${response.code} for $url" }
-                    val body = response.body.byteStream().readNBytes(maxBytes + 1)
-                    check(body.size <= maxBytes) { "Catalog response is too large: $url" }
-                    val parsed = parser(body.decodeToString())
-                    if (parsed.isNotEmpty()) result = result + parsed
+                    val source = response.body.source()
+                    check(!source.request(MAX_BYTES + 1)) { "Catalog response is too large: $url" }
+                    val parsed = parser(source.readUtf8())
+                    check(parsed.isNotEmpty()) { "Empty catalog: $url" }
+                    result.addAll(parsed)
                 }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 lastError = error
             }
         }
-        check(result.isNotEmpty()) { lastError?.message ?: "No uncensor catalog sources available" }
-        return result
+        currentCoroutineContext().ensureActive()
+        // Only a complete refresh can remove old rows. A failed mirror must not shrink the cache.
+        if (lastError != null) {
+            val previous = if (extra) settings.localUncensorExtraCatalog else settings.localUncensorBaseCatalog
+            previous.lineSequence().filter(String::isNotBlank).toCollection(result)
+        }
+        if (result.isNotEmpty()) {
+            val text = result.sorted().joinToString("\n")
+            if (extra) settings.localUncensorExtraCatalog = text else settings.localUncensorBaseCatalog = text
+        }
+        lastError?.let { throw it }
     }
+
+    // Ignore Spotify audio links and verification details; only index recording metadata.
+    @Serializable
+    private data class SpotifyIndex(
+        val tracks: Map<String, SpotifyTrack>,
+    )
+
+    @Serializable
+    private data class SpotifyTrack(
+        val title: String = "",
+        val artists: List<String> = emptyList(),
+        val version: String? = null,
+    )
+
+    internal fun parseSpotify(jsonText: String): Set<String> =
+        json.decodeFromString<SpotifyIndex>(jsonText).tracks.values.mapNotNullTo(mutableSetOf()) { track ->
+            val artists =
+                track.artists
+                    .map(String::trim)
+                    .filter(String::isNotBlank)
+                    .joinToString(";")
+            val title = track.title.trim()
+            if (artists.isEmpty() || title.isEmpty()) return@mapNotNullTo null
+            val version = track.version?.trim()
+            if (version.isNullOrEmpty() || version.equals("Оригинал", ignoreCase = true) || title.contains(version, ignoreCase = true)) {
+                "$artists\t$title"
+            } else {
+                "$artists\t$title ($version)"
+            }
+        }
 
     internal fun parseHtmlReadme(markdown: String): Set<String> {
         val section = headings.split(markdown, limit = 3).getOrNull(1) ?: return emptySet()

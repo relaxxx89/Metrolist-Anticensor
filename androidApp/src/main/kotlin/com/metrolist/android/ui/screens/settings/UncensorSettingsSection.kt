@@ -45,6 +45,8 @@ import com.metrolist.shared.generated.resources.local_uncensor_empty
 import com.metrolist.shared.generated.resources.local_uncensor_enable
 import com.metrolist.shared.generated.resources.local_uncensor_error
 import com.metrolist.shared.generated.resources.local_uncensor_exclude
+import com.metrolist.shared.generated.resources.local_uncensor_extended
+import com.metrolist.shared.generated.resources.local_uncensor_extended_desc
 import com.metrolist.shared.generated.resources.local_uncensor_folder
 import com.metrolist.shared.generated.resources.local_uncensor_folder_hint
 import com.metrolist.shared.generated.resources.local_uncensor_found
@@ -70,6 +72,7 @@ import com.metrolist.shared.generated.resources.uncensor_manager_stats_rules
 import com.metrolist.shared.generated.resources.uncensor_manager_use
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.uncensor.UncensorCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -159,6 +162,17 @@ internal fun UncensorSettingsSection() {
                 SettingsSubScreenItemRow(item = streamItem, isFirst = false, isLast = false)
                 SettingsSubScreenItemRow(
                     item =
+                        switchSettingsItem(
+                            title = stringResource(Res.string.local_uncensor_extended),
+                            description = stringResource(Res.string.local_uncensor_extended_desc),
+                            checked = settings.localUncensorExtended,
+                            onCheckedChange = { settings.localUncensorExtended = it },
+                        ),
+                    isFirst = false,
+                    isLast = false,
+                )
+                SettingsSubScreenItemRow(
+                    item =
                         SettingsSubScreenItem(
                             title = stringResource(Res.string.local_uncensor_folder),
                             description =
@@ -198,14 +212,14 @@ internal fun UncensorSettingsSection() {
                                 },
                             onClick = {
                                 scope.launch {
-                                    val ok =
-                                        runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                AndroidLocalUncensor.refreshCatalog(force = true)
-                                                AndroidLocalUncensor.requestRescan()
-                                            }
-                                        }.isSuccess
-                                    if (!ok) showError(updateErrorText)
+                                    try {
+                                        UncensorCatalog.refresh()
+                                        AndroidLocalUncensor.requestRescan()
+                                    } catch (error: CancellationException) {
+                                        throw error
+                                    } catch (_: Exception) {
+                                        showError(updateErrorText)
+                                    }
                                 }
                             },
                         ),

@@ -264,6 +264,19 @@
     <string name="auto_skip_next_on_error_desc">Переходит к следующему треку при ошибке воспроизведения</string>
     <string name="stop_music_on_task_clear">Останавливать музыку при удалении из недавних</string>
     <string name="storage">Хранилище</string>
+    <string name="local_uncensor">Metrolist Uncensor</string>
+    <string name="local_uncensor_enable">Включить подмену треков</string>
+    <string name="local_uncensor_description">Автоматически обновлять базу и подбирать локальные записи по исполнителю, названию и длительности.</string>
+    <string name="local_uncensor_auto_stream">Искать недостающие записи в SoundCloud</string>
+    <string name="local_uncensor_auto_stream_desc">Если локального файла нет, воспроизводить версию без цензуры из SoundCloud без сохранения в папку с музыкой.</string>
+    <string name="local_uncensor_extended">Расширенная база треков</string>
+    <string name="local_uncensor_extended_desc">Подключить ещё пять источников, включая JVerse. В них есть и удалённые релизы, поэтому подмена может сработать на треке без цензуры.</string>
+    <string name="local_uncensor_update">Обновить базу треков</string>
+    <string name="local_uncensor_empty">Ожидание первой загрузки базы с GitHub.</string>
+    <string name="local_uncensor_count">Записей в базе: %1$d</string>
+    <string name="local_uncensor_update_error">Часть источников не обновилась. Сохранённые записи остались в базе.</string>
+    <string name="local_uncensor_missing">Трек есть в базе. Не удалось однозначно подобрать локальную запись.</string>
+    <string name="local_uncensor_missing_stream">Трек есть в базе. При воспроизведении будет выполнен поиск в SoundCloud.</string>
     <string name="music_video_quality" tools:ignore="MissingTranslation">Качество клипов</string>
     <string name="music_video_quality_desc" tools:ignore="MissingTranslation">Разрешение клипов по умолчанию</string>
     <string name="music_video_quality_auto" tools:ignore="MissingTranslation">Авто</string>

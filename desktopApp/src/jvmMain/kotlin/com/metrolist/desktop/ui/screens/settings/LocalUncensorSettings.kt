@@ -29,6 +29,8 @@ import com.metrolist.shared.generated.resources.local_uncensor_empty
 import com.metrolist.shared.generated.resources.local_uncensor_enable
 import com.metrolist.shared.generated.resources.local_uncensor_error
 import com.metrolist.shared.generated.resources.local_uncensor_exclude
+import com.metrolist.shared.generated.resources.local_uncensor_extended
+import com.metrolist.shared.generated.resources.local_uncensor_extended_desc
 import com.metrolist.shared.generated.resources.local_uncensor_folder
 import com.metrolist.shared.generated.resources.local_uncensor_folder_hint
 import com.metrolist.shared.generated.resources.local_uncensor_found
@@ -42,6 +44,7 @@ import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_loc
 import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_stream
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.settings.StorageSettingRow
+import com.metrolist.shared.uncensor.UncensorCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.StringResource
@@ -72,6 +75,14 @@ internal fun LocalUncensorSettings(
             checked = autoStream,
             onClick = { settings.localUncensorAutoStream = !autoStream },
             trailingContent = { Switch(autoStream, onCheckedChange = null) },
+        )
+        val extended = settings.localUncensorExtended
+        StorageSettingRow(
+            title = stringResource(Res.string.local_uncensor_extended),
+            subtitle = stringResource(Res.string.local_uncensor_extended_desc),
+            checked = extended,
+            onClick = { settings.localUncensorExtended = !extended },
+            trailingContent = { Switch(extended, onCheckedChange = null) },
         )
         val song = PlayerState.currentTrack?.takeIf(LocalUncensor::supports)
         val folderTitle = stringResource(Res.string.local_uncensor_folder)
@@ -111,7 +122,7 @@ internal fun LocalUncensorSettings(
             enabled = !busy,
             onClick = {
                 perform(Res.string.local_uncensor_update_error) {
-                    withContext(Dispatchers.IO) { LocalUncensor.refreshCatalog(force = true) }
+                    UncensorCatalog.refresh()
                 }
             },
         )

@@ -157,6 +157,8 @@ import com.metrolist.shared.constants.LocalUncensorAutoStreamKey
 import com.metrolist.shared.constants.LocalUncensorCatalogKey
 import com.metrolist.shared.constants.LocalUncensorETagKey
 import com.metrolist.shared.constants.LocalUncensorEnabledKey
+import com.metrolist.shared.constants.LocalUncensorExtendedKey
+import com.metrolist.shared.constants.LocalUncensorExtraCatalogKey
 import com.metrolist.shared.constants.LocalUncensorFolderKey
 import com.metrolist.shared.constants.LocalUncensorRulesKey
 import com.metrolist.shared.constants.LoudnessLevelKey
@@ -410,7 +412,23 @@ class Settings(
     var localUncensorAutoStream by preference(LocalUncensorAutoStreamKey, true)
     var localUncensorFolder by preference(LocalUncensorFolderKey, "")
     var localUncensorRules by preference(LocalUncensorRulesKey, "{}")
-    var localUncensorCatalog by preference(LocalUncensorCatalogKey, "")
+    var localUncensorExtended by preference(LocalUncensorExtendedKey, false)
+    internal var localUncensorBaseCatalog by preference(LocalUncensorCatalogKey, "")
+    internal var localUncensorExtraCatalog by preference(LocalUncensorExtraCatalogKey, "")
+
+    // Keep the original cache usable offline and never include optional rows when switched off.
+    val localUncensorCatalog: String by derivedStateOf {
+        val base = localUncensorBaseCatalog
+        if (!localUncensorExtended || localUncensorExtraCatalog.isEmpty()) {
+            base
+        } else {
+            (base.lineSequence() + localUncensorExtraCatalog.lineSequence())
+                .filter(String::isNotBlank)
+                .distinct()
+                .joinToString("\n")
+        }
+    }
+
     var localUncensorETag by preference(LocalUncensorETagKey, "")
     var hideVideoSongs by preference(false)
     var hideNonMusicalVideos by preference(HideNonMusicalVideosKey, false)
@@ -1661,6 +1679,8 @@ class Settings(
                     LocalUncensorFolderKey,
                     LocalUncensorRulesKey,
                     LocalUncensorCatalogKey,
+                    LocalUncensorExtendedKey,
+                    LocalUncensorExtraCatalogKey,
                     LocalUncensorETagKey,
                     DownloadQueueJsonKey,
                     AutoDownloadPlaylistAdditionsKey,

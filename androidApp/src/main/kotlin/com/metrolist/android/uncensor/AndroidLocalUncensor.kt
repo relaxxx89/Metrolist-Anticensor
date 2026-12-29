@@ -18,7 +18,6 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
-import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -26,7 +25,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,8 +38,6 @@ import kotlinx.serialization.json.Json
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 internal object AndroidLocalUncensor {
@@ -83,29 +79,8 @@ internal object AndroidLocalUncensor {
         if (!started.compareAndSet(false, true)) return
         Timber.tag("AndroidLocalUncensor").d("Starting local uncensor service")
         val app = context.applicationContext
-        scope.launch(Dispatchers.IO) {
-            snapshotFlow { Settings.shared.localUncensorEnabled }.collectLatest { enabled ->
-                if (!enabled) return@collectLatest
-                while (true) {
-                    val interval =
-                        try {
-                            refreshCatalog(force = false)
-                            Timber.tag("AndroidLocalUncensor").d(
-                                "Catalog refreshed: %d songs",
-                                Settings.shared.localUncensorCatalog
-                                    .lineSequence()
-                                    .count { it.isNotBlank() },
-                            )
-                            6.hours
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (error: Exception) {
-                            Timber.tag("AndroidLocalUncensor").w(error, "Could not refresh local uncensor catalog")
-                            15.minutes
-                        }
-                    delay(interval)
-                }
-            }
+        UncensorCatalog.start(scope) { error ->
+            Timber.tag("AndroidLocalUncensor").w(error, "Could not refresh local uncensor catalog")
         }
         scope.launch(Dispatchers.IO) {
             snapshotFlow { if (Settings.shared.localUncensorEnabled) Settings.shared.localUncensorFolder else null }
@@ -394,14 +369,6 @@ internal object AndroidLocalUncensor {
     internal fun isAudioFile(file: File): Boolean =
         file.isFile && file.length() >= 1024 && file.canRead() &&
             file.extension.lowercase() in extensionSet
-
-    @Synchronized
-    fun refreshCatalog(force: Boolean = false) {
-        val catalog = UncensorCatalog.fetch(sharedOkHttpClient)
-        val settings = Settings.shared
-        settings.localUncensorCatalog = catalog.sorted().joinToString("\n")
-        settings.localUncensorETag = ""
-    }
 
     @Volatile private var catalog = "" to emptyMap<String, List<UncensorMatcher.Identity>>()
     private val catalogLock = Any()

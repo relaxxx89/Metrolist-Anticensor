@@ -12,7 +12,6 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
-import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.playback.ffmpeg.LocalAudioTags
 import com.metrolist.shared.playback.ffmpeg.measureLocalLoudnessDb
 import com.metrolist.shared.playback.ffmpeg.readLocalAudioTags
@@ -48,8 +47,6 @@ import java.nio.file.WatchService
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 internal object LocalUncensor {
@@ -119,23 +116,8 @@ internal object LocalUncensor {
 
     fun start(scope: CoroutineScope) {
         loudnessScope = scope
-        scope.launch(Dispatchers.IO) {
-            snapshotFlow { Settings.shared.localUncensorEnabled }.collectLatest { enabled ->
-                if (!enabled) return@collectLatest
-                while (true) {
-                    val interval =
-                        try {
-                            refreshCatalog()
-                            6.hours
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (error: Exception) {
-                            AppLogger.warning("LocalUncensor", "Could not refresh the track catalog", error)
-                            15.minutes
-                        }
-                    delay(interval)
-                }
-            }
+        UncensorCatalog.start(scope) { error ->
+            AppLogger.warning("LocalUncensor", "Could not refresh the track catalog", error)
         }
         scope.launch(Dispatchers.IO) {
             snapshotFlow { if (Settings.shared.localUncensorEnabled) folder else null }.collectLatest { root ->
@@ -427,14 +409,6 @@ internal object LocalUncensor {
             },
         )
         return next
-    }
-
-    @Synchronized
-    fun refreshCatalog(force: Boolean = false) {
-        val catalog = UncensorCatalog.fetch(sharedOkHttpClient)
-        val settings = Settings.shared
-        settings.localUncensorCatalog = catalog.sorted().joinToString("\n")
-        settings.localUncensorETag = ""
     }
 
     @Volatile private var catalog = "" to emptyMap<String, List<UncensorMatcher.Identity>>()
