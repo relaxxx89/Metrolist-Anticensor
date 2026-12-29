@@ -172,6 +172,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
 
     steps:
       - name: Download AppImage artifact
