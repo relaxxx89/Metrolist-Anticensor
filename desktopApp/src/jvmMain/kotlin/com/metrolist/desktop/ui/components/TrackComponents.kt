@@ -50,6 +50,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -83,6 +85,8 @@ import com.metrolist.shared.generated.resources.podcast
 import com.metrolist.shared.generated.resources.queued
 import com.metrolist.shared.generated.resources.song_liked
 import com.metrolist.shared.generated.resources.song_saved_to_library_description
+import com.metrolist.shared.generated.resources.uncensor_menu_badge
+import com.metrolist.shared.generated.resources.uncensor_menu_replaced
 import com.metrolist.shared.model.AlbumItem
 import com.metrolist.shared.model.ArtistItem
 import com.metrolist.shared.model.ArtistSource
@@ -173,6 +177,23 @@ fun SongMetadataRow(
         }
         if (song.isAiLabeled()) AiBadge()
         if (song.isExplicit) ExplicitBadge()
+        val uncensorState by rememberLocalUncensorState(song)
+        if (uncensorState.resolved) {
+            val replacedDescription = stringResource(Res.string.uncensor_menu_replaced)
+            val badgeText = stringResource(Res.string.uncensor_menu_badge)
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = colorScheme.primaryContainer.copy(alpha = 0.7f),
+                modifier = Modifier.semantics { contentDescription = replacedDescription },
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                    color = colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp),
+                )
+            }
+        }
         SongDownloadBadge(song.id, colorScheme)
         Text(
             text =

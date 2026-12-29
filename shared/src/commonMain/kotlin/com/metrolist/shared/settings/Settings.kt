@@ -153,6 +153,12 @@ import com.metrolist.shared.constants.LikedSongsRecencyJsonKey
 import com.metrolist.shared.constants.ListenBrainzApiUrlKey
 import com.metrolist.shared.constants.ListenTogetherEnabledKey
 import com.metrolist.shared.constants.ListenTogetherServerMetadataKey
+import com.metrolist.shared.constants.LocalUncensorAutoStreamKey
+import com.metrolist.shared.constants.LocalUncensorCatalogKey
+import com.metrolist.shared.constants.LocalUncensorETagKey
+import com.metrolist.shared.constants.LocalUncensorEnabledKey
+import com.metrolist.shared.constants.LocalUncensorFolderKey
+import com.metrolist.shared.constants.LocalUncensorRulesKey
 import com.metrolist.shared.constants.LoudnessLevelKey
 import com.metrolist.shared.constants.LyricsActiveByRealTimingKey
 import com.metrolist.shared.constants.LyricsAlwaysShowBackgroundLinesKey
@@ -400,6 +406,12 @@ class Settings(
     var lastResolvedContentLanguage by preference("")
     var hideExplicit by preference(false)
     var explicitOnly by preference(ExplicitOnlyKey, false)
+    var localUncensorEnabled by preference(LocalUncensorEnabledKey, false)
+    var localUncensorAutoStream by preference(LocalUncensorAutoStreamKey, true)
+    var localUncensorFolder by preference(LocalUncensorFolderKey, "")
+    var localUncensorRules by preference(LocalUncensorRulesKey, "{}")
+    var localUncensorCatalog by preference(LocalUncensorCatalogKey, "")
+    var localUncensorETag by preference(LocalUncensorETagKey, "")
     var hideVideoSongs by preference(false)
     var hideNonMusicalVideos by preference(HideNonMusicalVideosKey, false)
     var hidePodcasts by preference(false)
@@ -1644,6 +1656,12 @@ class Settings(
                     "aiSlopBlocklistUpdatedAt",
                     SpeedDialArtworkRefreshTimesKey,
                     "customDownloadPath",
+                    LocalUncensorEnabledKey,
+                    LocalUncensorAutoStreamKey,
+                    LocalUncensorFolderKey,
+                    LocalUncensorRulesKey,
+                    LocalUncensorCatalogKey,
+                    LocalUncensorETagKey,
                     DownloadQueueJsonKey,
                     AutoDownloadPlaylistAdditionsKey,
                     KeepDownloadedPlaylistsJsonKey,

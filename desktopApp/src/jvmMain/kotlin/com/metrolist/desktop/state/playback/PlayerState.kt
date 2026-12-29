@@ -16,6 +16,7 @@ import com.metrolist.desktop.state.app.AppState
 import com.metrolist.desktop.state.app.UiState
 import com.metrolist.desktop.state.auth.AuthState
 import com.metrolist.desktop.storage.DownloadManager
+import com.metrolist.desktop.storage.LocalUncensor
 import com.metrolist.desktop.storage.SongCacheManager
 import com.metrolist.desktop.utils.ComposeTrayManager
 import com.metrolist.desktop.window.playbackWindowVisibility
@@ -186,6 +187,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import com.metrolist.desktop.storage.localPlaybackResource as storageLocalPlaybackResource
 
 private val WINDOWS_ABSOLUTE_PATH = Regex("^[A-Za-z]:[\\\\/].*")
 private val URI_SCHEME_PREFIX = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -819,6 +821,7 @@ object PlayerState {
     ): Long {
         val generation = playbackTransitions.begin()
         if (preserveCurrent) return generation
+        clearUncensorAbSession()
         MetroEasterEggState.markSkip(backwardDestination = null)
         flushPodcastProgress()
         pendingResumePosition = resumePosition
@@ -874,6 +877,67 @@ object PlayerState {
         private set
     var currentTrackOccurrenceId: String? by mutableStateOf(null)
         private set
+
+    // In-memory-only A/B choice for the loaded queue occurrence. Cleared on any track change and
+    // never persisted, so it cannot become a rule or leak into another track.
+    var uncensorAbShowingOriginal by mutableStateOf(false)
+        private set
+    var uncensorAbSwitching by mutableStateOf(false)
+        private set
+    var uncensorAbLocalAvailable by mutableStateOf(false)
+        private set
+    var uncensorAbOriginalAvailable by mutableStateOf(false)
+        private set
+    private var uncensorAbOccurrenceId: String? = null
+    private var uncensorAbReplacementResource: PlaybackResource? = null
+    private var uncensorAbOriginalResource: PlaybackResource? = null
+
+    fun uncensorAbBadgeVisible(resource: PlaybackResource?): Boolean =
+        resource != null && currentTrack != null && resource.videoId == currentTrack?.id &&
+            (
+                LocalUncensor.isReplacement(resource) ||
+                    (uncensorAbShowingOriginal && uncensorAbOccurrenceId == currentTrackOccurrenceId)
+            )
+
+    fun uncensorAbShowingOriginalNow(): Boolean =
+        uncensorAbShowingOriginal && currentTrackOccurrenceId != null &&
+            uncensorAbOccurrenceId == currentTrackOccurrenceId
+
+    private fun uncensorAbContextAllows(resource: PlaybackResource): Boolean =
+        !keepsCanonicalMedia() && !deviceConnect.isFollowing && !isListenTogetherGuest() &&
+            castManager.state.value.status == CastConnectionStatus.DISCONNECTED &&
+            !transitions.isCrossfading && !player.isCrossfading && player.loadFailure.value == null &&
+            !resource.hasVideo && !isVideoActive && !UiState.showVideoViewer && !UiState.showVideoFullscreen
+
+    fun uncensorAbCanSwitch(resource: PlaybackResource?): Boolean =
+        resource != null && !uncensorAbSwitching && uncensorAbLocalAvailable && uncensorAbOriginalAvailable &&
+            player.currentPlaybackInstanceId != 0L && uncensorAbBadgeVisible(resource) &&
+            uncensorAbContextAllows(resource)
+
+    private fun PlaybackResource.isReadableLocalFile(): Boolean {
+        val raw = url.trim().takeIf(String::isNotEmpty) ?: return false
+        val path =
+            when {
+                raw.startsWith("file:", ignoreCase = true) -> runCatching { Path.of(URI(raw)) }.getOrNull()
+                WINDOWS_ABSOLUTE_PATH.matches(raw) || URI_SCHEME_PREFIX.find(raw) == null -> runCatching { Path.of(raw) }.getOrNull()
+                else -> null
+            } ?: return false
+        return try {
+            Files.isRegularFile(path) && Files.isReadable(path)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun clearUncensorAbSession() {
+        uncensorAbOccurrenceId = null
+        uncensorAbReplacementResource = null
+        uncensorAbOriginalResource = null
+        uncensorAbShowingOriginal = false
+        uncensorAbLocalAvailable = false
+        uncensorAbOriginalAvailable = false
+    }
+
     private val artwork = DesktopAnimatedArtwork(scope)
     val animatedCoverSongId: String? get() = artwork.animatedCoverSongId
     val animatedCoverUrl: String? get() = artwork.animatedCoverUrl
@@ -1082,6 +1146,125 @@ object PlayerState {
             if (!UiState.showVideoViewer && !UiState.showVideoFullscreen) return@launch
             LyricsState.retimeCurrentLyricsIfPossible()
             startVideo()
+        }
+    }
+
+    /**
+     * Swaps the loaded occurrence between its local uncensored recording and already-available
+     * original audio (download or cache) at the current position, keeping the queue and the
+     * pause state untouched. Both sides are local files resolved here; nothing is fetched
+     * remotely and no rule is persisted. Unsupported contexts are a no-op.
+     */
+    fun toggleUncensorAb() {
+        val song = currentTrack ?: return
+        val resource = player.currentPlaybackResource.value ?: return
+        val occurrenceId = currentTrackOccurrenceId
+        val queueIndex = queue.currentIndex.value
+        val instanceId = player.currentPlaybackInstanceId
+        val generation = playbackTransitionGeneration
+        if (instanceId == 0L || uncensorAbSwitching) return
+        if (!uncensorAbContextAllows(resource)) return
+        val showingOriginal = uncensorAbShowingOriginalNow()
+        if (!LocalUncensor.isReplacement(resource) && !showingOriginal) return
+
+        fun isStillCurrent(): Boolean =
+            isCurrentPlaybackTransition(generation) &&
+                player.currentPlaybackInstanceId == instanceId &&
+                currentTrack?.id == song.id && currentTrackOccurrenceId == occurrenceId &&
+                queue.currentIndex.value == queueIndex &&
+                uncensorAbContextAllows(resource)
+
+        uncensorAbSwitching = true
+        scope.launch {
+            try {
+                val replacement =
+                    withContext(Dispatchers.IO) {
+                        resource.takeIf { it.profileId == LocalUncensor.PROFILE_ID && it.videoId == song.id }
+                            ?: uncensorAbOccurrenceId
+                                .takeIf { it == occurrenceId }
+                                ?.let { uncensorAbReplacementResource }
+                                ?.takeIf { it.profileId == LocalUncensor.PROFILE_ID && it.videoId == song.id }
+                            ?: LocalUncensor.fileFor(song)?.let { file ->
+                                storageLocalPlaybackResource(
+                                    songId = song.id,
+                                    path = file.absolutePath,
+                                    song = song,
+                                    profileId = LocalUncensor.PROFILE_ID,
+                                    loudnessDb = null,
+                                    perceptualLoudnessDb = null,
+                                )
+                            }
+                    }
+                val original =
+                    withContext(Dispatchers.IO) {
+                        resource.takeIf {
+                            showingOriginal && !LocalUncensor.isReplacement(it) && it.musicVideoId == null &&
+                                it.videoId == song.id
+                        }
+                            ?: uncensorAbOccurrenceId
+                                .takeIf { it == occurrenceId }
+                                ?.let { uncensorAbOriginalResource }
+                                ?.takeIf {
+                                    !LocalUncensor.isReplacement(it) && it.musicVideoId == null && it.videoId == song.id
+                                }
+                            ?: DownloadManager
+                                .getLocalPlaybackResource(song.id, song)
+                                ?.takeIf { !LocalUncensor.isReplacement(it) && it.videoId == song.id }
+                            ?: SongCacheManager
+                                .getCachedPlaybackResource(song.id, song)
+                                ?.takeIf {
+                                    !LocalUncensor.isReplacement(it) && it.musicVideoId == null && it.videoId == song.id
+                                }
+                    }
+                // Both sides must exist locally so the switch can always be toggled back. Re-check
+                // readability here: a file may have been deleted from cache or disk since resolution.
+                val localReadable =
+                    replacement?.let { candidate -> withContext(Dispatchers.IO) { candidate.isReadableLocalFile() } } ?: false
+                val originalReadable =
+                    original?.let { candidate -> withContext(Dispatchers.IO) { candidate.isReadableLocalFile() } } ?: false
+                if (replacement == null || original == null || !localReadable || !originalReadable) {
+                    if (currentTrack?.id == song.id && currentTrackOccurrenceId == occurrenceId) {
+                        uncensorAbLocalAvailable = localReadable
+                        uncensorAbOriginalAvailable = originalReadable
+                    }
+                    return@launch
+                }
+                if (!isStillCurrent()) return@launch
+                val target = if (showingOriginal) replacement else original
+                val played =
+                    withContext(Dispatchers.IO) {
+                        player.playRecovered(
+                            song = song,
+                            resource = target,
+                            positionMs = player.currentPlaybackPositionMs(),
+                            resumePlayback = player.wantsPlayback,
+                            handoffPosition = { it },
+                            shouldCommit = { isStillCurrent() },
+                            recoveryPlaybackInstanceId = instanceId,
+                        )
+                    }
+                if (
+                    played && isCurrentPlaybackTransition(generation) && currentTrack?.id == song.id &&
+                    currentTrackOccurrenceId == occurrenceId
+                ) {
+                    uncensorAbOccurrenceId = occurrenceId
+                    uncensorAbReplacementResource = replacement
+                    uncensorAbOriginalResource = original
+                    uncensorAbShowingOriginal = !showingOriginal
+                    uncensorAbLocalAvailable = true
+                    uncensorAbOriginalAvailable = true
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Logger.e("PlayerState", "Failed to switch uncensored/original audio", error)
+                if (currentTrack?.id == song.id && currentTrackOccurrenceId == occurrenceId) {
+                    uncensorAbLocalAvailable = false
+                    uncensorAbOriginalAvailable = false
+                }
+            } finally {
+                uncensorAbSwitching = false
+            }
         }
     }
 
@@ -1461,7 +1644,7 @@ object PlayerState {
     internal val scrobbleManager = ScrobbleManager(scope)
 
     private fun refreshCurrentTrackOccurrenceId(track: SongItem?) {
-        currentTrackOccurrenceId =
+        val nextOccurrenceId =
             track?.let { song ->
                 queue.state.value
                     .let { state -> state.entries.getOrNull(state.currentIndex) }
@@ -1470,6 +1653,8 @@ object PlayerState {
                     ?.toString()
                     ?: song.id
             }
+        if (nextOccurrenceId != currentTrackOccurrenceId) clearUncensorAbSession()
+        currentTrackOccurrenceId = nextOccurrenceId
     }
 
     internal fun updateCurrentTrack(
@@ -1562,6 +1747,56 @@ object PlayerState {
         }
         scope.launch {
             player.currentPlaybackResource.collectLatest { updateVideoAudioRouting() }
+        }
+        scope.launch {
+            player.currentPlaybackResource.collectLatest { resource ->
+                val song = currentTrack
+                val occurrenceId = currentTrackOccurrenceId
+                if (song == null || resource == null || (resource.musicVideoId ?: resource.videoId) != song.id) {
+                    if (uncensorAbOccurrenceId != occurrenceId) {
+                        uncensorAbLocalAvailable = false
+                        uncensorAbOriginalAvailable = false
+                    }
+                    return@collectLatest
+                }
+                // Only uncensor tracks pay for file/availability checks. A normal song never probes
+                // the local library or cache here just to keep the badge's enabled flags fresh.
+                val inAbSession =
+                    uncensorAbShowingOriginal && uncensorAbOccurrenceId != null &&
+                        uncensorAbOccurrenceId == occurrenceId
+                if (!LocalUncensor.isReplacement(resource) && !inAbSession) {
+                    if (currentTrack?.id == song.id && currentTrackOccurrenceId == occurrenceId) {
+                        uncensorAbLocalAvailable = false
+                        uncensorAbOriginalAvailable = false
+                    }
+                    return@collectLatest
+                }
+                try {
+                    val localAvailable =
+                        resource.profileId == LocalUncensor.PROFILE_ID ||
+                            withContext(Dispatchers.IO) {
+                                try {
+                                    LocalUncensor.fileFor(song) != null
+                                } catch (_: Exception) {
+                                    false
+                                }
+                            }
+                    if (currentTrack?.id == song.id && currentTrackOccurrenceId == occurrenceId) {
+                        uncensorAbLocalAvailable = localAvailable
+                        uncensorAbOriginalAvailable =
+                            DownloadManager.isDownloaded(song.id) || SongCacheManager.isSongCached(song.id) ||
+                            uncensorAbOriginalResource?.takeIf { it.videoId == song.id } != null
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Logger.e("PlayerState", "Failed to resolve uncensor A/B availability", error)
+                    if (currentTrack?.id == song.id && currentTrackOccurrenceId == occurrenceId) {
+                        uncensorAbLocalAvailable = false
+                        uncensorAbOriginalAvailable = false
+                    }
+                }
+            }
         }
         updateVideoAudioRouting()
         val playbackSpeed = Settings.shared.playbackSpeed.coerceIn(0.5f, 2f)
@@ -2472,6 +2707,14 @@ object PlayerState {
                             }
                             val resource =
                                 withContext(Dispatchers.IO) {
+                                    val uncensorResource =
+                                        if (!keepsCanonicalMedia()) LocalUncensor.resource(target) else null
+                                    if (uncensorResource != null) {
+                                        if (uncensorResource.isDirectFile) {
+                                            SongCacheManager.prefetchPlayback(uncensorResource, audioQuality = quality)
+                                        }
+                                        return@withContext null
+                                    }
                                     fetchPlaybackResource(
                                         target.id,
                                         target.toContentHints().copy(wantVideo = false),
@@ -3456,6 +3699,11 @@ object PlayerState {
         return null
     }
 
+    private suspend fun localAudioForPlayback(song: SongItem): PlaybackResource? {
+        if (!keepsCanonicalMedia()) LocalUncensor.resource(song)?.let { return it }
+        return DownloadManager.getLocalPlaybackResource(song.id, song)
+    }
+
     internal suspend fun fetchPlaybackResource(
         song: SongItem,
         showError: Boolean = false,
@@ -3480,7 +3728,7 @@ object PlayerState {
                             synchronizedPlayback = keepsCanonicalMedia(),
                             videoPlaybackEnabled = Settings.shared.musicVideoPlaybackEnabled,
                         )
-                    DownloadManager.getLocalPlaybackResource(song.id, song)
+                    localAudioForPlayback(song)
                         ?: try {
                             SongCacheManager.getCachedPlaybackResource(song.id, song)
                         } catch (error: CancellationException) {
@@ -3706,7 +3954,7 @@ object PlayerState {
                 val forcedClientId = forcedPlaybackClientId()
                 val localResource =
                     withContext(Dispatchers.IO) {
-                        if (forcedClientId == null) DownloadManager.getLocalPlaybackResource(playableTrack.id, playableTrack) else null
+                        if (forcedClientId == null) localAudioForPlayback(playableTrack) else null
                     }
                 val cachedResource =
                     if (forcedClientId == null && localResource == null) {
@@ -3862,7 +4110,7 @@ object PlayerState {
             val forcedClientId = forcedPlaybackClientId()
             val localResource =
                 withContext(Dispatchers.IO) {
-                    if (forcedClientId == null) DownloadManager.getLocalPlaybackResource(playableTrack.id, playableTrack) else null
+                    if (forcedClientId == null) localAudioForPlayback(playableTrack) else null
                 }
             val cachedResource =
                 if (forcedClientId == null && localResource == null) {

@@ -112,6 +112,7 @@ import com.metrolist.desktop.state.playback.LyricsState
 import com.metrolist.desktop.state.playback.PlayerState
 import com.metrolist.desktop.storage.DownloadManager
 import com.metrolist.desktop.storage.DownloadState
+import com.metrolist.desktop.storage.LocalUncensor
 import com.metrolist.desktop.storage.SongCacheManager
 import com.metrolist.desktop.ui.DesktopDensityProvider
 import com.metrolist.desktop.ui.components.DesktopMenuBar
@@ -134,6 +135,7 @@ import com.metrolist.desktop.ui.screens.LastFmArtistBrowserHost
 import com.metrolist.desktop.ui.screens.LoginDialog
 import com.metrolist.desktop.ui.screens.settings.ApplicationLogsDialog
 import com.metrolist.desktop.ui.screens.settings.IntegrationsOverlay
+import com.metrolist.desktop.ui.screens.settings.LocalUncensorJournal
 import com.metrolist.desktop.ui.screens.settings.SettingsOverlay
 import com.metrolist.desktop.ui.theme.MetrolistTheme
 import com.metrolist.desktop.utils.AppLogger
@@ -1379,6 +1381,8 @@ private fun runDesktopApp(args: Array<String>) {
         if (ComposeTrayManager.isHiddenAtStart) startup.frameDrawn(backendReady = true)
         startup.appFrame.await()
         DesktopAutomaticBackupScheduler.start(applicationScope)
+        LocalUncensor.start(applicationScope)
+        LocalUncensorJournal.start(applicationScope)
         applicationScope.launch(Dispatchers.IO) {
             try {
                 SongCacheManager.reconcileStorage()

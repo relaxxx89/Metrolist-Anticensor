@@ -1,0 +1,207 @@
+/*
+ * Metrolist Project (C) 2026
+ * Licensed under GPL-3.0 | See git history for contributors
+ */
+
+package com.metrolist.desktop.ui.screens.settings
+
+import androidx.compose.material3.Switch
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import com.metrolist.desktop.state.playback.PlayerState
+import com.metrolist.desktop.storage.LocalUncensor
+import com.metrolist.desktop.storage.SoundCloudUncensor
+import com.metrolist.desktop.utils.pickDesktopDirectory
+import com.metrolist.desktop.utils.pickDesktopFile
+import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.local_uncensor
+import com.metrolist.shared.generated.resources.local_uncensor_auto_folder
+import com.metrolist.shared.generated.resources.local_uncensor_auto_stream
+import com.metrolist.shared.generated.resources.local_uncensor_auto_stream_desc
+import com.metrolist.shared.generated.resources.local_uncensor_bind
+import com.metrolist.shared.generated.resources.local_uncensor_count
+import com.metrolist.shared.generated.resources.local_uncensor_description
+import com.metrolist.shared.generated.resources.local_uncensor_download
+import com.metrolist.shared.generated.resources.local_uncensor_empty
+import com.metrolist.shared.generated.resources.local_uncensor_enable
+import com.metrolist.shared.generated.resources.local_uncensor_error
+import com.metrolist.shared.generated.resources.local_uncensor_exclude
+import com.metrolist.shared.generated.resources.local_uncensor_folder
+import com.metrolist.shared.generated.resources.local_uncensor_folder_hint
+import com.metrolist.shared.generated.resources.local_uncensor_found
+import com.metrolist.shared.generated.resources.local_uncensor_missing
+import com.metrolist.shared.generated.resources.local_uncensor_missing_stream
+import com.metrolist.shared.generated.resources.local_uncensor_reset
+import com.metrolist.shared.generated.resources.local_uncensor_update
+import com.metrolist.shared.generated.resources.local_uncensor_update_error
+import com.metrolist.shared.generated.resources.now_playing
+import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_local
+import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_stream
+import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.settings.StorageSettingRow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.stringResource
+
+@Composable
+internal fun LocalUncensorSettings(
+    busy: Boolean,
+    perform: (StringResource, suspend () -> Unit) -> Unit,
+) {
+    val settings = Settings.shared
+    val enabled = settings.localUncensorEnabled
+    DesktopStorageSection(stringResource(Res.string.local_uncensor), listOf("FckCensorData", "uncensor")) {
+        StorageSettingRow(
+            title = stringResource(Res.string.local_uncensor_enable),
+            subtitle = stringResource(Res.string.local_uncensor_description),
+            isFirst = true,
+            isLast = !enabled,
+            checked = enabled,
+            onClick = { settings.localUncensorEnabled = !enabled },
+            trailingContent = { Switch(enabled, onCheckedChange = null) },
+        )
+        if (!enabled) return@DesktopStorageSection
+        val autoStream = settings.localUncensorAutoStream
+        StorageSettingRow(
+            title = stringResource(Res.string.local_uncensor_auto_stream),
+            subtitle = stringResource(Res.string.local_uncensor_auto_stream_desc),
+            checked = autoStream,
+            onClick = { settings.localUncensorAutoStream = !autoStream },
+            trailingContent = { Switch(autoStream, onCheckedChange = null) },
+        )
+        val song = PlayerState.currentTrack?.takeIf(LocalUncensor::supports)
+        val folderTitle = stringResource(Res.string.local_uncensor_folder)
+        val folder = LocalUncensor.folder
+        val library by LocalUncensor.library.collectAsState()
+        StorageSettingRow(
+            title = folderTitle,
+            subtitle = stringResource(Res.string.local_uncensor_folder_hint, folder.absolutePath, library.count),
+            enabled = !busy,
+            onClick = {
+                perform(Res.string.local_uncensor_error) {
+                    pickDesktopDirectory(folderTitle, folder)?.let { selected ->
+                        require(withContext(Dispatchers.IO) { selected.isDirectory && selected.canRead() })
+                        settings.localUncensorFolder = selected.absolutePath
+                    }
+                }
+            },
+        )
+        if (settings.localUncensorFolder.isNotBlank()) {
+            StorageSettingRow(
+                title = stringResource(Res.string.local_uncensor_auto_folder),
+                enabled = !busy,
+                onClick = { settings.localUncensorFolder = "" },
+            )
+        }
+        val catalog = settings.localUncensorCatalog
+        val count = remember(catalog) { catalog.lineSequence().count { it.isNotBlank() } }
+        StorageSettingRow(
+            title = stringResource(Res.string.local_uncensor_update),
+            subtitle =
+                if (count == 0) {
+                    stringResource(Res.string.local_uncensor_empty)
+                } else {
+                    stringResource(Res.string.local_uncensor_count, count)
+                },
+            isLast = false,
+            enabled = !busy,
+            onClick = {
+                perform(Res.string.local_uncensor_update_error) {
+                    withContext(Dispatchers.IO) { LocalUncensor.refreshCatalog(force = true) }
+                }
+            },
+        )
+        LocalUncensorManager(song, busy, perform)
+        if (song == null) return@DesktopStorageSection
+        val playing by PlayerState.player.currentPlaybackResource.collectAsState()
+        playing?.takeIf { LocalUncensor.isReplacement(it) && it.videoId == song.id }?.let {
+            // Never show the signed playback URL; a local file and a stream look identical here.
+            StorageSettingRow(
+                stringResource(Res.string.now_playing),
+                stringResource(
+                    if (it.profileId == LocalUncensor.PROFILE_ID) {
+                        Res.string.uncensor_manager_now_playing_local
+                    } else {
+                        Res.string.uncensor_manager_now_playing_stream
+                    },
+                ),
+            )
+        }
+        val rules = remember(settings.localUncensorRules) { LocalUncensor.rules() }
+        val excluded = song.id in rules && rules[song.id] == null
+        val match by produceState<Pair<Boolean, String?>?>(null, song, catalog, library, rules) {
+            value =
+                withContext(Dispatchers.IO) {
+                    LocalUncensor.listed(song) to LocalUncensor.fileFor(song)?.name
+                }
+        }
+        val path = match?.second
+        val pickTitle = stringResource(Res.string.local_uncensor_bind, song.title)
+        StorageSettingRow(
+            title = pickTitle,
+            subtitle =
+                when {
+                    path != null -> {
+                        stringResource(Res.string.local_uncensor_found, path)
+                    }
+
+                    match?.first == true && !excluded && song.id !in rules -> {
+                        stringResource(
+                            if (settings.localUncensorAutoStream) {
+                                Res.string.local_uncensor_missing_stream
+                            } else {
+                                Res.string.local_uncensor_missing
+                            },
+                        )
+                    }
+
+                    else -> {
+                        rules[song.id] ?: song.artists.joinToString { it.name }
+                    }
+                },
+            enabled = !busy,
+            onClick = {
+                perform(Res.string.local_uncensor_error) {
+                    pickDesktopFile(pickTitle, LocalUncensor.extensions)?.let { file ->
+                        withContext(Dispatchers.IO) { LocalUncensor.setRule(song.id, file) }
+                    }
+                }
+            },
+        )
+        if (!excluded) {
+            StorageSettingRow(
+                title = stringResource(Res.string.local_uncensor_download),
+                subtitle = LocalUncensor.downloadDir.absolutePath,
+                enabled = !busy,
+                onClick = {
+                    perform(Res.string.local_uncensor_error) {
+                        val file =
+                            withContext(Dispatchers.IO) {
+                                SoundCloudUncensor.download(song, LocalUncensor.downloadDir)
+                            }
+                        require(file != null)
+                    }
+                },
+            )
+            StorageSettingRow(
+                title = stringResource(Res.string.local_uncensor_exclude),
+                isLast = song.id !in rules,
+                enabled = !busy,
+                onClick = { LocalUncensor.setRule(song.id, null) },
+            )
+        }
+        if (song.id in rules) {
+            StorageSettingRow(
+                title = stringResource(Res.string.local_uncensor_reset),
+                subtitle = if (excluded) stringResource(Res.string.local_uncensor_exclude) else null,
+                isLast = true,
+                enabled = !busy,
+                onClick = { LocalUncensor.reset(song.id) },
+            )
+        }
+    }
+}

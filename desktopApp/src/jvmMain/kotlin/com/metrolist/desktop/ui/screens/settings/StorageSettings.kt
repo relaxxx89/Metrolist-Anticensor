@@ -408,6 +408,7 @@ fun StorageSettingsScreen(
                     },
                 )
             }
+            LocalUncensorSettings(busy, ::perform)
             DesktopStorageSection(downloadsTitle, listOf("download", "storage", "directory", "folder", "path")) {
                 StorageSettingRow(
                     stringResource(Res.string.downloaded_songs),
@@ -523,7 +524,7 @@ fun StorageSettingsScreen(
 }
 
 @Composable
-private fun DesktopStorageSection(
+internal fun DesktopStorageSection(
     title: String,
     keywords: List<String>,
     content: @Composable ColumnScope.() -> Unit,

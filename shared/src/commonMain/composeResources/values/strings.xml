@@ -210,6 +210,14 @@
     <string name="delete">Delete</string>
     <!-- Translators: Imperative action label for remove from queue in the desktop player and playback queue. -->
     <string name="remove_from_queue">Remove from queue</string>
+    <string name="uncensor_menu_bind">Choose local recording</string>
+    <string name="uncensor_menu_choose_for">Choose a local recording for %1$s</string>
+    <string name="uncensor_menu_exclude">Never replace this song</string>
+    <string name="uncensor_menu_reset">Restore automatic matching</string>
+    <string name="uncensor_menu_replaced">Local uncensored replacement</string>
+    <string name="uncensor_menu_badge">[U]</string>
+    <string name="uncensor_menu_found">Local replacement: %1$s</string>
+    <string name="uncensor_menu_error">Choose a readable audio file.</string>
     <!-- Translators: Button in the manual lyrics search dialog that opens a web search for the song's lyrics. -->
     <string name="search_online">Search online</string>
     <!-- Translators: Short form of Search online, used when the full label does not fit beside Cancel and Search in the manual lyrics search dialog. Keep it to one short word if possible. -->
@@ -519,6 +527,22 @@
     <string name="queue">Queue</string>
     <!-- Translators: Small header above the queue title at the top of the classic player. -->
     <string name="now_playing">Now playing</string>
+    <!-- Translators: Compact badge in the desktop now-playing bar shown while a local uncensored recording is loaded for the current song. -->
+    <string name="uncensor_ab_badge">Uncensored</string>
+    <!-- Translators: Compact badge in the desktop now-playing bar shown while the original audio is loaded for a song that also has a local uncensored recording. -->
+    <string name="uncensor_ab_badge_original">Original</string>
+    <!-- Translators: Accessibility label for the disabled uncensored badge in the desktop now-playing bar when switching audio is unavailable in the current playback context, such as while casting, in a listening session, or in video mode. -->
+    <string name="uncensor_ab_unavailable">Switching audio is unavailable now</string>
+    <!-- Translators: Accessibility label for the uncensored badge in the desktop now-playing bar; activating it plays the original downloaded or cached audio instead of the local uncensored recording. -->
+    <string name="uncensor_ab_to_original">Switch to original audio</string>
+    <!-- Translators: Accessibility label for the uncensored badge in the desktop now-playing bar; activating it plays the local uncensored recording instead of the original audio. -->
+    <string name="uncensor_ab_to_uncensored">Switch to uncensored audio</string>
+    <!-- Translators: Accessibility label for the uncensored badge in the desktop now-playing bar while the audio source is being switched. -->
+    <string name="uncensor_ab_switching">Switching audio</string>
+    <!-- Translators: Accessibility label for the disabled uncensored badge in the desktop now-playing bar when no original audio is available offline. -->
+    <string name="uncensor_ab_original_unavailable">Original audio is not available offline</string>
+    <!-- Translators: Accessibility label for the disabled uncensored badge in the desktop now-playing bar when no local uncensored recording is available. -->
+    <string name="uncensor_ab_local_unavailable">No local uncensored recording is available</string>
     <!-- Translators: Option or section label for persistent queue in the settings. -->
     <string name="persistent_queue">Restore queue on startup</string>
     <!-- Translators: Supporting text beneath the persistent queue option in the settings. -->
@@ -725,7 +749,48 @@
     <string name="explicit_only">Explicit songs only</string>
     <!-- Translators: Supporting text beneath the explicit only option in the settings. -->
     <string name="explicit_only_desc">Hide songs that are not marked explicit</string>
-
+    <string name="local_uncensor">Metrolist Uncensor</string>
+    <string name="local_uncensor_enable">Use local replacements</string>
+    <string name="local_uncensor_description">Automatically check FckCensorData for updates and match local recordings by artist, title and duration.</string>
+    <string name="local_uncensor_auto_stream">Stream missing songs from SoundCloud automatically</string>
+    <string name="local_uncensor_auto_stream_desc">Play the best uncensored SoundCloud recording in place, like spicetify-uncensor. Nothing is saved to your music folder unless you download it below.</string>
+    <string name="local_uncensor_download">Download from SoundCloud</string>
+    <string name="local_uncensor_folder">Music folder and subfolders</string>
+    <string name="local_uncensor_folder_hint">%1$s · Indexed recordings: %2$d</string>
+    <string name="local_uncensor_update">Refresh FckCensorData now</string>
+    <string name="local_uncensor_empty">Waiting for the first successful background update from GitHub.</string>
+    <string name="local_uncensor_count">Songs in the list: %1$d</string>
+    <string name="local_uncensor_found">Local replacement: %1$s</string>
+    <string name="local_uncensor_missing">Listed in FckCensorData. No unique matching recording in your music folder.</string>
+    <string name="local_uncensor_missing_stream">Listed in FckCensorData. It will be streamed from SoundCloud when played.</string>
+    <string name="local_uncensor_auto_folder">Use the system music folder</string>
+    <string name="local_uncensor_update_error">Could not update FckCensorData. The previous list is unchanged.</string>
+    <string name="local_uncensor_bind">Choose a local recording for %1$s</string>
+    <string name="local_uncensor_exclude">Never replace this song</string>
+    <string name="local_uncensor_reset">Restore automatic matching</string>
+    <string name="local_uncensor_error">Choose a readable audio file or folder.</string>
+    <string name="uncensor_manager_stats">Local index: %1$d recordings in %2$d titles</string>
+    <string name="uncensor_manager_stats_rules">Manual matches: %1$d · Exclusions: %2$d</string>
+    <string name="uncensor_manager_rules_title">Manual matches and exclusions</string>
+    <string name="uncensor_manager_rules_empty">No manual matches or exclusions yet.</string>
+    <string name="uncensor_manager_search_hint">Search by video ID or file name</string>
+    <string name="uncensor_manager_excluded">Excluded — automatic matching is off for this song</string>
+    <string name="uncensor_manager_reset_action">Reset</string>
+    <string name="uncensor_manager_matches_title">Close local matches for this song</string>
+    <string name="uncensor_manager_no_matches">No close local matches in the indexed folder.</string>
+    <string name="uncensor_manager_preview">Preview</string>
+    <string name="uncensor_manager_stop_preview">Stop preview</string>
+    <string name="uncensor_manager_use">Use this file</string>
+    <string name="uncensor_manager_preview_local_only">Preview plays only the selected local file in a separate player. Your queue is not changed.</string>
+    <string name="uncensor_manager_preview_paused_only">Preview is available only while the main player is paused. It plays at low volume in a separate player and stops when main playback starts.</string>
+    <string name="uncensor_manager_preview_unavailable">Preview is unavailable for this file.</string>
+    <string name="uncensor_manager_now_playing_local">Playing a local replacement file</string>
+    <string name="uncensor_manager_now_playing_stream">Playing a streamed replacement</string>
+    <string name="uncensor_manager_journal_title">Recent local replacements</string>
+    <string name="uncensor_manager_journal_empty">No local replacements played yet this session.</string>
+    <string name="uncensor_manager_journal_local">Local file</string>
+    <string name="uncensor_manager_duration">%1$d:%2$s</string>
+    <string name="uncensor_manager_selected">Selected</string>
     <!-- Translators: Imperative action label for backup in the Backup & Restore. -->
     <string name="action_backup">Back up</string>
     <!-- Translators: Imperative action label for restore in the Backup & Restore. -->

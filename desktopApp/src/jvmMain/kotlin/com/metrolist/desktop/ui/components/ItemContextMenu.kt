@@ -384,7 +384,7 @@ fun SongContextMenu(
                         }
                     }
                 },
-            additionalActions = additionalActions,
+            additionalActions = if (isGuest) additionalActions else additionalActions + uncensorMenuActions(song, onDismiss),
         )
     }
 }

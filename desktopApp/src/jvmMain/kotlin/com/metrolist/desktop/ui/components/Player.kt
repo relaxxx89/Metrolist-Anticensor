@@ -93,6 +93,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.metrolist.desktop.constants.BottomPlayerHeight
 import com.metrolist.desktop.deviceconnect.DesktopDeviceConnect
 import com.metrolist.desktop.state.app.AppState
@@ -102,6 +103,7 @@ import com.metrolist.desktop.state.content.PlaylistAlbumState
 import com.metrolist.desktop.state.playback.ListenTogetherState
 import com.metrolist.desktop.state.playback.LyricsState
 import com.metrolist.desktop.state.playback.PlayerState
+import com.metrolist.shared.cast.CastConnectionStatus
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.close
@@ -115,6 +117,14 @@ import com.metrolist.shared.generated.resources.pause
 import com.metrolist.shared.generated.resources.play
 import com.metrolist.shared.generated.resources.playback_reconnecting
 import com.metrolist.shared.generated.resources.previous
+import com.metrolist.shared.generated.resources.uncensor_ab_badge
+import com.metrolist.shared.generated.resources.uncensor_ab_badge_original
+import com.metrolist.shared.generated.resources.uncensor_ab_local_unavailable
+import com.metrolist.shared.generated.resources.uncensor_ab_original_unavailable
+import com.metrolist.shared.generated.resources.uncensor_ab_switching
+import com.metrolist.shared.generated.resources.uncensor_ab_to_original
+import com.metrolist.shared.generated.resources.uncensor_ab_to_uncensored
+import com.metrolist.shared.generated.resources.uncensor_ab_unavailable
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.playback.SleepTimerState
@@ -916,6 +926,7 @@ private fun PlayerBarTrackText(
             trackMarquee,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            UncensorAbBadge()
             if (PlayerState.currentTrack?.isExplicit == true) {
                 ExplicitBadge()
                 Spacer(Modifier.width(4.dp))
@@ -945,6 +956,80 @@ private fun PlayerBarTrackText(
             }
         }
     }
+}
+
+@Composable
+private fun UncensorAbBadge() {
+    val resource by PlayerState.player.currentPlaybackResource.collectAsState()
+    // Collect the contexts PlayerState.uncensorAbCanSwitch reads as plain flow values so this
+    // badge recomposes (and disables itself) as soon as casting, sync, or a load failure starts.
+    val castState by PlayerState.castManager.state.collectAsState()
+    val deviceConnectState by DesktopDeviceConnect.manager.remote.state
+        .collectAsState()
+    val isInListenTogetherRoom by ListenTogetherState.listenTogetherManager.isInRoom.collectAsState()
+    val isListenTogetherGuest = ListenTogetherState.isListenTogetherGuest()
+    val loadFailure by PlayerState.player.loadFailure.collectAsState()
+    if (!PlayerState.uncensorAbBadgeVisible(resource)) return
+    val switching = PlayerState.uncensorAbSwitching
+    val canSwitch = PlayerState.uncensorAbCanSwitch(resource)
+    val enabled =
+        canSwitch && castState.status == CastConnectionStatus.DISCONNECTED &&
+            deviceConnectState.sessionId == null && !isInListenTogetherRoom && !isListenTogetherGuest &&
+            loadFailure == null
+    val showingOriginal = PlayerState.uncensorAbShowingOriginalNow()
+    val description =
+        when {
+            switching -> stringResource(Res.string.uncensor_ab_switching)
+            !PlayerState.uncensorAbLocalAvailable -> stringResource(Res.string.uncensor_ab_local_unavailable)
+            !PlayerState.uncensorAbOriginalAvailable -> stringResource(Res.string.uncensor_ab_original_unavailable)
+            !canSwitch -> stringResource(Res.string.uncensor_ab_unavailable)
+            showingOriginal -> stringResource(Res.string.uncensor_ab_to_uncensored)
+            else -> stringResource(Res.string.uncensor_ab_to_original)
+        }
+    Surface(
+        shape = CircleShape,
+        color =
+            if (enabled || switching) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant
+            },
+        modifier =
+            Modifier
+                .height(16.dp)
+                .clickable(enabled = enabled) { PlayerState.toggleUncensorAb() }
+                .semantics { contentDescription = description },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (switching) {
+                LoadingIndicator(modifier = Modifier.size(10.dp))
+                Spacer(Modifier.width(3.dp))
+            }
+            Text(
+                text =
+                    stringResource(
+                        if (showingOriginal) {
+                            Res.string.uncensor_ab_badge_original
+                        } else {
+                            Res.string.uncensor_ab_badge
+                        },
+                    ),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 10.sp),
+                fontWeight = FontWeight.Bold,
+                color =
+                    if (enabled || switching) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+            )
+        }
+    }
+    Spacer(Modifier.width(4.dp))
 }
 
 @Composable

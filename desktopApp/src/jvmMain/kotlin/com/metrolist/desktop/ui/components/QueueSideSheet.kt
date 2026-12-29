@@ -33,6 +33,7 @@ import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.queue
 import com.metrolist.shared.generated.resources.remove_from_queue
 import com.metrolist.shared.generated.resources.removed_from_queue
+import com.metrolist.shared.generated.resources.uncensor_menu_badge
 import com.metrolist.shared.generated.resources.undo
 import com.metrolist.shared.model.RepeatMode
 import com.metrolist.shared.model.SongItem
@@ -160,6 +161,25 @@ internal fun DesktopQueueContent(
         remember(suggestedTrackFlags, likedIds, downloadedIds, isQueueLocked) {
             suggestedTrackFlags.update(likedIds, downloadedIds, isQueueLocked)
         }
+    val uncensorSongs =
+        remember(queueSongs, keyedSuggestions, metadataRevision) {
+            queueSongs + keyedSuggestions.values.map { SongMetadataState.apply(it) }
+        }
+    val uncensorResolvedIds by rememberLocalUncensorResolvedIds(uncensorSongs)
+    val uncensorBadgeLabel = stringResource(Res.string.uncensor_menu_badge)
+    // Shared QueueTrack has no badge field; the badge suffix is the queue indicator.
+    val displayTracks =
+        remember(tracks, uncensorResolvedIds, uncensorBadgeLabel) {
+            tracks.map { track ->
+                if (track.id in uncensorResolvedIds) track.copy(title = track.title + " " + uncensorBadgeLabel) else track
+            }
+        }
+    val displaySuggestedTracks =
+        remember(suggestedTracks, uncensorResolvedIds, uncensorBadgeLabel) {
+            suggestedTracks.map { track ->
+                if (track.id in uncensorResolvedIds) track.copy(title = track.title + " " + uncensorBadgeLabel) else track
+            }
+        }
     val totalDuration =
         remember(queueSongs) {
             val duration = queueSongs.sumOf { it.duration ?: 0L }.takeIf { queueSongs.all { song -> song.duration != null } }
@@ -193,8 +213,8 @@ internal fun DesktopQueueContent(
                                 trackCount = queueSongs.size,
                                 totalDuration = totalDuration,
                             ),
-                        tracks = tracks,
-                        suggestedTracks = suggestedTracks,
+                        tracks = displayTracks,
+                        suggestedTracks = displaySuggestedTracks,
                         isShuffleOn = PlayerState.shuffleEnabled,
                         repeatMode =
                             when (PlayerState.repeatMode) {
