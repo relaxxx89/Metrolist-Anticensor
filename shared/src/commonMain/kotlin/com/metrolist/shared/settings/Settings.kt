@@ -198,6 +198,7 @@ import com.metrolist.shared.constants.PlaybackClientStatsJsonKey
 import com.metrolist.shared.constants.PlaybackClientStatsLaunchesKey
 import com.metrolist.shared.constants.PlaybackEffectChopEnabledKey
 import com.metrolist.shared.constants.PlaybackEffectChopIntervalMsKey
+import com.metrolist.shared.constants.PlaybackEffectChopRepeatCountKey
 import com.metrolist.shared.constants.PlaybackEffectChopSliceMsKey
 import com.metrolist.shared.constants.PlaybackEffectLowpassHzKey
 import com.metrolist.shared.constants.PlaybackEffectReverbRoomKey
@@ -513,6 +514,7 @@ class Settings(
     var playbackEffectChopEnabled by preference(PlaybackEffectChopEnabledKey, false)
     var playbackEffectChopIntervalMs by preference(PlaybackEffectChopIntervalMsKey, 4000)
     var playbackEffectChopSliceMs by preference(PlaybackEffectChopSliceMsKey, 120)
+    var playbackEffectChopRepeatCount by preference(PlaybackEffectChopRepeatCountKey, 2)
 
     val playbackEffectConfig: PlaybackEffectConfig by derivedStateOf {
         normalizePlaybackEffectConfig(
@@ -523,6 +525,7 @@ class Settings(
                 chopEnabled = playbackEffectChopEnabled,
                 chopIntervalMs = playbackEffectChopIntervalMs,
                 chopSliceMs = playbackEffectChopSliceMs,
+                chopRepeatCount = playbackEffectChopRepeatCount,
             ),
         )
     }
@@ -535,6 +538,7 @@ class Settings(
             chopEnabled = config.chopEnabled,
             chopIntervalMs = config.chopIntervalMs.coerceIn(1000, 12000),
             chopSliceMs = config.chopSliceMs.coerceIn(40, 300),
+            chopRepeatCount = config.chopRepeatCount.coerceIn(1, 4),
         )
 
     fun applyPlaybackEffectConfig(config: PlaybackEffectConfig) {
@@ -545,6 +549,7 @@ class Settings(
         playbackEffectChopEnabled = normalized.chopEnabled
         playbackEffectChopIntervalMs = normalized.chopIntervalMs
         playbackEffectChopSliceMs = normalized.chopSliceMs
+        playbackEffectChopRepeatCount = normalized.chopRepeatCount
     }
 
     private var tempoPitchPresetsJson by preference(TempoPitchPresetsJsonKey, "[]")
@@ -570,6 +575,7 @@ class Settings(
                 chopEnabled = normalizedEffects.chopEnabled,
                 chopIntervalMs = normalizedEffects.chopIntervalMs,
                 chopSliceMs = normalizedEffects.chopSliceMs,
+                chopRepeatCount = normalizedEffects.chopRepeatCount,
             )
         if (!preset.isValid) return
         tempoPitchPresetsJson = Json.encodeToString(tempoPitchPresets + preset)

@@ -54,6 +54,8 @@ import com.metrolist.shared.generated.resources.cancel
 import com.metrolist.shared.generated.resources.delete
 import com.metrolist.shared.generated.resources.done
 import com.metrolist.shared.generated.resources.percent_symbol
+import com.metrolist.shared.generated.resources.playback_effect_chop_repeats
+import com.metrolist.shared.generated.resources.playback_effect_chop_repeats_value
 import com.metrolist.shared.generated.resources.playback_effect_chopped_repeat
 import com.metrolist.shared.generated.resources.playback_effect_chopped_repeat_hint
 import com.metrolist.shared.generated.resources.playback_effect_darkness
@@ -94,27 +96,28 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
-private const val SLOWED_REVERB_SPEED = 0.82f
-private const val CHOPPED_SCREWED_SPEED = 0.62f
+private const val SLOWED_REVERB_SPEED = 0.85f
+private const val CHOPPED_SCREWED_SPEED = 0.70f
 private const val REVERB_WET_MAX_PERCENT = 60f
 private const val DARKNESS_MAX_HZ = 16000f
 private const val DARKNESS_MIN_HZ = 800f
-private val slowedReverbPitch = semitonesToPlaybackPitch(-2.5f)
-private val choppedScrewedPitch = semitonesToPlaybackPitch(-4f)
+private val slowedReverbPitch = SLOWED_REVERB_SPEED
+private val choppedScrewedPitch = CHOPPED_SCREWED_SPEED
 private val slowedReverbEffects =
     PlaybackEffectConfig(
         reverbWet = 0.32f,
         reverbRoom = 0.85f,
-        lowpassHz = 7000f,
+        lowpassHz = 6000f,
     )
 private val choppedScrewedEffects =
     PlaybackEffectConfig(
         reverbWet = 0.14f,
         reverbRoom = 0.6f,
-        lowpassHz = 3000f,
+        lowpassHz = 3800f,
         chopEnabled = true,
         chopIntervalMs = 3500,
-        chopSliceMs = 110,
+        chopSliceMs = 160,
+        chopRepeatCount = 2,
     )
 
 private fun darknessToLowpassHz(percent: Float): Float {
@@ -311,6 +314,24 @@ fun TempoPitchControls(
                 enabled = effectsEnabled,
             )
         }
+        Spacer(Modifier.height(12.dp))
+        PlaybackEffectSlider(
+            label = stringResource(Res.string.playback_effect_chop_repeats),
+            valueText =
+                stringResource(
+                    Res.string.playback_effect_chop_repeats_value,
+                    effectConfig.chopRepeatCount.coerceIn(1, 4),
+                ),
+            value = effectConfig.chopRepeatCount.toFloat(),
+            range = 1f..4f,
+            steps = 2,
+            enabled = effectsEnabled,
+            onValueChange = { count ->
+                Settings.shared.applyPlaybackEffectConfig(
+                    Settings.shared.playbackEffectConfig.copy(chopRepeatCount = count.roundToInt().coerceIn(1, 4)),
+                )
+            },
+        )
         TextButton(modifier = Modifier.navigationPopupSource(), onClick = {
             presetName.setTextAndPlaceCursorAtEnd("")
             savingPreset = true

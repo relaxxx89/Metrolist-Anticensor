@@ -18,6 +18,7 @@ data class PlaybackEffectConfig(
     val chopEnabled: Boolean = false,
     val chopIntervalMs: Int = 4000,
     val chopSliceMs: Int = 120,
+    val chopRepeatCount: Int = 2,
 ) {
     val isActive: Boolean
         get() = reverbWet > 0.001f || lowpassHz > 0f || chopEnabled
@@ -40,6 +41,8 @@ class PlaybackEffectProcessor(
     private val chopWrapHalf = (chopFadeFrames / 2).coerceAtLeast(1)
     private val chopRing = Array(channelCount) { FloatArray(chopCapacity) }
     private val lowpassState = FloatArray(channelCount)
+    private val wetHighpassState = FloatArray(channelCount)
+    private val wetHighpassCoeff = 1f - exp(-2f * PI.toFloat() * WET_HIGHPASS_HZ / sampleRate)
     private val reverb = Reverb(sampleRate, channelCount)
 
     private var appliedConfig: PlaybackEffectConfig? = null
@@ -48,6 +51,8 @@ class PlaybackEffectProcessor(
     private var chopEnabled = false
     private var chopIntervalFrames = 0
     private var chopSliceFrames = 0
+    private var chopRepeatCount = 2
+    private var chopEventIndex = 0
 
     private var ringWritePos = 0
     private var ringFilled = 0
@@ -73,6 +78,7 @@ class PlaybackEffectProcessor(
                 chopEnabled = config.chopEnabled,
                 chopIntervalMs = config.chopIntervalMs.coerceIn(MIN_CHOP_INTERVAL_MS, MAX_CHOP_INTERVAL_MS),
                 chopSliceMs = config.chopSliceMs.coerceIn(MIN_CHOP_SLICE_MS, MAX_CHOP_SLICE_MS),
+                chopRepeatCount = config.chopRepeatCount.coerceIn(MIN_CHOP_REPEAT_COUNT, MAX_CHOP_REPEAT_COUNT),
             )
         if (normalized == appliedConfig) return
         val previous = appliedConfig
@@ -80,7 +86,10 @@ class PlaybackEffectProcessor(
         if (previous != null) {
             val reverbWasActive = previous.reverbWet > REVERB_WET_EPSILON
             val reverbIsActive = normalized.reverbWet > REVERB_WET_EPSILON
-            if (reverbWasActive && !reverbIsActive) reverb.reset()
+            if (reverbWasActive && !reverbIsActive) {
+                reverb.reset()
+                wetHighpassState.fill(0f)
+            }
             if (previous.lowpassHz > 0f && normalized.lowpassHz == 0f) lowpassState.fill(0f)
             if (previous.chopEnabled && !normalized.chopEnabled) clearChopState()
         }
@@ -96,6 +105,7 @@ class PlaybackEffectProcessor(
         chopIntervalFrames = (sampleRate.toLong() * normalized.chopIntervalMs / 1000L).toInt().coerceAtLeast(1)
         chopSliceFrames =
             (sampleRate.toLong() * normalized.chopSliceMs / 1000L).toInt().coerceAtLeast(1).coerceAtMost(chopCapacity)
+        chopRepeatCount = normalized.chopRepeatCount
         chopEnabled = normalized.chopEnabled
         val reschedule =
             previous == null ||
@@ -114,6 +124,7 @@ class PlaybackEffectProcessor(
         inputFramesProcessed = 0L
         nextChopAt = if (chopEnabled) chopIntervalFrames.toLong() else 0L
         lowpassState.fill(0f)
+        wetHighpassState.fill(0f)
         reverb.reset()
     }
 
@@ -126,6 +137,7 @@ class PlaybackEffectProcessor(
         chopActiveSliceFrames = 0
         chopSliceStart = 0
         chopPlayedFrames = 0
+        chopEventIndex = 0
     }
 
     fun processPcm16(
@@ -168,8 +180,19 @@ class PlaybackEffectProcessor(
                 chopSliceStart = start
                 chopPlayedFrames = 0
                 chopActiveSliceFrames = slice
-                chopTotalFrames = slice * 2
+                // Cycles through eight chop events so most repeats use the configured count while
+                // a few hold the slice for one or two extra plays, matching variable edits.
+                val cycle = chopEventIndex % CHOP_EVENT_CYCLE
+                val extraPlays =
+                    when (cycle) {
+                        2, 7 -> 1
+                        5 -> 2
+                        else -> 0
+                    }
+                val plays = chopRepeatCount + extraPlays
+                chopTotalFrames = slice * plays
                 chopRemaining = chopTotalFrames
+                chopEventIndex++
             }
             val chopping = chopRemaining > 0
             val fadeWeight =
@@ -225,7 +248,12 @@ class PlaybackEffectProcessor(
                 }
                 if (reverbWet > REVERB_WET_EPSILON) {
                     val wetSignal = reverb.process(channel, sample)
-                    sample = sample * (1f - reverbWet * 0.25f) + wetSignal * reverbWet
+                    // High-pass the wet path only: boomy low frequencies and modal buildup grow with
+                    // wet and room, so filtering them keeps the sub dry and avoids LF bloom.
+                    val wetLowpass = wetHighpassState[channel] + wetHighpassCoeff * (wetSignal - wetHighpassState[channel])
+                    wetHighpassState[channel] = wetLowpass
+                    val wetFiltered = wetSignal - wetLowpass
+                    sample = sample * (1f - reverbWet * 0.25f) + wetFiltered * reverbWet
                 }
                 if (lowpassCoeff > 0f) {
                     val filtered = lowpassState[channel] + lowpassCoeff * (sample - lowpassState[channel])
@@ -369,6 +397,10 @@ class PlaybackEffectProcessor(
         const val MAX_CHOP_INTERVAL_MS = 12000
         const val MIN_CHOP_SLICE_MS = 40
         const val MAX_CHOP_SLICE_MS = 300
+        const val MIN_CHOP_REPEAT_COUNT = 1
+        const val MAX_CHOP_REPEAT_COUNT = 4
+        const val CHOP_EVENT_CYCLE = 8
+        const val WET_HIGHPASS_HZ = 220f
         const val CHOP_RING_MS = 300
         const val CHOP_FADE_MS = 4
         const val REVERB_WET_EPSILON = 0.001f
