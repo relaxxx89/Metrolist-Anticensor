@@ -17,7 +17,6 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import com.metrolist.shared.ui.components.playbackAnimationDelayMillis
 import com.metrolist.shared.ui.components.playbackAnimationOrigin
-import com.metrolist.shared.utils.pacesLyricsFrames
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import kotlinx.coroutines.coroutineScope
@@ -54,7 +53,7 @@ fun rememberSmoothLyricsPositionState(
 ): LongState {
     val boundedMaxPosition = maxPosition.coerceAtLeast(0L)
     val visibility = LocalVisualWorkActive.current
-    val useFrameClock = !pacesLyricsFrames && frameInterval <= DEFAULT_LYRICS_FRAME_INTERVAL
+    val useFrameClock = frameInterval <= DEFAULT_LYRICS_FRAME_INTERVAL
     val presentationLead =
         rememberLyricsPresentationLeadProvider(
             active = compensateDisplayLatency && enabled && isPlaying && !isBuffering && !isCasting,

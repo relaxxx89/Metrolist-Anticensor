@@ -19,7 +19,6 @@ import com.metrolist.shared.model.LyricsEntry
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import com.metrolist.shared.ui.components.lyrics.words.LyricsAnimationStyle
-import com.metrolist.shared.utils.pacesLyricsFrames
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -266,7 +265,7 @@ internal fun rememberDeadlineLyricsPositionState(
             anchor = anchor,
             positionReader = if (hasLiveReader && !isCasting) ({ readPosition?.invoke() ?: positionFlow.value }) else null,
             displayLeadMs = presentationLead::leadMs,
-            awaitFrame = if (!pacesLyricsFrames) ({ block -> withFrameNanos(block) }) else null,
+            awaitFrame = { block -> withFrameNanos(block) },
             onPosition = { position.value = it },
         )
     }
