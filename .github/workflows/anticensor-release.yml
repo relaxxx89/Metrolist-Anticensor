@@ -84,9 +84,19 @@ jobs:
           should_build=true
           if [[ "$EVENT_NAME" == "schedule" && "$merged" == "false" ]]; then
             should_build=false
-            if ! gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null \
-              | grep -Fxq "Metrolist-Anticensor-linux-x64-${version}.AppImage"; then
-              echo "Release asset for ${tag} is missing; scheduling a build."
+            assets="$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            missing=()
+            for required in \
+              "Metrolist-Anticensor-linux-x64-${version}.AppImage" \
+              "Metrolist-Anticensor-windows-x64-${version}.zip" \
+              "metrolist-anticensor-bin-${version}-1-x86_64.pkg.tar.zst"; do
+              grep -Fxq "$required" <<<"$assets" || missing+=("$required")
+            done
+            if ! grep -Eq "^Metrolist-Anticensor-android-${version}(-debug)?\\.apk$" <<<"$assets"; then
+              missing+=("Android APK")
+            fi
+            if [[ ${#missing[@]} -gt 0 ]]; then
+              echo "Release assets missing for ${tag}: ${missing[*]}; scheduling a build."
               should_build=true
             fi
           fi
@@ -164,9 +174,305 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows:
+    name: Build Windows portable ZIP
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.sync.outputs.version }}
+
+    steps:
+      - name: Check out synced fork commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare desktop FFmpeg
+        uses: ./.github/actions/desktop-ffmpeg
+        with:
+          platform: windows-x86_64
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: anticensor-windows-x64
+          persist-configuration-cache: 'false'
+
+      - name: Generate installer icons
+        uses: ./.github/actions/generate-icons
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: metro-wv2-helper/global.json
+
+      - name: Build Windows login helper
+        shell: pwsh
+        run: |
+          $output = "desktopApp/src/desktopMain/resources/windows"
+          dotnet publish "metro-wv2-helper/metro-wv2-helper.csproj" --configuration Release --runtime win-x64 --self-contained true --output $output -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -p:PublishReadyToRun=true
+          if ($LASTEXITCODE -ne 0) { throw "Windows login helper build failed" }
+          if (-not (Test-Path (Join-Path $output "metro-wv2-helper.exe") -PathType Leaf)) {
+            throw "Windows login helper was not produced"
+          }
+
+      - name: Build Windows portable package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :desktopApp:assembleWindowsRelease \
+            -Pmetrolist.debug=false \
+            -Pmetrolist.verifyPackaging=false \
+            -Pmetrolist.desktop.arch=x86_64 \
+            --no-daemon \
+            --no-configuration-cache
+
+      - name: Collect and checksum Windows ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $source = "dist/Metrolist-Desktop-Windows.zip"
+          if (-not (Test-Path $source -PathType Leaf)) { throw "Windows portable ZIP was not produced" }
+          $name = "Metrolist-Anticensor-windows-x64-$env:APP_VERSION.zip"
+          $output = "dist/$name"
+          Move-Item $source $output
+          $hash = (Get-FileHash $output -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText((Join-Path $PWD "dist/$name.sha256"), "$hash  $name`n")
+          Write-Host "Built $output"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: anticensor-windows-x64
+          path: |
+            dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}.zip
+            dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Build Android APK
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.sync.outputs.version }}
+
+    steps:
+      - name: Check out synced fork commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: anticensor-android
+          persist-configuration-cache: 'false'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          accept-android-sdk-licenses: false
+          packages: ''
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: android --sdk="$ANDROID_HOME" --no-metrics sdk install platform-tools < <(yes)
+
+      - name: Prepare Android signing
+        id: signing
+        uses: ./.github/actions/prepare-android-signing
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Build Android APK
+        id: build
+        shell: bash
+        env:
+          SIGNING_AVAILABLE: ${{ steps.signing.outputs.signing_available }}
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ "$SIGNING_AVAILABLE" == "true" ]]; then
+            variant=foss
+            apk_subdir=foss/release
+            ./gradlew :androidApp:assembleFossRelease \
+              --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
+              "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+              -x :androidApp:lintVitalFossRelease
+          else
+            echo "Android signing secrets are absent; building a debug APK instead."
+            variant=debug
+            apk_subdir=standard/debug
+            ./gradlew :androidApp:assembleStandardDebug \
+              --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
+              "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+          fi
+          echo "variant=${variant}" >> "$GITHUB_OUTPUT"
+          echo "apk_subdir=${apk_subdir}" >> "$GITHUB_OUTPUT"
+
+      - name: Collect, verify and checksum APK
+        id: package
+        shell: bash
+        env:
+          VARIANT: ${{ steps.build.outputs.variant }}
+          APK_SUBDIR: ${{ steps.build.outputs.apk_subdir }}
+        run: |
+          set -euo pipefail
+          python3 scripts/collect_android_apks.py \
+            "androidApp/build/outputs/apk/${APK_SUBDIR}" dist "$APP_VERSION" "$VARIANT"
+          if [[ "$VARIANT" == "foss" ]]; then
+            source="dist/Metrolist-foss.apk"
+            output="dist/Metrolist-Anticensor-android-${APP_VERSION}.apk"
+          else
+            source="dist/metrolist-android-${APP_VERSION}-debug.apk"
+            output="dist/Metrolist-Anticensor-android-${APP_VERSION}-debug.apk"
+          fi
+          mv "$source" "$output"
+          apksigners=("$ANDROID_HOME"/build-tools/*/apksigner)
+          test -x "${apksigners[-1]}" || { echo "apksigner was not found" >&2; exit 1; }
+          "${apksigners[-1]}" verify --verbose --print-certs "$output"
+          (cd dist && sha256sum "$(basename "$output")" > "$(basename "$output").sha256")
+          echo "path=${output}" >> "$GITHUB_OUTPUT"
+          echo "checksum=${output}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: anticensor-android
+          path: |
+            ${{ steps.package.outputs.path }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 7
+
+  arch:
+    name: Build Arch Linux package
+    needs: [sync, build]
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.sync.outputs.version }}
+
+    steps:
+      - name: Download Linux AppImage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: anticensor-linux-x64
+          path: release-assets
+
+      - name: Build Arch package from the AppImage
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          version = os.environ["APP_VERSION"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          appimage_name = f"Metrolist-Anticensor-linux-x64-{version}.AppImage"
+          source = Path("release-assets") / appimage_name
+          if not source.is_file():
+              raise SystemExit(f"Missing Linux AppImage: {source}")
+          payload = source.read_bytes()
+          digest = hashlib.sha256(payload).hexdigest()
+
+          build = Path("arch-build")
+          build.mkdir(exist_ok=True)
+          (build / appimage_name).write_bytes(payload)
+          pkgbuild = f"""pkgname=metrolist-anticensor-bin
+          pkgver={version}
+          pkgrel=1
+          pkgdesc='YouTube Music desktop client (Metrolist Anticensor fork)'
+          arch=('x86_64')
+          url='https://github.com/{repository}'
+          license=('GPL-3.0-only')
+          depends=('alsa-lib' 'dbus' 'fontconfig' 'gtk3' 'hicolor-icon-theme' 'libglvnd' 'libsecret' 'libxi' 'libxrender' 'libxss' 'libxtst' 'webkit2gtk-4.1')
+          provides=('metrolist')
+          conflicts=('metrolist' 'metrolist-bin' 'metrolist-git' 'metrolist-anticensor-bin')
+          options=('!strip' '!debug')
+          noextract=("{appimage_name}")
+          source_x86_64=("{appimage_name}")
+          sha256sums_x86_64=('{digest}')
+
+          prepare() {{
+            rm -rf squashfs-root
+            chmod +x "{appimage_name}"
+            ./"{appimage_name}" --appimage-extract >/dev/null
+            sed -i -e 's|^Exec=.*|Exec=/usr/bin/metrolist %u|' -e 's|^Icon=.*|Icon=metrolist|' squashfs-root/*.desktop
+          }}
+
+          package() {{
+            cd squashfs-root
+            install -d "$pkgdir/opt/metrolist" "$pkgdir/usr/bin"
+            cp -a bin lib "$pkgdir/opt/metrolist/"
+            chmod -R u+rwX,go+rX,go-w "$pkgdir/opt/metrolist"
+            ln -s /opt/metrolist/bin/Metrolist "$pkgdir/usr/bin/metrolist"
+            install -Dm644 Metrolist.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/metrolist.png"
+            local app_id
+            app_id="$(sed -n 's/^StartupWMClass=//p' ./*.desktop)"
+            install -Dm644 ./*.desktop "$pkgdir/usr/share/applications/$app_id.desktop"
+          }}
+          """
+          (build / "PKGBUILD").write_text(pkgbuild)
+          PY
+
+          docker run --rm \
+            -v "$PWD/arch-build:/work" \
+            -w /work \
+            archlinux:base-devel \
+            bash -euxo pipefail -c '
+              useradd -m builder
+              chown -R builder:builder /work
+              runuser -u builder -- makepkg --nodeps --noconfirm --noprogress
+            '
+
+          mkdir -p dist
+          package_file="$(find arch-build -maxdepth 1 -name '*.pkg.tar.zst' -print -quit)"
+          test -n "$package_file" || { echo "Arch package was not produced" >&2; exit 1; }
+          mv "$package_file" dist/
+          package_name="$(basename "$package_file")"
+          (cd dist && sha256sum "$package_name" > "$package_name.sha256")
+          echo "path=dist/${package_name}" >> "$GITHUB_OUTPUT"
+          echo "checksum=dist/${package_name}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: anticensor-arch-x64
+          path: |
+            ${{ steps.package.outputs.path }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish fork release
-    needs: [sync, build]
+    needs: [sync, build, windows, android, arch]
     if: needs.sync.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -176,11 +482,12 @@ jobs:
       GH_REPO: ${{ github.repository }}
 
     steps:
-      - name: Download AppImage artifact
+      - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: anticensor-linux-x64
+          pattern: anticensor-*
           path: release-assets
+          merge-multiple: true
 
       - name: Create or update GitHub release
         shell: bash
@@ -194,12 +501,15 @@ jobs:
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
           {
-            echo "Automated Linux x64 build of the Metrolist Anticensor fork."
+            echo "Automated builds of the Metrolist Anticensor fork for Linux, Arch Linux, Windows and Android."
             echo
             echo "- Upstream release: [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${UPSTREAM_TAG})"
             echo "- Fork version: ${APP_VERSION}"
             echo "- Fork commit: \`${BUILD_COMMIT}\`"
-            echo "- Asset: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage\`"
+            echo "- Linux: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage\`"
+            echo "- Arch Linux: \`metrolist-anticensor-bin-${APP_VERSION}-1-x86_64.pkg.tar.zst\`"
+            echo "- Windows: \`Metrolist-Anticensor-windows-x64-${APP_VERSION}.zip\`"
+            echo "- Android: APK and SHA-256 checksum next to it"
             echo
             echo "The fork adds local uncensored recording matching and SoundCloud fallback playback to the desktop app (Settings -> Storage -> Metrolist Uncensor)."
           } > "$notes"
