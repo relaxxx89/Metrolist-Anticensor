@@ -150,7 +150,7 @@ fun PlayerMenu(
     playbackSpeed: Float,
     onPlaybackSpeedChange: (Float) -> Unit,
     playbackPitch: Float,
-    onPlaybackPitchChange: (Float) -> Unit,
+    onPlaybackPitchChange: ((Float) -> Unit)?,
     onDismiss: () -> Unit,
     onNavigateToAlbum: (String) -> Unit = {},
     onNavigateToArtist: (String) -> Unit = {},
@@ -248,6 +248,7 @@ fun PlayerMenu(
                                 onPitchChange = onPlaybackPitchChange,
                                 speedEnabled = !isInListenTogetherRoom,
                                 varispeed = Settings.shared.varispeed,
+                                effectsEnabled = onPlaybackPitchChange != null,
                                 onDone = onBack,
                             )
                         }
@@ -621,7 +622,7 @@ private fun PlaybackSpeedPage(
     speed: Float,
     onSpeedChange: (Float) -> Unit,
     pitch: Float,
-    onPitchChange: (Float) -> Unit,
+    onPitchChange: ((Float) -> Unit)?,
     speedEnabled: Boolean,
     varispeed: Boolean,
     onBack: () -> Unit,
@@ -639,7 +640,16 @@ private fun PlaybackSpeedPage(
             fontWeight = FontWeight.Bold,
         )
 
-        TempoPitchControls(speed, pitch, onSpeedChange, onPitchChange, speedEnabled, varispeed, onDone = onBack)
+        TempoPitchControls(
+            speed,
+            pitch,
+            onSpeedChange,
+            onPitchChange,
+            speedEnabled,
+            varispeed,
+            effectsEnabled = onPitchChange != null,
+            onDone = onBack,
+        )
     }
 }
 

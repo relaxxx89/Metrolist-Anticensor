@@ -6,6 +6,8 @@ import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.equalizer.MAX_AUDIO_BOOST_DB
 import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
+import com.metrolist.shared.equalizer.PlaybackEffectProcessor
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
@@ -75,6 +77,14 @@ internal class IosAudioTapState(
                 configuration = it
             }
         }
+
+    @Volatile private var effectsConfiguration = Settings.shared.playbackEffectConfig
+    private val effectsConfigurationJob =
+        scope.launch {
+            snapshotFlow { Settings.shared.playbackEffectConfig }.collect {
+                effectsConfiguration = it
+            }
+        }
     private val pitchUnitLock = SynchronizedObject()
     private var prepared = false
     private var preparedGeneration = 0L
@@ -91,6 +101,7 @@ internal class IosAudioTapState(
     var supportsFloat32 = false
     var samples = FloatArray(0)
     var equalizer: ParametricEqualizer? = null
+    var playbackEffects: PlaybackEffectProcessor? = null
 
     @Volatile var pitchUnit: IosPitchAudioUnit? = null
 
@@ -105,6 +116,8 @@ internal class IosAudioTapState(
         }
 
     fun currentConfiguration() = configuration
+
+    fun currentEffectsConfiguration() = effectsConfiguration
 
     fun preparePitchUnit(
         tap: MTAudioProcessingTapRef?,
@@ -236,11 +249,18 @@ internal class IosAudioTapState(
             for (index in 0 until sampleCount) samples[index] *= gain
         }
         eq.processPcmFloat(samples, sampleCount, gainDb)
+        val effects = playbackEffects
+        if (effects != null) {
+            val effectsConfig = effectsConfiguration
+            effects.update(effectsConfig)
+            if (effectsConfig.isActive) effects.processPcmFloat(samples, sampleCount)
+        }
         AudioSpectrumMeter.accept(samples, sampleCount, channelCount, sampleRate, eq.gainReductionDb.toFloat())
     }
 
     fun close() {
         configurationJob.cancel()
+        effectsConfigurationJob.cancel()
         pitchJob.cancel()
         releasePitchUnit()
     }
@@ -363,6 +383,7 @@ private fun prepareIosAudioTap(
     state.supportsFloat32 = format.mBitsPerChannel == 32u && format.mFormatFlags and kAudioFormatFlagIsFloat != 0u
     state.samples = FloatArray(frames * channels)
     state.equalizer = ParametricEqualizer(state.sampleRate, channels, frames)
+    state.playbackEffects = PlaybackEffectProcessor(state.sampleRate, channels)
     val details =
         mapOf(
             "tapSampleRate" to format.mSampleRate.toString(),
@@ -389,6 +410,7 @@ private fun unprepareIosAudioTap(tap: MTAudioProcessingTapRef?) {
     state.maxFrames = 0
     state.samples = FloatArray(0)
     state.equalizer = null
+    state.playbackEffects = null
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -404,6 +426,7 @@ private fun processIosAudioTap(
     val framesOut = numberFramesOut ?: return
     val sourceFlags = flagsOut ?: return
     val state = audioTapState(tap) ?: return
+    if (processingFlags and kMTAudioProcessingTapFlag_StartOfStream != 0u) state.playbackEffects?.reset()
     val pitchUnit = if (state.pitchUnitFailed) null else state.pitchUnit
     val pitch = state.pitch.value
     val status: OSStatus =
@@ -434,7 +457,14 @@ private fun processIosAudioTap(
     eq.update(current.profile)
     val gainDb = current.preampDb.coerceIn(MIN_AUDIO_PREAMP_DB, MAX_AUDIO_BOOST_DB)
     val gain = state.normalizationGain.value
-    if (gain == 1f && eq.canBypassUnityFloat(gainDb) && iosFloatAudioBuffersInRange(buffers, frames, state.channelCount)) {
+    val currentEffects = state.currentEffectsConfiguration()
+    state.playbackEffects?.update(currentEffects)
+    if (
+        gain == 1f &&
+        eq.canBypassUnityFloat(gainDb) &&
+        !currentEffects.isActive &&
+        iosFloatAudioBuffersInRange(buffers, frames, state.channelCount)
+    ) {
         if (AudioSpectrumMeter.hasConsumers.value) {
             copyIosFloatAudioBuffersToScratch(buffers, frames, state.channelCount, state.samples)?.let { sampleCount ->
                 AudioSpectrumMeter.accept(state.samples, sampleCount, state.channelCount, state.sampleRate, 0f)

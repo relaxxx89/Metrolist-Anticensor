@@ -16,4 +16,5 @@ internal fun needsIosAudioProcessingTap(
     normalizationGain: Float,
     pitch: Float,
     spectrumMeterActive: Boolean,
-): Boolean = !equalizerIdentity || normalizationGain > 1f || pitch != 1f || spectrumMeterActive
+    playbackEffectsActive: Boolean = false,
+): Boolean = !equalizerIdentity || normalizationGain > 1f || pitch != 1f || spectrumMeterActive || playbackEffectsActive

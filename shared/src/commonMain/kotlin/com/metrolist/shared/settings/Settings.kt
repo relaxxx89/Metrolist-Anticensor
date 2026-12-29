@@ -196,6 +196,12 @@ import com.metrolist.shared.constants.PlayVideosInMiniPlayerKey
 import com.metrolist.shared.constants.PlaybackClientHealthJsonKey
 import com.metrolist.shared.constants.PlaybackClientStatsJsonKey
 import com.metrolist.shared.constants.PlaybackClientStatsLaunchesKey
+import com.metrolist.shared.constants.PlaybackEffectChopEnabledKey
+import com.metrolist.shared.constants.PlaybackEffectChopIntervalMsKey
+import com.metrolist.shared.constants.PlaybackEffectChopSliceMsKey
+import com.metrolist.shared.constants.PlaybackEffectLowpassHzKey
+import com.metrolist.shared.constants.PlaybackEffectReverbRoomKey
+import com.metrolist.shared.constants.PlaybackEffectReverbWetKey
 import com.metrolist.shared.constants.PlaybackPitchKey
 import com.metrolist.shared.constants.PlaybackSpeedKey
 import com.metrolist.shared.constants.PlayerActionsAtBottomKey
@@ -277,6 +283,7 @@ import com.metrolist.shared.constants.VoiceSearchEnabledKey
 import com.metrolist.shared.constants.WrappedCardDismissedYearKey
 import com.metrolist.shared.constants.WrappedCardV141ResetKey
 import com.metrolist.shared.constants.YouTubeCanvasQualityKey
+import com.metrolist.shared.equalizer.PlaybackEffectConfig
 import com.metrolist.shared.model.CollectionSort
 import com.metrolist.shared.model.LyricsProvider
 import com.metrolist.shared.model.PlaylistPickerSort
@@ -500,6 +507,46 @@ class Settings(
     var sliderTrackThicknessDp by preference(SliderTrackThicknessDpKey, 5f)
     var playbackSpeed by preference(PlaybackSpeedKey, 1f)
     var playbackPitch by preference(PlaybackPitchKey, 1f)
+    var playbackEffectReverbWet by preference(PlaybackEffectReverbWetKey, 0f)
+    var playbackEffectReverbRoom by preference(PlaybackEffectReverbRoomKey, 0.8f)
+    var playbackEffectLowpassHz by preference(PlaybackEffectLowpassHzKey, 0f)
+    var playbackEffectChopEnabled by preference(PlaybackEffectChopEnabledKey, false)
+    var playbackEffectChopIntervalMs by preference(PlaybackEffectChopIntervalMsKey, 4000)
+    var playbackEffectChopSliceMs by preference(PlaybackEffectChopSliceMsKey, 120)
+
+    val playbackEffectConfig: PlaybackEffectConfig by derivedStateOf {
+        normalizePlaybackEffectConfig(
+            PlaybackEffectConfig(
+                reverbWet = playbackEffectReverbWet,
+                reverbRoom = playbackEffectReverbRoom,
+                lowpassHz = playbackEffectLowpassHz,
+                chopEnabled = playbackEffectChopEnabled,
+                chopIntervalMs = playbackEffectChopIntervalMs,
+                chopSliceMs = playbackEffectChopSliceMs,
+            ),
+        )
+    }
+
+    private fun normalizePlaybackEffectConfig(config: PlaybackEffectConfig): PlaybackEffectConfig =
+        PlaybackEffectConfig(
+            reverbWet = config.reverbWet.coerceIn(0f, 0.6f),
+            reverbRoom = config.reverbRoom.coerceIn(0f, 1f),
+            lowpassHz = if (config.lowpassHz > 0f) config.lowpassHz.coerceIn(800f, 16000f) else 0f,
+            chopEnabled = config.chopEnabled,
+            chopIntervalMs = config.chopIntervalMs.coerceIn(1000, 12000),
+            chopSliceMs = config.chopSliceMs.coerceIn(40, 300),
+        )
+
+    fun applyPlaybackEffectConfig(config: PlaybackEffectConfig) {
+        val normalized = normalizePlaybackEffectConfig(config)
+        playbackEffectReverbWet = normalized.reverbWet
+        playbackEffectReverbRoom = normalized.reverbRoom
+        playbackEffectLowpassHz = normalized.lowpassHz
+        playbackEffectChopEnabled = normalized.chopEnabled
+        playbackEffectChopIntervalMs = normalized.chopIntervalMs
+        playbackEffectChopSliceMs = normalized.chopSliceMs
+    }
+
     private var tempoPitchPresetsJson by preference(TempoPitchPresetsJsonKey, "[]")
 
     val tempoPitchPresets: List<TempoPitchPreset> by derivedStateOf { TempoPitchPreset.decode(tempoPitchPresetsJson) }
@@ -508,8 +555,22 @@ class Settings(
         name: String,
         speed: Float,
         pitch: Float,
+        effects: PlaybackEffectConfig = playbackEffectConfig,
     ) {
-        val preset = TempoPitchPreset(id = Uuid.random().toString(), name = name.trim(), speed = speed, pitch = pitch)
+        val normalizedEffects = normalizePlaybackEffectConfig(effects)
+        val preset =
+            TempoPitchPreset(
+                id = Uuid.random().toString(),
+                name = name.trim(),
+                speed = speed,
+                pitch = pitch,
+                reverbWet = normalizedEffects.reverbWet,
+                reverbRoom = normalizedEffects.reverbRoom,
+                lowpassHz = normalizedEffects.lowpassHz,
+                chopEnabled = normalizedEffects.chopEnabled,
+                chopIntervalMs = normalizedEffects.chopIntervalMs,
+                chopSliceMs = normalizedEffects.chopSliceMs,
+            )
         if (!preset.isValid) return
         tempoPitchPresetsJson = Json.encodeToString(tempoPitchPresets + preset)
     }

@@ -658,8 +658,9 @@ class MusicPlayer internal constructor(
                 snapshotFlow { Settings.shared.audioNormalization to Settings.shared.loudnessLevel },
                 _playbackPitch,
                 AudioSpectrumMeter.hasConsumers,
-            ) { eqIdentity, normalization, pitch, meterActive ->
-                listOf(eqIdentity, normalization, pitch, meterActive)
+                snapshotFlow { Settings.shared.playbackEffectConfig.isActive },
+            ) { eqIdentity, normalization, pitch, meterActive, effectsActive ->
+                listOf(eqIdentity, normalization, pitch, meterActive, effectsActive)
             }.distinctUntilChanged().collect {
                 ensureAudioTapIfNeeded()
             }
@@ -880,6 +881,7 @@ class MusicPlayer internal constructor(
                 normalizationGain = gain,
                 pitch = _playbackPitch.value,
                 spectrumMeterActive = AudioSpectrumMeter.hasConsumers.value,
+                playbackEffectsActive = Settings.shared.playbackEffectConfig.isActive,
             )
     }
 

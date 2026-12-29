@@ -563,6 +563,7 @@ fun PlayerMenuPanel(
     val speed by PlayerState.player.playbackSpeed.collectAsState()
     val pitch by PlayerState.player.playbackPitch.collectAsState()
     val varispeed = Settings.shared.varispeed
+    val pitchChange: ((Float) -> Unit)? = PlayerState::setPlaybackPitch
     PopupVisibility(visible = showTempoPitch) {
         AlertDialog(
             onDismissRequest = { showTempoPitch = false },
@@ -572,9 +573,10 @@ fun PlayerMenuPanel(
                     speed,
                     pitch,
                     PlayerState::setPlaybackSpeed,
-                    PlayerState::setPlaybackPitch,
+                    pitchChange,
                     speedEnabled = !isInListenTogetherRoom,
                     varispeed = varispeed,
+                    effectsEnabled = pitchChange != null,
                     onDone = { showTempoPitch = false },
                 )
             },
