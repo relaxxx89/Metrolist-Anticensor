@@ -240,6 +240,9 @@ public class FfmpegProbe {
             Loader.load(Class.forName("org.bytedeco.ffmpeg.global." + library));
         if (!avutil.av_version_info().getString().equals(args[0]))
             throw new AssertionError("Unexpected FFmpeg version");
+        // HTTPS through an HTTP proxy needs FFmpeg's separate CONNECT protocol.
+        if (!"httpproxy".equals(avformat.avio_find_protocol_name("httpproxy://127.0.0.1:8080")))
+            throw new AssertionError("Missing httpproxy protocol for HTTPS tunnels");
         for (String decoder : new String[]{"opus", "aac", "vorbis", "mp3", "flac", "alac", "pcm_s16le", "h264", "hevc", "vp8", "vp9", "libdav1d"})
             if (avcodec.avcodec_find_decoder_by_name(decoder) == null)
                 throw new AssertionError("Missing decoder " + decoder);

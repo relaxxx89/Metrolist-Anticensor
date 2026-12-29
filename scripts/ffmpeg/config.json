@@ -118,6 +118,7 @@
       "pipe",
       "http",
       "https",
+      "httpproxy",
       "tcp",
       "tls",
       "crypto",
