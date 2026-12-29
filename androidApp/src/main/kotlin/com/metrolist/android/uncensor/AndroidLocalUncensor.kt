@@ -20,6 +20,7 @@ import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
 import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.uncensor.UncensorCatalog
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,7 +37,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
-import okhttp3.Request
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,11 +46,6 @@ import kotlin.time.Duration.Companion.seconds
 
 internal object AndroidLocalUncensor {
     const val PROFILE_ID = "local-uncensor"
-    private const val CATALOG_URL = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md"
-    private const val MAX_CATALOG_BYTES = 5_000_000
-    private val headings = Regex("(?m)^## +")
-    private val trackLink = Regex("""<a href="https://music\.yandex\.ru/track/\d+">(.*?)</a>""")
-    private val artistLink = Regex("""<a href="https://music\.yandex\.ru/artist/\d+">(.*?)</a>""")
     val extensions = listOf("mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "webm")
     private val extensionSet = extensions.toSet()
     private const val MAX_SCAN_DEPTH = 16
@@ -400,46 +395,12 @@ internal object AndroidLocalUncensor {
         file.isFile && file.length() >= 1024 && file.canRead() &&
             file.extension.lowercase() in extensionSet
 
-    internal fun parseCatalog(markdown: String): Set<String> {
-        val section = headings.split(markdown, limit = 3).getOrNull(1) ?: return emptySet()
-        if (!section.contains("</table>")) return emptySet()
-
-        fun text(link: MatchResult): String =
-            link.groupValues[1]
-                .replace("&amp;", "&")
-                .replace('\t', ' ')
-                .trim()
-        return section
-            .splitToSequence("<tr>")
-            .drop(1)
-            .mapNotNull { row ->
-                val title = trackLink.find(row)?.let(::text) ?: return@mapNotNull null
-                val artists =
-                    artistLink
-                        .findAll(row)
-                        .map(::text)
-                        .filter(String::isNotBlank)
-                        .joinToString(";")
-                if (title.isBlank() || artists.isEmpty()) null else "$artists\t$title"
-            }.toSet()
-    }
-
     @Synchronized
     fun refreshCatalog(force: Boolean = false) {
+        val catalog = UncensorCatalog.fetch(sharedOkHttpClient)
         val settings = Settings.shared
-        val request = Request.Builder().url(CATALOG_URL)
-        val etag = settings.localUncensorETag
-        if (!force && settings.localUncensorCatalog.isNotEmpty() && etag.isNotBlank()) request.header("If-None-Match", etag)
-        sharedOkHttpClient.newCall(request.build()).execute().use { response ->
-            if (response.code == 304 && settings.localUncensorCatalog.isNotEmpty()) return
-            check(response.isSuccessful)
-            val data = response.body.byteStream().readNBytes(MAX_CATALOG_BYTES + 1)
-            check(data.size <= MAX_CATALOG_BYTES)
-            val catalog = parseCatalog(data.decodeToString())
-            check(catalog.isNotEmpty())
-            settings.localUncensorCatalog = catalog.sorted().joinToString("\n")
-            settings.localUncensorETag = response.header("ETag").orEmpty()
-        }
+        settings.localUncensorCatalog = catalog.sorted().joinToString("\n")
+        settings.localUncensorETag = ""
     }
 
     @Volatile private var catalog = "" to emptyMap<String, List<UncensorMatcher.Identity>>()
