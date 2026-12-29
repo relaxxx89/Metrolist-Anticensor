@@ -86,6 +86,7 @@ internal object AndroidLocalUncensor {
     ) {
         appContext = context.applicationContext
         if (!started.compareAndSet(false, true)) return
+        Timber.tag("AndroidLocalUncensor").d("Starting local uncensor service")
         val app = context.applicationContext
         scope.launch(Dispatchers.IO) {
             snapshotFlow { Settings.shared.localUncensorEnabled }.collectLatest { enabled ->
@@ -94,6 +95,12 @@ internal object AndroidLocalUncensor {
                     val interval =
                         try {
                             refreshCatalog(force = false)
+                            Timber.tag("AndroidLocalUncensor").d(
+                                "Catalog refreshed: %d songs",
+                                Settings.shared.localUncensorCatalog
+                                    .lineSequence()
+                                    .count { it.isNotBlank() },
+                            )
                             6.hours
                         } catch (error: CancellationException) {
                             throw error
@@ -114,6 +121,12 @@ internal object AndroidLocalUncensor {
                         try {
                             val scanned = scanAll(app, folder)
                             _library.value = scanned
+                            Timber.tag("AndroidLocalUncensor").d(
+                                "Scanned library folder=%s recordings=%d titles=%d",
+                                scanned.folderLabel,
+                                scanned.count,
+                                scanned.byTitle.size,
+                            )
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
@@ -536,6 +549,23 @@ internal object AndroidLocalUncensor {
         return runCatching { matchFor(context, song, rules()) != null }.getOrDefault(false)
     }
 
+    fun shouldAttemptReplacement(
+        context: Context,
+        song: SongItem,
+        allowStream: Boolean,
+    ): Boolean {
+        if (!Settings.shared.localUncensorEnabled || !supports(song)) return false
+        val overrides = rules()
+        if (runCatching { matchFor(context, song, overrides) != null }.getOrDefault(false)) return true
+        return allowStream && Settings.shared.localUncensorAutoStream &&
+            song.id !in overrides && listed(song)
+    }
+
+    fun shouldAttemptReplacement(
+        song: SongItem,
+        allowStream: Boolean,
+    ): Boolean = appContext?.let { shouldAttemptReplacement(it, song, allowStream) } ?: false
+
     fun localMatchName(
         context: Context,
         song: SongItem,
@@ -589,8 +619,23 @@ internal object AndroidLocalUncensor {
             } catch (_: Exception) {
                 null
             }
-        if (match != null) return localResource(context, song, match)
-        if (!allowStream || !Settings.shared.localUncensorAutoStream || song.id in overrides || !listed(song)) return null
-        return SoundCloudUncensor.streamResource(song)
+        if (match != null) {
+            Timber.tag("AndroidLocalUncensor").d("Using local replacement for %s: %s", song.id, match.name)
+            return localResource(context, song, match)
+        }
+        if (!allowStream || !Settings.shared.localUncensorAutoStream || song.id in overrides || !listed(song)) {
+            Timber.tag("AndroidLocalUncensor").d(
+                "No replacement candidate for %s listed=%s allowStream=%s autoStream=%s excluded=%s",
+                song.id,
+                listed(song),
+                allowStream,
+                Settings.shared.localUncensorAutoStream,
+                song.id in overrides,
+            )
+            return null
+        }
+        val streamed = SoundCloudUncensor.streamResource(song)
+        Timber.tag("AndroidLocalUncensor").d("SoundCloud replacement for %s: %s", song.id, streamed != null)
+        return streamed
     }
 }

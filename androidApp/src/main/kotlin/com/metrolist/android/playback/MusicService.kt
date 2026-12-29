@@ -73,8 +73,8 @@ import com.metrolist.android.models.PlaybackPersistenceWriter
 import com.metrolist.android.models.readPersistPlayerState
 import com.metrolist.android.models.restorePlayerState
 import com.metrolist.android.models.writePersistPlayerState
-import com.metrolist.android.utils.isAndroidTv
 import com.metrolist.android.uncensor.AndroidLocalUncensor
+import com.metrolist.android.utils.isAndroidTv
 import com.metrolist.android.widget.EXTRA_WIDGET_COMMAND_TOKEN
 import com.metrolist.android.widget.MetrolistWidgetManager
 import com.metrolist.android.widget.MusicWidgetReceiver
@@ -2597,8 +2597,15 @@ class MusicService :
         var urlRecoveryBudget: PlaybackRecoveryBudget? = null
 
         suspend fun startOnce(): Boolean {
+            val attemptUncensor =
+                !wantVideo && uncensorAllowed(wantVideo) &&
+                    AndroidLocalUncensor.shouldAttemptReplacement(
+                        this@MusicService,
+                        sourceSong,
+                        PlaybackNetworkStateStore.current.connected,
+                    )
             val cachedAudio =
-                if (!wantVideo && sourceSong.canSwitchToAudioTrack) {
+                if (!wantVideo && sourceSong.canSwitchToAudioTrack && !attemptUncensor) {
                     audioCacheManager.getCachedPlaybackResource(sourceSong)
                 } else {
                     null
@@ -2655,8 +2662,12 @@ class MusicService :
                     failure = TimeoutException("Queue stream resolution exceeded its deadline"),
                 )
             var result =
-                selection.cachedAudio?.let { PlaybackFetchResult(resource = it) }
-                    ?: resolveWithinBudget()
+                if (attemptUncensor) {
+                    resolveWithinBudget()
+                } else {
+                    selection.cachedAudio?.let { PlaybackFetchResult(resource = it) }
+                        ?: resolveWithinBudget()
+                }
             if (result.resource == null && result.failure != null && wantVideo) {
                 try {
                     cachedAudioResource(wantVideo = true, videoResolutionFailed = true) {

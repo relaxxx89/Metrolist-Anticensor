@@ -5,6 +5,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.media3.common.Player
 import com.metrolist.android.deviceconnect.AndroidDeviceConnect
 import com.metrolist.android.listentogether.AndroidListenTogetherManager
+import com.metrolist.android.uncensor.AndroidLocalUncensor
 import com.metrolist.innertubex.extraction.strategy.PlaybackClientCatalog
 import com.metrolist.shared.api.musicvideo.MusicVideoResolver
 import com.metrolist.shared.model.SongItem
@@ -521,8 +522,11 @@ internal class AndroidQueueTransitions(
         attempt: NextTrackPreloadAttempt,
     ): Boolean {
         val preloadAudioQuality = Settings.shared.audioQuality
+        val attemptUncensor =
+            !wantNextVideo &&
+                AndroidLocalUncensor.shouldAttemptReplacement(sourceSong, PlaybackNetworkStateStore.current.connected)
         val cachedAudio =
-            if (!wantNextVideo && sourceSong.canSwitchToAudioTrack) {
+            if (!wantNextVideo && sourceSong.canSwitchToAudioTrack && !attemptUncensor) {
                 audioCacheManager.getCachedPlaybackResource(sourceSong)
             } else {
                 null
@@ -547,7 +551,12 @@ internal class AndroidQueueTransitions(
             )
         var playbackSong = selection.song
         var playbackPositionMs = selection.positionMs
-        var resource = selection.cachedAudio ?: fetchPlaybackResource(playbackSong, wantNextVideo, false)
+        var resource =
+            if (attemptUncensor) {
+                fetchPlaybackResource(playbackSong, false, false)
+            } else {
+                selection.cachedAudio ?: fetchPlaybackResource(playbackSong, wantNextVideo, false)
+            }
         if (resource == null && playbackSong.id != nextSong.id) {
             playbackSong = sourceSong
             playbackPositionMs = 0L

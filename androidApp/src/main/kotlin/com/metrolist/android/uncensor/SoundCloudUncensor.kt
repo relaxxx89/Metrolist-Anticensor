@@ -7,6 +7,7 @@
 
 package com.metrolist.android.uncensor
 
+import androidx.media3.common.MimeTypes
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.state.GlobalYouTube
@@ -213,11 +214,15 @@ internal object SoundCloudUncensor {
             perceptualLoudnessDb = null,
             contentLengthBytes = cached.contentLengthBytes,
             mimeType =
-                resolved.transcoding.format
-                    ?.mime_type
-                    ?.substringBefore(';')
-                    ?.trim()
-                    ?.takeIf(String::isNotBlank),
+                if (hls) {
+                    MimeTypes.APPLICATION_M3U8
+                } else {
+                    resolved.transcoding.format
+                        ?.mime_type
+                        ?.substringBefore(';')
+                        ?.trim()
+                        ?.takeIf(String::isNotBlank)
+                },
             durationSeconds = song.duration ?: resolved.track.durationMs?.div(1000),
             clientName = "soundcloud",
             profileId = PROFILE_ID,
