@@ -428,6 +428,7 @@ fun registerWindowsPortableArchive(
             }
         }
     val appDir = layout.buildDirectory.dir("compose/binaries/$appDirectory/app/Metrolist")
+    val tunLauncherFile = file("src/windowsMain/Metrolist-TUN.cmd")
     tasks.register<Zip>(taskName) {
         group = "distribution"
         description = "Assembles the $buildType portable Windows ZIP."
@@ -447,6 +448,7 @@ fun registerWindowsPortableArchive(
             exclude("install-manifest.json")
         }
         from(manifestFile)
+        from(tunLauncherFile)
 
         doFirst {
             if (!org.gradle.internal.os.OperatingSystem
@@ -454,6 +456,9 @@ fun registerWindowsPortableArchive(
                     .isWindows
             ) {
                 throw GradleException("$taskName can only run on Windows")
+            }
+            if (!tunLauncherFile.isFile) {
+                throw GradleException("Windows TUN launcher is missing at ${tunLauncherFile.absolutePath}")
             }
             val directory = appDir.get().asFile
             if (!directory.isDirectory || !directory.resolve("Metrolist.exe").isFile) {
