@@ -2,7 +2,7 @@
 
 ## Requirements and download
 
-Use Windows 10 or later on x64 or ARM64. Choose the stable installer for your architecture when available, or the portable ZIP, through [the download channels](README.md#get-the-package). Upstream ships a native x64 executable and bundles Java on ARM64. This fork bundles Java in `Metrolist-Anticensor-windows-x64-<version>.zip`. Login requires Microsoft Edge WebView2 Runtime.
+Use Windows 10 or later on x64 or ARM64. Choose the stable installer for your architecture when available, or the portable ZIP, through [the download channels](README.md#get-the-package). The x64 package is a native executable that needs no Java; the ARM64 package includes Java. Login requires Microsoft Edge WebView2 Runtime.
 
 ## Install and verify
 
@@ -33,13 +33,3 @@ Uninstall a registered copy through Windows Settings, Apps. For portable copies,
 ## Common problems
 
 Confirm the source and checksum before allowing a blocked download. Do not disable Windows security globally. For failed login, check WebView2 Runtime and the bundled helper. Include the [desktop log](../desktop.md#logs-and-profiling) in a failure report.
-
-### Home does not load behind a TUN-mode client (portable ZIP only)
-
-The Windows JVM ZIP from this fork includes `Metrolist-TUN.cmd` beside `Metrolist.exe`. Try it if Home times out over a VPN tunnel.
-
-1. Exit Metrolist from the system tray. Closing the window can leave the old process running.
-2. If you added the two flags below to `app\Metrolist.cfg`, remove them or restore your original file from backup before comparing launches.
-3. Run `Metrolist-TUN.cmd` without administrator privileges and check Home. To return to normal startup, exit from the tray again and run `Metrolist.exe`.
-
-The script appends `-Djava.net.preferIPv4Stack=true` and `-Djdk.tls.namedGroups=x25519,secp256r1,secp384r1` to `JAVA_TOOL_OPTIONS` for this launch only. The JVM cannot use IPv6 or negotiate the hybrid post-quantum group `X25519MLKEM768` in this mode. The script does not set a proxy.
