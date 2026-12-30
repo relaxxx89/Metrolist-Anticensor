@@ -67,8 +67,10 @@ import kotlin.concurrent.Volatile
 internal class IosAudioTapState(
     val scope: CoroutineScope,
     val normalizationGain: StateFlow<Float>,
+    val liveNormalization: StateFlow<Boolean>,
     val pitch: StateFlow<Float>,
     val pitchAvailable: MutableStateFlow<Boolean>,
+    private val onLiveLoudnessMeasured: ((Double) -> Unit)?,
 ) {
     @Volatile private var configuration = EqualizerProfiles.configuration
     private val configurationJob =
@@ -102,6 +104,10 @@ internal class IosAudioTapState(
     var samples = FloatArray(0)
     var equalizer: ParametricEqualizer? = null
     var playbackEffects: PlaybackEffectProcessor? = null
+    var limiter: LookaheadLimiter? = null
+    var liveNormalizer: LiveLoudnessNormalizer? = null
+    private var prevLiveGain = 1f
+    private var framesSinceReport = 0L
 
     @Volatile var pitchUnit: IosPitchAudioUnit? = null
 
@@ -239,14 +245,24 @@ internal class IosAudioTapState(
         }
     }
 
+    fun resetLiveNormalization() {
+        liveNormalizer?.reset()
+        prevLiveGain = 1f
+        framesSinceReport = 0L
+    }
+
     fun process(
         sampleCount: Int,
         gain: Float,
         gainDb: Double,
+        live: Boolean,
     ) {
         val eq = equalizer ?: return
-        if (gain != 1f) {
-            for (index in 0 until sampleCount) samples[index] *= gain
+        if (!live) {
+            val attenuation = if (gain < 1f) gain else 1f
+            if (attenuation != 1f) {
+                for (index in 0 until sampleCount) samples[index] *= attenuation
+            }
         }
         eq.processPcmFloat(samples, sampleCount, gainDb)
         val effects = playbackEffects
@@ -255,7 +271,37 @@ internal class IosAudioTapState(
             effects.update(effectsConfig)
             if (effectsConfig.isActive) effects.processPcmFloat(samples, sampleCount)
         }
+        if (live) {
+            processLiveNormalization(sampleCount)
+        } else if (gain > 1f) {
+            for (index in 0 until sampleCount) samples[index] *= gain
+            limiter?.processPcmFloat(samples, sampleCount)
+        }
         AudioSpectrumMeter.accept(samples, sampleCount, channelCount, sampleRate, eq.gainReductionDb.toFloat())
+    }
+
+    private fun processLiveNormalization(sampleCount: Int) {
+        val normalizer = liveNormalizer ?: return
+        normalizer.targetLufs = Settings.shared.loudnessLevel.targetLufs
+        normalizer.processPcmFloat(samples, sampleCount)
+        val from = prevLiveGain
+        val to = normalizer.gain
+        if (from != 1f || to != 1f) {
+            for (index in 0 until sampleCount) {
+                val progress = if (sampleCount <= 1) 1f else index.toFloat() / (sampleCount - 1)
+                samples[index] *= from + (to - from) * progress
+            }
+        }
+        limiter?.processPcmFloat(samples, sampleCount)
+        prevLiveGain = to
+        framesSinceReport += (sampleCount / channelCount.coerceAtLeast(1)).toLong()
+        val integrated = normalizer.integratedLoudnessLufs
+        if (normalizer.gatedSeconds >= REPORT_MIN_GATED_SECONDS && integrated != null &&
+            framesSinceReport >= REPORT_INTERVAL_SECONDS * sampleRate
+        ) {
+            framesSinceReport = 0L
+            onLiveLoudnessMeasured?.invoke(integrated)
+        }
     }
 
     fun close() {
@@ -263,6 +309,11 @@ internal class IosAudioTapState(
         effectsConfigurationJob.cancel()
         pitchJob.cancel()
         releasePitchUnit()
+    }
+
+    private companion object {
+        const val REPORT_MIN_GATED_SECONDS = 20.0
+        const val REPORT_INTERVAL_SECONDS = 15L
     }
 }
 
@@ -272,8 +323,10 @@ internal fun installIosAudioProcessingTap(
     asset: AVAsset,
     item: AVPlayerItem,
     normalizationGain: StateFlow<Float>,
+    liveNormalization: StateFlow<Boolean>,
     pitch: StateFlow<Float>,
     pitchAvailable: MutableStateFlow<Boolean>,
+    onLiveLoudnessMeasured: ((Double) -> Unit)? = null,
     onReady: (Boolean) -> Unit,
 ) {
     asset.loadTracksWithMediaType(AVMediaTypeAudio) { tracks, error ->
@@ -295,7 +348,7 @@ internal fun installIosAudioProcessingTap(
             return@loadTracksWithMediaType
         }
         val tap =
-            createIosAudioProcessingTap(scope, normalizationGain, pitch, pitchAvailable) ?: run {
+            createIosAudioProcessingTap(scope, normalizationGain, liveNormalization, pitch, pitchAvailable, onLiveLoudnessMeasured) ?: run {
                 PlaybackEventLog.error(
                     PlaybackEventKind.PLAYER,
                     "AVFoundation could not create an audio processing tap",
@@ -318,10 +371,12 @@ internal fun installIosAudioProcessingTap(
 private fun createIosAudioProcessingTap(
     scope: CoroutineScope,
     normalizationGain: StateFlow<Float>,
+    liveNormalization: StateFlow<Boolean>,
     pitch: StateFlow<Float>,
     pitchAvailable: MutableStateFlow<Boolean>,
+    onLiveLoudnessMeasured: ((Double) -> Unit)?,
 ): MTAudioProcessingTapRef? {
-    val state = IosAudioTapState(scope, normalizationGain, pitch, pitchAvailable)
+    val state = IosAudioTapState(scope, normalizationGain, liveNormalization, pitch, pitchAvailable, onLiveLoudnessMeasured)
     val stableState = StableRef.create(state)
     return memScoped {
         val callbacks = alloc<MTAudioProcessingTapCallbacks>()
@@ -384,6 +439,9 @@ private fun prepareIosAudioTap(
     state.samples = FloatArray(frames * channels)
     state.equalizer = ParametricEqualizer(state.sampleRate, channels, frames)
     state.playbackEffects = PlaybackEffectProcessor(state.sampleRate, channels)
+    state.limiter = LookaheadLimiter(state.sampleRate, channels)
+    state.liveNormalizer = LiveLoudnessNormalizer(state.sampleRate, channels, Settings.shared.loudnessLevel.targetLufs)
+    state.resetLiveNormalization()
     val details =
         mapOf(
             "tapSampleRate" to format.mSampleRate.toString(),
@@ -411,6 +469,9 @@ private fun unprepareIosAudioTap(tap: MTAudioProcessingTapRef?) {
     state.samples = FloatArray(0)
     state.equalizer = null
     state.playbackEffects = null
+    state.limiter = null
+    state.liveNormalizer = null
+    state.resetLiveNormalization()
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -426,7 +487,11 @@ private fun processIosAudioTap(
     val framesOut = numberFramesOut ?: return
     val sourceFlags = flagsOut ?: return
     val state = audioTapState(tap) ?: return
-    if (processingFlags and kMTAudioProcessingTapFlag_StartOfStream != 0u) state.playbackEffects?.reset()
+    if (processingFlags and kMTAudioProcessingTapFlag_StartOfStream != 0u) {
+        state.playbackEffects?.reset()
+        state.limiter?.reset()
+        state.resetLiveNormalization()
+    }
     val pitchUnit = if (state.pitchUnitFailed) null else state.pitchUnit
     val pitch = state.pitch.value
     val status: OSStatus =
@@ -457,9 +522,11 @@ private fun processIosAudioTap(
     eq.update(current.profile)
     val gainDb = current.preampDb.coerceIn(MIN_AUDIO_PREAMP_DB, MAX_AUDIO_BOOST_DB)
     val gain = state.normalizationGain.value
+    val live = state.liveNormalization.value
     val currentEffects = state.currentEffectsConfiguration()
     state.playbackEffects?.update(currentEffects)
     if (
+        !live &&
         gain == 1f &&
         eq.canBypassUnityFloat(gainDb) &&
         !currentEffects.isActive &&
@@ -473,7 +540,7 @@ private fun processIosAudioTap(
         return
     }
     processIosFloatAudioBuffers(buffers, frames, state.channelCount, state.samples) { _, sampleCount ->
-        state.process(sampleCount, gain, gainDb)
+        state.process(sampleCount, gain, gainDb, live)
     }
 }
 

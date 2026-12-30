@@ -11,6 +11,7 @@ import com.metrolist.shared.equalizer.ParametricEqualizer
 import com.metrolist.shared.equalizer.PlaybackEffectProcessor
 import com.metrolist.shared.playback.ChopSyncState
 import com.metrolist.shared.playback.LiveLoudnessNormalizer
+import com.metrolist.shared.playback.LookaheadLimiter
 import com.metrolist.shared.playback.MediaChopEvent
 import com.metrolist.shared.playback.automix.AUTOMIX_HANDOFF_TOLERANCE_MS
 import com.metrolist.shared.playback.automix.AutomixSplicer
@@ -28,6 +29,7 @@ import javax.sound.sampled.LineUnavailableException
 import javax.sound.sampled.SourceDataLine
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 private data class RenderedAudioChunk(
@@ -101,6 +103,11 @@ class AudioRenderer internal constructor(
 
     @Volatile
     var normalizationGain = 1f
+
+    private val normalizationLimiter = LookaheadLimiter(sampleRate, channelCount)
+    private var limiterSamples = FloatArray(0)
+
+    @Volatile private var limiterResetPending = false
 
     @Volatile
     var chopSyncState: ChopSyncState? = null
@@ -634,6 +641,7 @@ class AudioRenderer internal constructor(
                             chunk.copyOf()
                         }
                     }
+                if (pendingOutputChunks.isNotEmpty()) limiterResetPending = true
                 replayOutputChunkIndex = 0
                 replayOutputChunkOffset = 0
                 replayOutputFrame = playedFrame
@@ -1060,6 +1068,10 @@ class AudioRenderer internal constructor(
             volumeBuffer = ByteArray(length)
         }
         val result = volumeBuffer
+        if (limiterResetPending) {
+            normalizationLimiter.reset()
+            limiterResetPending = false
+        }
         // The splice already includes the track gain. Keep only user volume and its ramp.
         val normalized = firstFrame in normalizedFrom..<normalizedUntil
         val liveActive = liveNormalizationEnabled && !liveNormalizationSuspended && !normalized
@@ -1073,33 +1085,66 @@ class AudioRenderer internal constructor(
         val frameSize = audioFormat.frameSize
         var gain = if (normalized && trackBoost < 1f) appliedVolume / trackBoost else appliedVolume
         var firstSilentByte = 0
-        var byteIdx = 0
-        val len = length - 1
-        while (byteIdx < len) {
-            if (gain != target && byteIdx % frameSize == 0) {
-                gain += (target - gain) * volumeSmoothing
-                if (abs(target - gain) < 0.0001f) {
-                    gain = target
-                    if (gain == 0f) firstSilentByte = byteIdx
-                }
-            }
-            val low = data[offset + byteIdx].toInt() and 0xFF
-            val high = data[offset + byteIdx + 1].toInt()
-            val sample = (high shl 8) or low
-            val boosted =
-                if (liveActive) {
-                    if (effectiveBoost > 1f) {
-                        normalizationBoostPcm16(sample.toShort(), effectiveBoost).toInt()
-                    } else {
-                        (sample * effectiveBoost).toInt()
+        val boostActive = (liveActive && effectiveBoost > 1f) || (!liveActive && outputBoost > 1f)
+        if (boostActive) {
+            val boostGain = if (liveActive) effectiveBoost else outputBoost
+            val sampleCount = length / 2
+            if (limiterSamples.size < sampleCount) limiterSamples = FloatArray(sampleCount)
+            var byteIdx = 0
+            var sampleIdx = 0
+            val len = length - 1
+            while (byteIdx < len) {
+                if (gain != target && byteIdx % frameSize == 0) {
+                    gain += (target - gain) * volumeSmoothing
+                    if (abs(target - gain) < 0.0001f) {
+                        gain = target
+                        if (gain == 0f) firstSilentByte = byteIdx
                     }
-                } else {
-                    normalizationBoostPcm16(sample.toShort(), outputBoost).toInt()
                 }
-            val scaled = (boosted * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            result[byteIdx] = (scaled and 0xFF).toByte()
-            result[byteIdx + 1] = ((scaled shr 8) and 0xFF).toByte()
-            byteIdx += 2
+                val low = data[offset + byteIdx].toInt() and 0xFF
+                val high = data[offset + byteIdx + 1].toInt()
+                val sample = ((high shl 8) or low) / 32768f
+                limiterSamples[sampleIdx++] = sample * boostGain * gain
+                byteIdx += 2
+            }
+            normalizationLimiter.processPcmFloat(limiterSamples, sampleCount)
+            for (index in 0 until sampleCount) {
+                val scaled =
+                    (limiterSamples[index] * 32768f)
+                        .roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                result[index * 2] = (scaled and 0xFF).toByte()
+                result[index * 2 + 1] = ((scaled shr 8) and 0xFF).toByte()
+            }
+        } else {
+            var byteIdx = 0
+            val len = length - 1
+            while (byteIdx < len) {
+                if (gain != target && byteIdx % frameSize == 0) {
+                    gain += (target - gain) * volumeSmoothing
+                    if (abs(target - gain) < 0.0001f) {
+                        gain = target
+                        if (gain == 0f) firstSilentByte = byteIdx
+                    }
+                }
+                val low = data[offset + byteIdx].toInt() and 0xFF
+                val high = data[offset + byteIdx + 1].toInt()
+                val sample = (high shl 8) or low
+                val boosted =
+                    if (liveActive) {
+                        if (effectiveBoost > 1f) {
+                            normalizationBoostPcm16(sample.toShort(), effectiveBoost).toInt()
+                        } else {
+                            (sample * effectiveBoost).toInt()
+                        }
+                    } else {
+                        normalizationBoostPcm16(sample.toShort(), outputBoost).toInt()
+                    }
+                val scaled = (boosted * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                result[byteIdx] = (scaled and 0xFF).toByte()
+                result[byteIdx + 1] = ((scaled shr 8) and 0xFF).toByte()
+                byteIdx += 2
+            }
         }
         // The ramp can still produce audible frames after the target reaches zero.
         if (endingFade && gain == 0f) fadeEndFrame = minOf(fadeEndFrame, firstFrame + firstSilentByte / frameSize)
@@ -1131,6 +1176,7 @@ class AudioRenderer internal constructor(
             resetChopSyncBase(sourceFrame)
             normalizedFrom = Long.MAX_VALUE
             normalizedUntil = Long.MAX_VALUE
+            limiterResetPending = true
             longSilenceActive = false
             hasWrittenAudio = false
             publishClockSnapshotLocked(mediaMs.coerceAtLeast(0L))
@@ -1315,6 +1361,7 @@ class AudioRenderer internal constructor(
                 appliedVolume *= automixGainRatio * normalizationGain.coerceAtLeast(1f) / nextNormalizationGain.coerceAtLeast(1f)
             }
             normalizationGain = nextNormalizationGain
+            limiterResetPending = true
             // The splice belongs to the stream that just ended; the next one counts from where it starts.
             disarmAutomix()
             sourceFrame = mediaMs * sampleRate / 1000

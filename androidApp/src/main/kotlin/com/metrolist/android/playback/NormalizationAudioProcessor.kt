@@ -7,9 +7,10 @@ import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.metrolist.shared.playback.LiveLoudnessNormalizer
-import com.metrolist.shared.playback.normalizationBoostPcm16
+import com.metrolist.shared.playback.LookaheadLimiter
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import java.nio.ByteBuffer
+import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
 internal class NormalizationAudioProcessor(
@@ -45,6 +46,10 @@ internal class NormalizationAudioProcessor(
     private var prevLiveGain = 1f
     private var framesSinceReport = 0L
     private var scratch = ShortArray(0)
+    private var limiter: LookaheadLimiter? = null
+    private var limiterRate = 0
+    private var limiterChannels = 0
+    private var floatScratch = FloatArray(0)
 
     private var pendingInput = AudioProcessor.EMPTY_BUFFER
     private var pendingOutput = AudioProcessor.EMPTY_BUFFER
@@ -75,6 +80,7 @@ internal class NormalizationAudioProcessor(
         pendingInput = AudioProcessor.EMPTY_BUFFER
         pendingOutput = AudioProcessor.EMPTY_BUFFER
         installPendingEstimator()
+        limiter?.reset()
         // The next item's PCM can reach the sink before the playlist transition reaches the app.
         val nextStreamResource = streamMetadata.playbackResource()
         if (streamResource !== nextStreamResource) {
@@ -109,6 +115,11 @@ internal class NormalizationAudioProcessor(
             estimator = LiveLoudnessNormalizer(sampleRate, channelCount, liveTargetLufs())
             resetEstimatorState()
         }
+        if (limiter == null || limiterRate != sampleRate || limiterChannels != channelCount) {
+            limiterRate = sampleRate
+            limiterChannels = channelCount
+            limiter = LookaheadLimiter(sampleRate = sampleRate, channelCount = channelCount)
+        }
     }
 
     var applyAtSplice = false
@@ -118,15 +129,37 @@ internal class NormalizationAudioProcessor(
     fun normalizeMix(pcm: ByteBuffer) {
         val gain = spliceGain
         if (gain == 1f) return
-        for (offset in pcm.position() until pcm.limit() step 2) {
-            pcm.putShort(offset, normalize(pcm.getShort(offset), gain))
+        val start = pcm.position()
+        val sampleCount = pcm.remaining() / 2
+        if (sampleCount <= 0) return
+        ensureFloatScratch(sampleCount)
+        for (index in 0 until sampleCount) {
+            floatScratch[index] = pcm.getShort(start + index * 2) / PCM16_SCALE * gain
+        }
+        limiter?.processPcmFloat(floatScratch, sampleCount)
+        for (index in 0 until sampleCount) {
+            pcm.putShort(start + index * 2, toPcm16(floatScratch[index]))
         }
     }
 
-    private fun normalize(
-        sample: Short,
-        gain: Float,
-    ) = if (gain < 1f) (sample * gain).toInt().toShort() else normalizationBoostPcm16(sample, gain)
+    private fun ensureFloatScratch(sampleCount: Int) {
+        if (floatScratch.size < sampleCount) floatScratch = FloatArray(sampleCount)
+    }
+
+    private fun toPcm16(sample: Float): Short =
+        (sample * PCM16_SCALE)
+            .roundToInt()
+            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            .toShort()
+
+    private fun writePcm16(
+        output: ByteBuffer,
+        sampleCount: Int,
+    ) {
+        for (index in 0 until sampleCount) {
+            output.putShort(toPcm16(floatScratch[index]))
+        }
+    }
 
     @Synchronized
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -150,10 +183,21 @@ internal class NormalizationAudioProcessor(
             pendingOutput = passthrough.of(inputBuffer)
             return
         }
-        val output = replaceOutputBuffer(inputBuffer.remaining())
-        while (inputBuffer.hasRemaining()) {
-            output.putShort(normalize(inputBuffer.short, gain))
+        val start = inputBuffer.position()
+        val sampleCount = inputBuffer.remaining() / 2
+        if (sampleCount <= 0) {
+            pendingInput = inputBuffer
+            pendingOutput = passthrough.of(inputBuffer)
+            return
         }
+        ensureFloatScratch(sampleCount)
+        for (index in 0 until sampleCount) {
+            floatScratch[index] = inputBuffer.getShort(start + index * 2) / PCM16_SCALE * gain
+        }
+        inputBuffer.position(start + sampleCount * 2)
+        limiter?.processPcmFloat(floatScratch, sampleCount)
+        val output = replaceOutputBuffer(sampleCount * 2)
+        writePcm16(output, sampleCount)
         output.flip()
     }
 
@@ -175,11 +219,15 @@ internal class NormalizationAudioProcessor(
         estimator.processPcm16(scratch, sampleCount)
         val from = prevLiveGain
         val to = estimator.gain
-        val output = replaceOutputBuffer(sampleCount * 2)
+        ensureFloatScratch(sampleCount)
         for (index in 0 until sampleCount) {
             val progress = if (sampleCount <= 1) 1f else index.toFloat() / (sampleCount - 1)
-            output.putShort(normalize(scratch[index], from + (to - from) * progress))
+            val gain = from + (to - from) * progress
+            floatScratch[index] = scratch[index] / PCM16_SCALE * gain
         }
+        limiter?.processPcmFloat(floatScratch, sampleCount)
+        val output = replaceOutputBuffer(sampleCount * 2)
+        writePcm16(output, sampleCount)
         output.flip()
         prevLiveGain = to
         normalizationGain = to
@@ -220,6 +268,10 @@ internal class NormalizationAudioProcessor(
         estimator = null
         estimatorRate = 0
         estimatorChannels = 0
+        limiter = null
+        limiterRate = 0
+        limiterChannels = 0
+        floatScratch = FloatArray(0)
         pendingSampleRate = 0
         pendingChannelCount = 0
         resetEstimatorState()
@@ -228,6 +280,7 @@ internal class NormalizationAudioProcessor(
     private companion object {
         const val REPORT_MIN_GATED_SECONDS = 20.0
         const val REPORT_INTERVAL_SECONDS = 15L
+        const val PCM16_SCALE = 32768f
     }
 }
 

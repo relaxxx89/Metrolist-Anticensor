@@ -830,7 +830,7 @@ class PlaybackEffectProcessor(
         const val WET_HIGHPASS_HZ = 220f
         const val CHOP_RING_MS = 900
         const val CHOP_FADE_MS = 4
-        const val SMART_CHOP_FADE_MS = 10
+        const val SMART_CHOP_FADE_MS = 16
         const val SMART_CHOP_HALF_BEAT_EVERY = 3
         val SMART_CHOP_SPACING_FACTORS = floatArrayOf(1.0f, 1.0f, 1.6f, 0.8f, 1.0f, 2.2f, 1.0f, 1.3f)
         const val REVERB_WET_EPSILON = 0.001f

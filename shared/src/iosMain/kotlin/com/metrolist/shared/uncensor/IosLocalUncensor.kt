@@ -1,0 +1,725 @@
+/*
+ * Metrolist Project (C) 2026
+ * Licensed under GPL-3.0 | See git history for contributors
+ */
+
+package com.metrolist.shared.uncensor
+
+import androidx.compose.runtime.snapshotFlow
+import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.model.isLive
+import com.metrolist.shared.model.isPodcast
+import com.metrolist.shared.model.isVideoSong
+import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.settings.IosNativeFiles
+import com.metrolist.shared.utils.Logger
+import com.metrolist.shared.youtube.playback.PlaybackResource
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.cinterop.BetaInteropApi
+import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.readBytes
+import kotlinx.cinterop.usePinned
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.duration
+import platform.CoreMedia.CMTimeGetSeconds
+import platform.Foundation.NSApplicationSupportDirectory
+import platform.Foundation.NSData
+import platform.Foundation.NSDate
+import platform.Foundation.NSDocumentDirectory
+import platform.Foundation.NSFileHandle
+import platform.Foundation.NSFileManager
+import platform.Foundation.NSFileModificationDate
+import platform.Foundation.NSFileSize
+import platform.Foundation.NSFileType
+import platform.Foundation.NSFileTypeDirectory
+import platform.Foundation.NSFileTypeRegular
+import platform.Foundation.NSNumber
+import platform.Foundation.NSSearchPathForDirectoriesInDomains
+import platform.Foundation.NSURL
+import platform.Foundation.NSUUID
+import platform.Foundation.NSUserDomainMask
+import platform.Foundation.closeFile
+import platform.Foundation.create
+import platform.Foundation.dataWithContentsOfFile
+import platform.Foundation.fileHandleForWritingAtPath
+import platform.Foundation.timeIntervalSince1970
+import platform.Foundation.writeToFile
+import kotlin.time.Duration.Companion.seconds
+
+@OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
+internal object IosLocalUncensor {
+    const val PROFILE_ID = "local-uncensor"
+
+    // Only containers iOS AVPlayer decodes directly; other formats would fail playback without fallback.
+    val extensions = listOf("mp3", "m4a", "aac", "wav")
+    private val extensionSet = extensions.toSet()
+    private const val TAG = "IosLocalUncensor"
+    private const val MAX_SCAN_DEPTH = 16
+    private const val MAX_SCAN_FILES = 20_000
+    private const val MIN_AUDIO_BYTES = 1024L
+    private const val MAX_AUDIO_BYTES = 512L * 1024L * 1024L
+    private val scanInterval = 30.seconds
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private val startLock = SynchronizedObject()
+    private var startedScope: CoroutineScope? = null
+    private val rescanSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private val scanCacheLock = SynchronizedObject()
+    private val scanCache = mutableMapOf<String, ScanEntry>()
+    private val catalogLock = SynchronizedObject()
+    private var catalogCache: Pair<String, Map<String, List<UncensorMatcher.Identity>>> = "" to emptyMap()
+    private val rulesLock = SynchronizedObject()
+    private var rulesCache: Pair<String, Map<String, String?>> = "" to emptyMap()
+    private val loudnessLock = SynchronizedObject()
+    private var loudnessStore: UncensorLoudnessStore? = null
+    private val excludedLock = SynchronizedObject()
+    private val excludedSongIds = mutableSetOf<String>()
+
+    internal data class Library(
+        val folderLabel: String,
+        val byTitle: Map<String, List<UncensorRecording>>,
+    ) {
+        val count = byTitle.values.sumOf { it.size }
+    }
+
+    private data class ScanEntry(
+        val stamp: String,
+        val name: String,
+        val recording: UncensorRecording?,
+    )
+
+    private data class Match(
+        val path: String,
+        val name: String,
+        val seconds: Long?,
+    )
+
+    private val _library = MutableStateFlow(Library("", emptyMap()))
+    val library = _library.asStateFlow()
+
+    private val documentsDirectory: String? by lazy {
+        (NSFileManager.defaultManager.URLsForDirectory(NSDocumentDirectory, NSUserDomainMask).firstOrNull() as? NSURL)?.path
+    }
+
+    val folderPath: String
+        get() = documentsDirectory?.let { "$it/Metrolist Uncensor" }.orEmpty()
+
+    private val loudnessPath: String? by lazy {
+        val support =
+            NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, true)
+                .firstOrNull() as? String ?: return@lazy null
+        "$support/Metrolist/uncensor-loudness.json"
+    }
+
+    fun start(scope: CoroutineScope) {
+        val alreadyStarted =
+            synchronized(startLock) {
+                if (startedScope === scope) {
+                    true
+                } else {
+                    startedScope = scope
+                    false
+                }
+            }
+        if (alreadyStarted) return
+        scope.coroutineContext[Job]?.invokeOnCompletion {
+            synchronized(startLock) {
+                if (startedScope === scope) startedScope = null
+            }
+        }
+        runCatching { ensureFolder() }
+        UncensorCatalog.start(scope) { error ->
+            Logger.w(TAG, "Could not refresh local uncensor catalog", error)
+        }
+        scope.launch(Dispatchers.IO) {
+            snapshotFlow { Settings.shared.localUncensorEnabled }
+                .collectLatest { enabled ->
+                    _library.value = Library(folderPath, emptyMap())
+                    if (!enabled) return@collectLatest
+                    while (currentCoroutineContext().isActive) {
+                        try {
+                            val scanned = scanAll()
+                            _library.value = scanned
+                            Logger.d(
+                                TAG,
+                                "Scanned library folder=${scanned.folderLabel} recordings=${scanned.count} titles=${scanned.byTitle.size}",
+                            )
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            Logger.w(TAG, "Could not scan local recordings", error)
+                        }
+                        withTimeoutOrNull(scanInterval) { rescanSignal.first() }
+                    }
+                }
+        }
+    }
+
+    fun requestRescan() {
+        synchronized(excludedLock) { excludedSongIds.clear() }
+        rescanSignal.tryEmit(Unit)
+    }
+
+    fun exclude(songId: String) {
+        synchronized(excludedLock) { excludedSongIds.add(songId) }
+    }
+
+    private fun isExcluded(songId: String): Boolean = synchronized(excludedLock) { songId in excludedSongIds }
+
+    private fun ensureFolder(): String? {
+        val path = folderPath
+        if (path.isEmpty()) return null
+        val fileManager = NSFileManager.defaultManager
+        if (fileManager.fileExistsAtPath(path)) return path
+        val created =
+            runCatching {
+                fileManager.createDirectoryAtPath(
+                    path,
+                    withIntermediateDirectories = true,
+                    attributes = null,
+                    error = null,
+                )
+            }.getOrDefault(false)
+        return path.takeIf { created }
+    }
+
+    private fun scanAll(): Library {
+        val folder = ensureFolder() ?: return Library(folderPath, emptyMap())
+        val fileManager = NSFileManager.defaultManager
+        val recordings = mutableMapOf<String, UncensorRecording>()
+        val seen = mutableSetOf<String>()
+        val pending = ArrayDeque<Pair<String, Int>>()
+        pending.add(folder to 0)
+        var files = 0
+        while (pending.isNotEmpty() && files < MAX_SCAN_FILES) {
+            val (directory, depth) = pending.removeLast()
+            if (depth > MAX_SCAN_DEPTH) continue
+            val names = fileManager.contentsOfDirectoryAtPath(directory, error = null)?.filterIsInstance<String>() ?: continue
+            for (name in names) {
+                if (files >= MAX_SCAN_FILES) break
+                if (name.startsWith(".")) continue
+                val path = "$directory/$name"
+                val attributes = fileManager.attributesOfItemAtPath(path, error = null) ?: continue
+                val type = attributes.get(NSFileType) as? String
+                if (type == NSFileTypeDirectory) {
+                    if (depth < MAX_SCAN_DEPTH) pending.add(path to depth + 1)
+                    continue
+                }
+                if (type != NSFileTypeRegular) continue
+                val extension = name.substringAfterLast('.', "").lowercase()
+                if (extension !in extensionSet) continue
+                val size = (attributes.get(NSFileSize) as? NSNumber)?.longLongValue ?: 0L
+                if (size < MIN_AUDIO_BYTES) continue
+                val modified = modifiedMillis(attributes)
+                files++
+                if (!seen.add(path)) continue
+                val stamp = "$size:$modified"
+                val cached = synchronized(scanCacheLock) { scanCache[path]?.takeIf { it.stamp == stamp } }
+                val recording =
+                    if (cached != null) {
+                        cached.recording
+                    } else {
+                        val tags = readAudioTags(path)
+                        UncensorMatcher.recording(path, name, tags).also { recording ->
+                            synchronized(scanCacheLock) { scanCache[path] = ScanEntry(stamp, name, recording) }
+                        }
+                    }
+                if (recording != null) recordings[path] = recording
+            }
+        }
+        val byTitle = recordings.values.groupBy { it.identity.lookup }
+        return Library(folderPath, byTitle)
+    }
+
+    private fun modifiedMillis(attributes: Map<Any?, *>): Long =
+        ((attributes.get(NSFileModificationDate) as? NSDate)?.timeIntervalSince1970 ?: 0.0)
+            .times(1000.0)
+            .toLong()
+
+    private fun readAudioTags(path: String): UncensorAudioTags? =
+        runCatching {
+            val asset = AVURLAsset(uRL = NSURL.fileURLWithPath(path), options = null)
+            val seconds =
+                CMTimeGetSeconds(asset.duration)
+                    .takeIf { it.isFinite() && it > 0.0 }
+                    ?.toLong()
+            seconds?.let { UncensorAudioTags(seconds = it) }
+        }.getOrNull()
+
+    private fun mimeTypeFromName(name: String): String? =
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "m4a", "aac" -> "audio/mp4"
+            else -> null
+        }
+
+    private fun resolveRelative(relativeName: String): String? {
+        val name = relativeName.trim()
+        if (name.isEmpty() || name.startsWith("/")) return null
+        val segments = name.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        val folder = folderPath
+        if (folder.isEmpty()) return null
+        return "$folder/$name"
+    }
+
+    private fun fileAttributes(path: String): Map<Any?, *>? =
+        runCatching { NSFileManager.defaultManager.attributesOfItemAtPath(path, error = null) }.getOrNull()
+
+    private fun isAudioFile(
+        path: String,
+        name: String,
+    ): Boolean {
+        val extension = name.substringAfterLast('.', "").lowercase()
+        if (extension !in extensionSet) return false
+        val attributes = fileAttributes(path) ?: return false
+        if (attributes.get(NSFileType) != NSFileTypeRegular) return false
+        val size = (attributes.get(NSFileSize) as? NSNumber)?.longLongValue ?: 0L
+        return size >= MIN_AUDIO_BYTES
+    }
+
+    private fun fileSize(path: String): Long {
+        val attributes = fileAttributes(path) ?: return 0L
+        return (attributes.get(NSFileSize) as? NSNumber)?.longLongValue ?: 0L
+    }
+
+    fun displayName(key: String): String = if (key.isBlank()) "" else key.trimEnd('/').substringAfterLast('/')
+
+    private fun catalogTracks(text: String): Map<String, List<UncensorMatcher.Identity>> {
+        val cached = synchronized(catalogLock) { catalogCache }
+        if (cached.first == text) return cached.second
+        val parsed = UncensorMatcher.catalog(text)
+        return synchronized(catalogLock) {
+            val current = catalogCache
+            if (current.first == text) {
+                current.second
+            } else {
+                catalogCache = text to parsed
+                parsed
+            }
+        }
+    }
+
+    fun listed(song: SongItem): Boolean {
+        val tracks = catalogTracks(Settings.shared.localUncensorCatalog)
+        val target = UncensorMatcher.song(song)
+        return tracks[target.lookup]?.any(target::matches) == true
+    }
+
+    private fun parseRulesLocked(raw: String): Map<String, String?> {
+        val cached = rulesCache
+        if (cached.first == raw) return cached.second
+        val parsed: Map<String, String?> =
+            runCatching { json.decodeFromString<Map<String, String?>>(raw) }
+                .getOrDefault(emptyMap())
+        rulesCache = raw to parsed
+        return parsed
+    }
+
+    fun rules(): Map<String, String?> {
+        val raw = Settings.shared.localUncensorRules
+        return synchronized(rulesLock) {
+            val cached = rulesCache
+            if (cached.first == raw) cached.second else parseRulesLocked(raw)
+        }
+    }
+
+    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>) {
+        synchronized(rulesLock) {
+            val updated = transform(parseRulesLocked(Settings.shared.localUncensorRules))
+            val encoded = json.encodeToString<Map<String, String?>>(updated)
+            Settings.shared.localUncensorRules = encoded
+            rulesCache = encoded to updated
+        }
+    }
+
+    fun setRule(
+        id: String,
+        relativeName: String?,
+    ) {
+        synchronized(excludedLock) { excludedSongIds.remove(id) }
+        if (relativeName != null) {
+            val path = resolveRelative(relativeName) ?: error("Invalid relative file name")
+            require(isAudioFile(path, relativeName)) { "The file is not a readable audio file" }
+        }
+        updateRules { it + (id to relativeName?.trim()) }
+    }
+
+    fun reset(id: String) {
+        updateRules { it - id }
+    }
+
+    fun supports(song: SongItem): Boolean =
+        !song.isLocal && !song.isUploaded && !song.isLive && !song.isPodcast && !song.isVideoSong && !song.id.startsWith("local_")
+
+    private fun matchFor(
+        song: SongItem,
+        overrides: Map<String, String?>,
+    ): Match? {
+        if (song.id in overrides) {
+            val raw = overrides[song.id] ?: return null
+            val name = raw.trim()
+            val path = resolveRelative(name) ?: return null
+            if (!isAudioFile(path, name)) return null
+            return Match(path, displayName(name), null)
+        }
+        val local = _library.value
+        if (!listed(song)) return null
+        val target = UncensorMatcher.song(song)
+        val best =
+            UncensorMatcher.best(target, song.duration, local.byTitle[target.lookup].orEmpty()) { recording ->
+                isAudioFile(recording.key, recording.name)
+            }
+        return best?.let { Match(it.key, it.name, it.seconds) }
+    }
+
+    fun hasLocalMatch(song: SongItem): Boolean {
+        if (!Settings.shared.localUncensorEnabled || !supports(song)) return false
+        return runCatching { matchFor(song, rules()) != null }.getOrDefault(false)
+    }
+
+    fun localMatchName(song: SongItem): String? {
+        if (!Settings.shared.localUncensorEnabled || !supports(song)) return null
+        return runCatching { matchFor(song, rules())?.name }.getOrNull()
+    }
+
+    fun shouldAttemptReplacement(
+        song: SongItem,
+        allowStream: Boolean,
+    ): Boolean {
+        if (!Settings.shared.localUncensorEnabled || !supports(song)) return false
+        if (isExcluded(song.id)) return false
+        val overrides = rules()
+        if (runCatching { matchFor(song, overrides) != null }.getOrDefault(false)) return true
+        return allowStream && Settings.shared.localUncensorAutoStream &&
+            song.id !in overrides && listed(song)
+    }
+
+    fun isReplacement(resource: PlaybackResource?): Boolean =
+        resource?.profileId == PROFILE_ID || resource?.profileId == SoundCloudStreamResolver.PROFILE_ID
+
+    private fun parseLocalLoudnessIdentity(identity: String?): Pair<Long, Long>? {
+        val raw = identity ?: return null
+        val separator = raw.indexOf(':')
+        if (separator <= 0) return null
+        val size = raw.substring(0, separator).toLongOrNull() ?: return null
+        val modified = raw.substring(separator + 1).toLongOrNull() ?: return null
+        return size to modified
+    }
+
+    private fun parseSoundCloudLoudnessIdentity(identity: String?): Long? =
+        identity
+            ?.takeIf { it.startsWith("track:") }
+            ?.removePrefix("track:")
+            ?.toLongOrNull()
+
+    private fun loudnessStoreLocked(): UncensorLoudnessStore =
+        loudnessStore ?: UncensorLoudnessStore().also { store ->
+            store.load(readTextFile(loudnessPath))
+            loudnessStore = store
+        }
+
+    private fun loudnessFor(
+        key: String,
+        size: Long,
+        modified: Long,
+    ): Double? =
+        synchronized(loudnessLock) {
+            loudnessStoreLocked().get(key, size, modified)
+        }
+
+    private fun updateLoudness(update: (UncensorLoudnessStore) -> Boolean) {
+        synchronized(loudnessLock) {
+            val store = loudnessStoreLocked()
+            if (update(store)) {
+                loudnessPath?.let { writeTextFile(it, store.serialize()) }
+            }
+        }
+    }
+
+    suspend fun recordMeasuredLoudness(
+        resource: PlaybackResource,
+        lufs: Double,
+    ) {
+        withContext(Dispatchers.IO) {
+            when (resource.profileId) {
+                PROFILE_ID -> {
+                    val (size, modified) = parseLocalLoudnessIdentity(resource.loudnessIdentity) ?: return@withContext
+                    val path = NSURL.URLWithString(resource.url)?.path ?: return@withContext
+                    updateLoudness { store -> store.put("file:$path", size, modified, lufs) }
+                }
+
+                SoundCloudStreamResolver.PROFILE_ID -> {
+                    val trackId = parseSoundCloudLoudnessIdentity(resource.loudnessIdentity) ?: return@withContext
+                    updateLoudness { store -> store.put("sc:$trackId", 0L, 0L, lufs) }
+                }
+            }
+        }
+    }
+
+    private fun localResource(
+        song: SongItem,
+        match: Match,
+    ): PlaybackResource? {
+        val url = NSURL.fileURLWithPath(match.path).absoluteString ?: return null
+        val attributes = fileAttributes(match.path)
+        val size = (attributes?.get(NSFileSize) as? NSNumber)?.longLongValue?.takeIf { it > 0L }
+        val modified = attributes?.let(::modifiedMillis) ?: 0L
+        val loudness = loudnessFor("file:${match.path}", size ?: 0L, modified)
+        val loudnessIdentity = if (size != null && modified > 0L) "$size:$modified" else null
+        return PlaybackResource(
+            videoId = song.id,
+            url = url,
+            headers = emptyMap(),
+            loudnessDb = null,
+            expiresAt = null,
+            perceptualLoudnessDb = loudness,
+            loudnessIdentity = loudnessIdentity,
+            contentLengthBytes = size,
+            mimeType = mimeTypeFromName(match.name),
+            durationSeconds = match.seconds ?: song.duration,
+            clientName = "local",
+            profileId = PROFILE_ID,
+            requireBoundedRange = false,
+            allowPlaybackTrackingFallback = true,
+        )
+    }
+
+    suspend fun resource(
+        song: SongItem,
+        allowStream: Boolean = true,
+    ): PlaybackResource? {
+        if (!Settings.shared.localUncensorEnabled || !supports(song)) return null
+        val overrides = rules()
+        val match =
+            try {
+                matchFor(song, overrides)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+        if (match != null) {
+            Logger.d(TAG, "Using local replacement for ${song.id}: ${match.name}")
+            return localResource(song, match)
+        }
+        if (!allowStream || !Settings.shared.localUncensorAutoStream || song.id in overrides || !listed(song)) {
+            return null
+        }
+        val streamed = SoundCloudStreamResolver.streamResource(song) ?: return null
+        val trackId = parseSoundCloudLoudnessIdentity(streamed.loudnessIdentity)
+        val loudness = trackId?.let { loudnessFor("sc:$it", 0L, 0L) }
+        return if (loudness != null) streamed.copy(perceptualLoudnessDb = loudness) else streamed
+    }
+
+    suspend fun downloadFromSoundCloud(song: SongItem): Boolean =
+        withContext(Dispatchers.IO) {
+            val folder = ensureFolder() ?: return@withContext false
+            val resolved =
+                try {
+                    SoundCloudStreamResolver.resolve(song)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Logger.w(TAG, "Could not resolve SoundCloud track for ${song.id}", error)
+                    null
+                } ?: return@withContext false
+            if (resolved.isHls || resolved.mimeType.orEmpty().contains("mpegurl", ignoreCase = true)) {
+                return@withContext false
+            }
+            val extension = soundCloudExtension(resolved.mimeType) ?: return@withContext false
+            val stem = fileStem(song)
+            val temporaryPath = "$folder/.$stem-${NSUUID().UUIDString}.part"
+            val destination = "$folder/$stem.$extension"
+            val fileManager = NSFileManager.defaultManager
+            try {
+                fileManager.removeItemAtPath(temporaryPath, error = null)
+                check(fileManager.createFileAtPath(temporaryPath, contents = null, attributes = null)) {
+                    "Could not create audio file"
+                }
+                val file = NSFileHandle.fileHandleForWritingAtPath(temporaryPath) ?: error("Could not open audio file")
+                val ok =
+                    try {
+                        SoundCloudStreamResolver.downloadProgressive(song) { bytes -> writeChunk(file, bytes) }
+                    } finally {
+                        runCatching { file.closeFile() }
+                    }
+                if (!ok) return@withContext false
+                if (fileManager.fileExistsAtPath(destination)) {
+                    fileManager.removeItemAtPath(destination, error = null)
+                }
+                check(fileManager.moveItemAtPath(temporaryPath, toPath = destination, error = null)) {
+                    "Could not publish audio file"
+                }
+                requestRescan()
+                true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Logger.w(TAG, "SoundCloud download failed for ${song.id}", error)
+                false
+            } finally {
+                if (fileManager.fileExistsAtPath(temporaryPath)) {
+                    fileManager.removeItemAtPath(temporaryPath, error = null)
+                }
+            }
+        }
+
+    suspend fun importPickedFile(url: NSURL): String? =
+        withContext(Dispatchers.IO) {
+            val originalName = url.lastPathComponent ?: return@withContext null
+            val extension = originalName.substringAfterLast('.', "").lowercase()
+            if (extension !in extensionSet) return@withContext null
+            val folder = ensureFolder() ?: return@withContext null
+            var temporaryPath: String? = null
+            try {
+                val copied = IosNativeFiles.copyPickedFile(url, MAX_AUDIO_BYTES)
+                temporaryPath = copied
+                val size = fileSize(copied)
+                if (size < MIN_AUDIO_BYTES || size > MAX_AUDIO_BYTES) return@withContext null
+                val stem = sanitizeStem(originalName.substringBeforeLast('.', originalName)).ifBlank { "track" }
+                val destination = uniqueDestination(folder, "$stem.$extension")
+                if (!NSFileManager.defaultManager.moveItemAtPath(copied, toPath = destination, error = null)) {
+                    return@withContext null
+                }
+                temporaryPath = null
+                destination.substringAfterLast('/')
+            } finally {
+                temporaryPath?.let { NSFileManager.defaultManager.removeItemAtPath(it, error = null) }
+            }
+        }
+
+    private fun uniqueDestination(
+        folder: String,
+        fileName: String,
+    ): String {
+        val fileManager = NSFileManager.defaultManager
+        if (!fileManager.fileExistsAtPath("$folder/$fileName")) return "$folder/$fileName"
+        val stem = fileName.substringBeforeLast('.', fileName)
+        val extension = fileName.substringAfterLast('.', "")
+        var index = 1
+        while (true) {
+            val candidate = if (extension.isEmpty()) "$stem ($index)" else "$stem ($index).$extension"
+            val path = "$folder/$candidate"
+            if (!fileManager.fileExistsAtPath(path)) return path
+            index++
+        }
+    }
+
+    private fun fileStem(song: SongItem): String {
+        val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name.trim() }.trim()
+        val title = (song.canonicalTitle ?: song.title).trim()
+        val raw = if (artist.isBlank()) title else "$artist - $title"
+        return sanitizeStem(raw).ifBlank { "track" }
+    }
+
+    private fun sanitizeStem(raw: String): String {
+        val cleaned =
+            buildString {
+                var previousSpace = false
+                for (char in raw) {
+                    if (char.isISOControl() || char in "<>:\"/\\|?*") {
+                        if (!previousSpace && isNotEmpty()) {
+                            append(' ')
+                            previousSpace = true
+                        }
+                    } else if (char.isWhitespace()) {
+                        if (!previousSpace && isNotEmpty()) {
+                            append(' ')
+                            previousSpace = true
+                        }
+                    } else {
+                        append(char)
+                        previousSpace = false
+                    }
+                }
+            }
+        var result = cleaned.trim().trimEnd('.', ' ')
+        while (result.encodeToByteArray().size > 180) {
+            result = result.dropLast(if (result.length >= 2 && result[result.length - 2].isHighSurrogate()) 2 else 1)
+        }
+        return result.trimEnd('.', ' ')
+    }
+
+    private fun soundCloudExtension(mimeType: String?): String? {
+        val mime =
+            mimeType
+                .orEmpty()
+                .substringBefore(';')
+                .trim()
+                .lowercase()
+        return when (mime) {
+            "audio/mpeg", "audio/mp3" -> "mp3"
+            "audio/mp4", "audio/aac", "audio/x-m4a" -> "m4a"
+            "audio/wav", "audio/x-wav" -> "wav"
+            else -> null
+        }
+    }
+
+    private fun writeChunk(
+        file: NSFileHandle,
+        bytes: ByteArray,
+    ) {
+        if (bytes.isEmpty()) return
+        val data = bytes.usePinned { pinned -> NSData.create(pinned.addressOf(0), bytes.size.toULong()) }
+        check(file.writeData(data, error = null)) { "Could not write audio file" }
+    }
+
+    private fun readTextFile(path: String?): String? {
+        if (path == null) return null
+        return runCatching {
+            val data = NSData.dataWithContentsOfFile(path) ?: return@runCatching null
+            val length = data.length.toInt()
+            if (length == 0) return@runCatching ""
+            val bytes = data.bytes?.readBytes(length) ?: return@runCatching null
+            bytes.decodeToString()
+        }.getOrNull()
+    }
+
+    private fun writeTextFile(
+        path: String,
+        text: String,
+    ): Boolean =
+        runCatching {
+            val directory = path.substringBeforeLast('/')
+            val fileManager = NSFileManager.defaultManager
+            if (!fileManager.fileExistsAtPath(directory)) {
+                check(
+                    fileManager.createDirectoryAtPath(
+                        directory,
+                        withIntermediateDirectories = true,
+                        attributes = null,
+                        error = null,
+                    ),
+                )
+            }
+            val bytes = text.encodeToByteArray()
+            if (bytes.isEmpty()) return@runCatching false
+            val written =
+                bytes.usePinned { pinned ->
+                    NSData.create(pinned.addressOf(0), bytes.size.toULong()).writeToFile(path, atomically = true)
+                }
+            written
+        }.getOrDefault(false)
+}

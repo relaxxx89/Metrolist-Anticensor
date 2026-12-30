@@ -400,6 +400,7 @@ kotlin {
                 implementation(libs.ktor.client.core)
                 implementation(libs.ktor.client.content.negotiation)
                 implementation(libs.ktor.client.encoding)
+                implementation(libs.ktor.client.logging)
                 implementation(libs.ktor.client.websockets)
                 implementation(libs.ktor.serialization.json)
 
@@ -460,7 +461,6 @@ kotlin {
                 dependencies {
                     implementation(project(":listenTogetherProto"))
                     compileOnly(libs.sentry)
-                    implementation(libs.ktor.client.logging)
                     implementation(libs.ktor.client.cio)
                     implementation(libs.beatweave.analysis)
                     // Metrolist runs its own model, so BeatWeave's ONNX Runtime and its 28 MB of natives stay out.

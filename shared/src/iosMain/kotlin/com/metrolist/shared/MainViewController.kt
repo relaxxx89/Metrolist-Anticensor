@@ -84,6 +84,7 @@ import com.metrolist.shared.playlist.removeStoredPlaylistCover
 import com.metrolist.shared.playlist.setStoredPlaylistCover
 import com.metrolist.shared.playlist.storeIosPlaylistCover
 import com.metrolist.shared.playlist.uploadStoredPlaylistCover
+import com.metrolist.shared.remoteapi.RemoteApiHost
 import com.metrolist.shared.settings.LibraryFilterType
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.settings.defaultOpenTabRoot
@@ -120,6 +121,7 @@ import com.metrolist.shared.ui.theme.IosDensityProvider
 import com.metrolist.shared.ui.theme.MetrolistTheme
 import com.metrolist.shared.ui.theme.parseThemeSeedColor
 import com.metrolist.shared.ui.utils.FilteredSkiaImageDecoder
+import com.metrolist.shared.uncensor.IosLocalUncensor
 import com.metrolist.shared.update.IosUpdateNotice
 import com.metrolist.shared.utils.ArtworkSizingInterceptor
 import com.metrolist.shared.utils.Logger
@@ -252,6 +254,7 @@ private fun MetrolistIOSContent() {
                 musicVideoResolver = koin.get(),
             )
         }
+    remember(appScope) { IosLocalUncensor.start(appScope) }
     IosDiscordPresenceEffect(playbackController.state, player.playbackSpeed, playbackController.externalReportingEnabled)
     DisposableEffect(playbackController, player, database, appScope) {
         IosWidgets.bind(playbackController, player, database, appScope)
@@ -572,6 +575,7 @@ private fun MetrolistIOSContent() {
                 }
             }
         } else if (showMobileApp) {
+            RemoteApiHost(database, playbackController)
             IosAppIconSyncEffect()
             LifecycleResumeEffect(player) {
                 player.setUiObserving(true)
@@ -674,7 +678,7 @@ private fun MetrolistIOSContent() {
                                             rememberScrollState(),
                                         ).padding(bottom = LocalSettingsPageBottomPadding.current),
                                 ) {
-                                    IosStorageSettingsPage(downloadManager, onDownloads)
+                                    IosStorageSettingsPage(downloadManager, playbackController, onDownloads)
                                 }
                             }
 

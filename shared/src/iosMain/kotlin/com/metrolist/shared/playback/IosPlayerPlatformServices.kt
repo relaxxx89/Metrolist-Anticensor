@@ -6,7 +6,9 @@ import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.metrolist.innertubex.extraction.ContentHints
+import com.metrolist.shared.api.artwork.DirectCanvasProvider
 import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.ui.components.clearLiquidBackgroundArtCache
 import com.metrolist.shared.ui.player.clearFullscreenArtworkBleedCache
 import com.metrolist.shared.ui.settings.IosNativeFiles
@@ -49,6 +51,7 @@ internal class IosPlayerPlatformServices(
     private val presenter: UIViewController,
 ) : PlayerPlatformServices {
     private var unregisterMemoryPressure: (() -> Unit)? = null
+    private val directCanvasProvider by lazy { DirectCanvasProvider(GlobalYouTube.client) }
 
     override fun onMemoryPressure(trim: () -> Unit) {
         unregisterMemoryPressure?.invoke()
@@ -90,7 +93,7 @@ internal class IosPlayerPlatformServices(
         album: String?,
         durationMs: Long?,
         primaryArtist: String?,
-    ): String? = null
+    ): String? = directCanvasProvider.getSpotifyCanvas(title, artist, durationMs, album, primaryArtist)
 
     override fun musicVideoCanvasHints(song: SongItem): ContentHints = song.toContentHints()
 }

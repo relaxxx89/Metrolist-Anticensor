@@ -258,7 +258,7 @@ class LiveLoudnessNormalizer(
         const val MIN_GATED_SECONDS = 2.0
         const val TRUST_SECONDS = 8.0
         const val MIN_GAIN_DB = -15.0
-        const val MAX_GAIN_DB = 9.0
+        const val MAX_GAIN_DB = NORMALIZATION_MAX_BOOST_DB
         const val MAX_GAIN_RISE_DB_PER_HOP = 0.04
         const val MAX_GAIN_FALL_DB_PER_HOP = 0.2
         const val MIN_TARGET_LUFS = -40f

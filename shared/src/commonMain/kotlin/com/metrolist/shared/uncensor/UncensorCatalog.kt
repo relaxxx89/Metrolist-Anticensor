@@ -7,8 +7,12 @@
 package com.metrolist.shared.uncensor
 
 import androidx.compose.runtime.snapshotFlow
-import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.network.bodyAsTextLimited
+import com.metrolist.shared.network.createHttpClient
 import com.metrolist.shared.settings.Settings
+import io.ktor.client.HttpClient
+import io.ktor.client.request.prepareGet
+import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,19 +27,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 
 object UncensorCatalog {
-    private const val MAX_BYTES = 8_000_000L
+    private const val MAX_BYTES = 8_000_000
 
     private val trackLink = Regex("""<a href="https://music\.yandex\.ru/track/\d+">(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
     private val artistLink = Regex("""<a href="https://music\.yandex\.ru/artist/\d+">(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
@@ -45,6 +46,7 @@ object UncensorCatalog {
     private val markdownEscapes = Regex("""\\([\\`*_{}\[\]()#+\-.!])""")
     private val headings = Regex("(?m)^## +")
     private val json = Json { ignoreUnknownKeys = true }
+    private val client: HttpClient by lazy { createHttpClient() }
 
     private val baseSources =
         listOf(
@@ -79,7 +81,7 @@ object UncensorCatalog {
                         if (!enabled) return@collectLatest
                         while (true) {
                             try {
-                                refreshGroup(settings, sharedOkHttpClient, extra)
+                                refreshGroup(settings, ::fetchCatalog, extra)
                                 delay(6.hours)
                             } catch (error: CancellationException) {
                                 throw error
@@ -93,15 +95,19 @@ object UncensorCatalog {
         }
     }
 
-    suspend fun refresh(
-        settings: Settings = Settings.shared,
-        client: OkHttpClient = sharedOkHttpClient,
+    suspend fun refresh(settings: Settings = Settings.shared) {
+        refresh(settings) { url -> fetchCatalog(url) }
+    }
+
+    internal suspend fun refresh(
+        settings: Settings,
+        fetch: suspend (String) -> String?,
     ) {
         withContext(Dispatchers.IO) {
             var failure: Exception? = null
             for (extra in listOf(false, true)) {
                 try {
-                    refreshGroup(settings, client, extra)
+                    refreshGroup(settings, fetch, extra)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
@@ -114,7 +120,7 @@ object UncensorCatalog {
 
     private suspend fun refreshGroup(
         settings: Settings,
-        client: OkHttpClient,
+        fetch: suspend (String) -> String?,
         extra: Boolean,
     ) = refreshLock.withLock {
         val result = mutableSetOf<String>()
@@ -123,15 +129,10 @@ object UncensorCatalog {
             currentCoroutineContext().ensureActive()
             if (!settings.localUncensorEnabled || (extra && !settings.localUncensorExtended)) return@withLock
             try {
-                val request = Request.Builder().url(url).build()
-                client.newCall(request).execute().use { response ->
-                    check(response.isSuccessful) { "HTTP ${response.code} for $url" }
-                    val source = response.body.source()
-                    check(!source.request(MAX_BYTES + 1)) { "Catalog response is too large: $url" }
-                    val parsed = parser(source.readUtf8())
-                    check(parsed.isNotEmpty()) { "Empty catalog: $url" }
-                    result.addAll(parsed)
-                }
+                val body = fetch(url) ?: error("Catalog request failed: $url")
+                val parsed = parser(body)
+                check(parsed.isNotEmpty()) { "Empty catalog: $url" }
+                result.addAll(parsed)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -149,6 +150,15 @@ object UncensorCatalog {
             if (extra) settings.localUncensorExtraCatalog = text else settings.localUncensorBaseCatalog = text
         }
         lastError?.let { throw it }
+    }
+
+    private suspend fun fetchCatalog(url: String): String {
+        val body =
+            client.prepareGet(url).execute { response ->
+                check(response.status.isSuccess()) { "HTTP ${response.status.value} for $url" }
+                response.bodyAsTextLimited(MAX_BYTES)
+            }
+        return checkNotNull(body) { "Catalog response is too large: $url" }
     }
 
     // Ignore Spotify audio links and verification details; only index recording metadata.
