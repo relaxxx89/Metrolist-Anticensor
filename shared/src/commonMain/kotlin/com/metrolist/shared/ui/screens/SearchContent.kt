@@ -57,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -132,6 +133,7 @@ import com.metrolist.shared.ui.components.ChipShelf
 import com.metrolist.shared.ui.components.CollectionPreviews
 import com.metrolist.shared.ui.components.ContainedLoadingIndicator
 import com.metrolist.shared.ui.components.FittingText
+import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import com.metrolist.shared.ui.components.PlaylistCoverImage
 import com.metrolist.shared.ui.components.PopupContent
 import com.metrolist.shared.ui.components.PopupVisibility
@@ -142,6 +144,7 @@ import com.metrolist.shared.ui.components.focusOutline
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.components.isAiLabeled
 import com.metrolist.shared.ui.components.loadingShimmer
+import com.metrolist.shared.ui.components.rememberScrollGatedVisualWork
 import com.metrolist.shared.ui.components.squareArtworkSlot
 import com.metrolist.shared.ui.components.visibleRecommendations
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -436,6 +439,7 @@ private fun SearchEmptyState(
     }
 
     val listState = rememberLazyListState()
+    val visualWorkActive = rememberScrollGatedVisualWork { listState.isScrollInProgress }
     DragScrollableColumn(
         state = listState,
         modifier = modifier.fillMaxWidth().desktopArrowScroll(listState),
@@ -453,15 +457,17 @@ private fun SearchEmptyState(
                         )
                         Spacer(Modifier.height(12.dp))
                         if (recentSearchItems.isVideoShelf()) {
-                            VideoShelf(
-                                items = recentSearchItems.take(10),
-                                onItemClick = onVideoItemClick,
-                                onItemLongClick = { recentItemToRemove = it },
-                                menuActionLabel = text.removeRecentSearchItemAction,
-                                isWide = isWide,
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                modifier = Modifier.focusRestorer(),
-                            )
+                            CompositionLocalProvider(LocalVisualWorkActive provides visualWorkActive) {
+                                VideoShelf(
+                                    items = recentSearchItems.take(10),
+                                    onItemClick = onVideoItemClick,
+                                    onItemLongClick = { recentItemToRemove = it },
+                                    menuActionLabel = text.removeRecentSearchItemAction,
+                                    isWide = isWide,
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    modifier = Modifier.focusRestorer(),
+                                )
+                            }
                         } else {
                             val recentSearchState = rememberLazyListState()
                             val recentSearchFling = rememberGalleryFlingBehavior()
@@ -473,14 +479,16 @@ private fun SearchEmptyState(
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                             ) {
                                 items(recentSearchItems.take(10), key = { it.id }) { item ->
-                                    RecentSearchItemCard(
-                                        item = item,
-                                        text = text,
-                                        onClick = { onRecentItemClick(item) },
-                                        onLongClickLabel = text.removeRecentSearchItemAction,
-                                        onLongClick = { recentItemToRemove = item },
-                                        isWide = isWide,
-                                    )
+                                    CompositionLocalProvider(LocalVisualWorkActive provides visualWorkActive) {
+                                        RecentSearchItemCard(
+                                            item = item,
+                                            text = text,
+                                            onClick = { onRecentItemClick(item) },
+                                            onLongClickLabel = text.removeRecentSearchItemAction,
+                                            onLongClick = { recentItemToRemove = item },
+                                            isWide = isWide,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -734,6 +742,7 @@ private fun SearchSuggestionsList(
     val recommendedItems = suggestions?.visibleRecommendations().orEmpty().take(6)
 
     val listState = rememberLazyListState()
+    val visualWorkActive = rememberScrollGatedVisualWork { listState.isScrollInProgress }
     DragScrollableColumn(
         state = listState,
         modifier =
@@ -794,14 +803,16 @@ private fun SearchSuggestionsList(
             itemsIndexed(recommendedItems, key = { index, item -> "${item.id}_$index" }) { index, item ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = ContentMaxWidth).fillMaxWidth()) {
-                        SearchRecommendationRow(
-                            item = item,
-                            text = text,
-                            shape = searchListItemShape(index, recommendedItems.size),
-                            onClick = { onItemClick(item) },
-                            onLongClick = { onItemLongClick(item) },
-                            onMenuClick = if (isDesktop && item is SongItem) ({ onItemLongClick(item) }) else null,
-                        )
+                        CompositionLocalProvider(LocalVisualWorkActive provides visualWorkActive) {
+                            SearchRecommendationRow(
+                                item = item,
+                                text = text,
+                                shape = searchListItemShape(index, recommendedItems.size),
+                                onClick = { onItemClick(item) },
+                                onLongClick = { onItemLongClick(item) },
+                                onMenuClick = if (isDesktop && item is SongItem) ({ onItemLongClick(item) }) else null,
+                            )
+                        }
                     }
                 }
             }
@@ -1028,6 +1039,7 @@ private fun SearchResultsList(
     val filteredResults = uiState.filteredResults
     val hasSearched = uiState.hasSearched
     val resultsFocusRequester = remember(uiState.query) { FocusRequester() }
+    val visualWorkActive = rememberScrollGatedVisualWork { listState.isScrollInProgress }
     val hasVisibleItems by remember(listState) { derivedStateOf { listState.layoutInfo.visibleItemsInfo.isNotEmpty() } }
     RequestTvFocus(
         resultsFocusRequester,
@@ -1036,6 +1048,18 @@ private fun SearchResultsList(
 
     val summaries = searchSummary?.summaries.orEmpty()
     val filteredItems = filteredResults?.items.orEmpty()
+    val filteredItemKeys =
+        remember(filteredItems) {
+            val occurrences = mutableMapOf<String, Int>()
+            filteredItems.map { item ->
+                val base = "${item.listContentTypeKey()}_${item.id}"
+                val occurrence = occurrences[base] ?: 0
+                occurrences[base] = occurrence + 1
+                if (occurrence == 0) "filtered_$base" else "filtered_${base}_$occurrence"
+            }
+        }
+    val filteredItemContentTypes =
+        remember(filteredItems) { filteredItems.map { it.listContentTypeKey() } }
     val showingFilteredResults = selectedFilter != null && filteredResults != null
     val allResultsEmpty = summaries.all { it.items.isEmpty() }
     val showNoResults =
@@ -1140,36 +1164,32 @@ private fun SearchResultsList(
         }
 
         if (showingFilteredResults) {
-            itemsIndexed(filteredItems, key = {
-                index,
-                item,
-                ->
-                "filtered_${item::class.simpleName}_${item.id}_$index"
-            }, contentType = {
-                _,
-                item,
-                ->
-                item::class.simpleName
-            }) { _, item ->
+            itemsIndexed(
+                filteredItems,
+                key = { index, _ -> filteredItemKeys[index] },
+                contentType = { index, _ -> filteredItemContentTypes[index] },
+            ) { _, item ->
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = ContentMaxWidth).fillMaxWidth()) {
-                        SearchResultGroup(
-                            items = listOf(item),
-                            onItemClick = onItemClick,
-                            onVideoItemClick = onVideoItemClick,
-                            onItemLongClick = onItemLongClick,
-                            onPlaylistPlay = onPlaylistPlay,
-                            onSongSave = onSongSave,
-                            currentSongId = currentSongId,
-                            isPlaying = isPlaying,
-                            text = text,
-                            onArtistClick = onArtistClick,
-                            onShuffleClick = onShuffleClick,
-                            onMixClick = onMixClick,
-                            itemContainer = itemContainer,
-                            onAlbumPlay = onAlbumPlay,
-                            isWide = isWide,
-                        )
+                        CompositionLocalProvider(LocalVisualWorkActive provides visualWorkActive) {
+                            SearchResultGroup(
+                                items = listOf(item),
+                                onItemClick = onItemClick,
+                                onVideoItemClick = onVideoItemClick,
+                                onItemLongClick = onItemLongClick,
+                                onPlaylistPlay = onPlaylistPlay,
+                                onSongSave = onSongSave,
+                                currentSongId = currentSongId,
+                                isPlaying = isPlaying,
+                                text = text,
+                                onArtistClick = onArtistClick,
+                                onShuffleClick = onShuffleClick,
+                                onMixClick = onMixClick,
+                                itemContainer = itemContainer,
+                                onAlbumPlay = onAlbumPlay,
+                                isWide = isWide,
+                            )
+                        }
                     }
                 }
             }
@@ -1201,25 +1221,27 @@ private fun SearchResultsList(
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                             Box(Modifier.widthIn(max = ContentMaxWidth).fillMaxWidth()) {
                                 SearchEnterMotion {
-                                    SearchResultGroup(
-                                        title = sectionTitle,
-                                        items = summary.items,
-                                        onItemClick = onItemClick,
-                                        onVideoItemClick = onVideoItemClick,
-                                        onItemLongClick = onItemLongClick,
-                                        onPlaylistPlay = onPlaylistPlay,
-                                        onSongSave = onSongSave,
-                                        currentSongId = currentSongId,
-                                        isPlaying = isPlaying,
-                                        text = text,
-                                        onArtistClick = onArtistClick,
-                                        onShuffleClick = onShuffleClick,
-                                        onMixClick = onMixClick,
-                                        itemContainer = itemContainer,
-                                        onAlbumPlay = onAlbumPlay,
-                                        isTopResults = summary.isTopResult,
-                                        isWide = isWide,
-                                    )
+                                    CompositionLocalProvider(LocalVisualWorkActive provides visualWorkActive) {
+                                        SearchResultGroup(
+                                            title = sectionTitle,
+                                            items = summary.items,
+                                            onItemClick = onItemClick,
+                                            onVideoItemClick = onVideoItemClick,
+                                            onItemLongClick = onItemLongClick,
+                                            onPlaylistPlay = onPlaylistPlay,
+                                            onSongSave = onSongSave,
+                                            currentSongId = currentSongId,
+                                            isPlaying = isPlaying,
+                                            text = text,
+                                            onArtistClick = onArtistClick,
+                                            onShuffleClick = onShuffleClick,
+                                            onMixClick = onMixClick,
+                                            itemContainer = itemContainer,
+                                            onAlbumPlay = onAlbumPlay,
+                                            isTopResults = summary.isTopResult,
+                                            isWide = isWide,
+                                        )
+                                    }
                                 }
                             }
                         }

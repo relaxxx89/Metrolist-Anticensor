@@ -34,6 +34,18 @@ fun <T : YTItem> List<T>.withoutAiLabeled(): List<T> {
 internal fun aiLabeledIds(): Set<String> =
     if (Settings.shared.blockAiSlopArtists) AiSongLabels.labels.collectAsState().value else emptySet()
 
+@Composable
+internal fun aiLabeledIds(ids: Set<String>): Set<String> {
+    if (!Settings.shared.blockAiSlopArtists || ids.isEmpty()) return emptySet()
+    val labels = AiSongLabels.labels.collectAsState()
+    return remember(ids) {
+        derivedStateOf {
+            val labeled = labels.value
+            if (labeled.isEmpty()) emptySet() else ids.filterTo(mutableSetOf(), labeled::contains)
+        }
+    }.value
+}
+
 private val SongItem.canCheckAiLabel get() = !isLocal && !isUploaded && !isUnavailable && !isPodcast
 
 /**

@@ -24,6 +24,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -38,6 +41,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+
+private const val TITLE_FRACTION_STEPS = 32f
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -168,11 +173,18 @@ private fun CollapsingTopAppBarTitle(
     color: Color,
     collapsedFraction: () -> Float,
 ) {
-    val fraction = collapsedFraction()
+    val currentCollapsedFraction = rememberUpdatedState(collapsedFraction)
+    val fraction =
+        remember {
+            derivedStateOf {
+                val raw = currentCollapsedFraction.value().coerceIn(0f, 1f)
+                (raw * TITLE_FRACTION_STEPS).roundToInt() / TITLE_FRACTION_STEPS
+            }
+        }
     Text(
         text = title,
         color = color,
-        style = lerp(MaterialTheme.typography.displaySmall, MaterialTheme.typography.titleLarge, fraction),
+        style = lerp(MaterialTheme.typography.displaySmall, MaterialTheme.typography.titleLarge, fraction.value),
         fontWeight = MaterialTheme.typography.titleLargeEmphasized.fontWeight,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
