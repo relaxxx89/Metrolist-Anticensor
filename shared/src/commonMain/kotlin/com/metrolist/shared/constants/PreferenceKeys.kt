@@ -121,6 +121,18 @@ val TempoPitchPresetsJsonKey = "tempoPitchPresetsJson"
 val VarispeedKey = "varispeed"
 val AudioTrackPlaybackParamsKey = "audioTrackPlaybackParams"
 val LoudnessLevelKey = "loudnessLevel"
+
+// BEGIN audit-shared-ui preference keys
+val PurpleGradeEnabledKey = "purpleGradeEnabled"
+val UncensorReplacementNoticeKey = "uncensorReplacementNotice"
+val ProxyEnabledKey = "proxyEnabled"
+val ProxyTypeKey = "proxyType"
+val ProxyHostKey = "proxyHost"
+val ProxyPortKey = "proxyPort"
+val ProxyUsernameKey = "proxyUsername"
+val ProxyPasswordKey = "proxyPassword"
+// END audit-shared-ui preference keys
+
 val SwipeToSongKey = "swipeToSong"
 val ClassicRecommendationsKey = "classicRecommendations"
 val SwipeToRemoveSongKey = "swipeToRemoveSong"

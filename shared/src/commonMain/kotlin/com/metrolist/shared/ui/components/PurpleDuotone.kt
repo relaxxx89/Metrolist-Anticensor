@@ -40,6 +40,11 @@ val PurpleDuotoneColorMatrix: ColorMatrix =
 
 val PurpleDuotoneFilter: ColorFilter = ColorFilter.colorMatrix(PurpleDuotoneColorMatrix)
 
-/** Returns the duotone filter while chopped & screwed mode is active; reads settings in composition. */
+/** Returns the duotone filter while chopped & screwed mode and its purple grade are enabled; reads settings in composition. */
 @Composable
-fun purpleDuotoneFilterIfChopped(): ColorFilter? = if (Settings.shared.playbackEffectConfig.isChoppedScrewed) PurpleDuotoneFilter else null
+fun purpleDuotoneFilterIfChopped(): ColorFilter? =
+    if (Settings.shared.playbackEffectConfig.isChoppedScrewed && Settings.shared.purpleGradeEnabled) {
+        PurpleDuotoneFilter
+    } else {
+        null
+    }

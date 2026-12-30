@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -26,12 +27,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -60,6 +63,8 @@ import com.metrolist.shared.generated.resources.playback_effect_chopped_repeat
 import com.metrolist.shared.generated.resources.playback_effect_chopped_repeat_hint
 import com.metrolist.shared.generated.resources.playback_effect_darkness
 import com.metrolist.shared.generated.resources.playback_effect_darkness_value
+import com.metrolist.shared.generated.resources.playback_effect_purple_grade
+import com.metrolist.shared.generated.resources.playback_effect_purple_grade_hint
 import com.metrolist.shared.generated.resources.playback_effect_reverb
 import com.metrolist.shared.generated.resources.playback_effect_reverb_value
 import com.metrolist.shared.generated.resources.playback_effect_room
@@ -74,8 +79,10 @@ import com.metrolist.shared.generated.resources.tempo_pitch_decrease
 import com.metrolist.shared.generated.resources.tempo_pitch_delete_preset
 import com.metrolist.shared.generated.resources.tempo_pitch_increase
 import com.metrolist.shared.generated.resources.tempo_pitch_input_range
+import com.metrolist.shared.generated.resources.tempo_pitch_mode_applied
 import com.metrolist.shared.generated.resources.tempo_pitch_mode_chopped_screwed
 import com.metrolist.shared.generated.resources.tempo_pitch_mode_slowed_reverb
+import com.metrolist.shared.generated.resources.tempo_pitch_mode_undo
 import com.metrolist.shared.generated.resources.tempo_pitch_modes
 import com.metrolist.shared.generated.resources.tempo_pitch_preset_name
 import com.metrolist.shared.generated.resources.tempo_pitch_presets
@@ -93,6 +100,7 @@ import com.metrolist.shared.utils.parseTempoPitchInput
 import com.metrolist.shared.utils.playbackPitchToSemitones
 import com.metrolist.shared.utils.semitonesToPlaybackPitch
 import com.metrolist.shared.utils.stepTempoPitchValue
+import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.exp
 import kotlin.math.ln
@@ -120,6 +128,25 @@ private val choppedScrewedEffects =
         chopRepeatCount = 1,
         chopSmart = true,
     )
+
+private const val APPLIED_MODE_VISIBILITY_MS = 6_000L
+
+private enum class TempoPitchMode {
+    SLOWED_REVERB,
+    CHOPPED_SCREWED,
+}
+
+private data class TempoPitchSnapshot(
+    val speed: Float,
+    val pitch: Float,
+    val effects: PlaybackEffectConfig,
+)
+
+private data class AppliedTempoPitchMode(
+    val mode: TempoPitchMode,
+    val snapshot: TempoPitchSnapshot,
+    val generation: Int,
+)
 
 private fun darknessToLowpassHz(percent: Float): Float {
     if (percent < 1f) return 0f
@@ -160,10 +187,32 @@ fun TempoPitchControls(
     }
     val presets = Settings.shared.tempoPitchPresets
     val effectConfig = Settings.shared.playbackEffectConfig
+    val purpleGradeEnabled = Settings.shared.purpleGradeEnabled
     val canApplyMode = speedEnabled && !varispeed && onPitchChange != null
     var savingPreset by rememberSaveable { mutableStateOf(false) }
     val presetName = rememberTextFieldState()
     var deletingPresetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var appliedMode by remember { mutableStateOf<AppliedTempoPitchMode?>(null) }
+    var appliedGeneration by remember { mutableIntStateOf(0) }
+    LaunchedEffect(appliedMode?.generation) {
+        val current = appliedMode ?: return@LaunchedEffect
+        delay(APPLIED_MODE_VISIBILITY_MS)
+        if (appliedMode?.generation == current.generation) appliedMode = null
+    }
+    val applyMode: (TempoPitchMode, Float, Float, PlaybackEffectConfig) -> Unit = { mode, modeSpeed, modePitch, modeEffects ->
+        val snapshot =
+            TempoPitchSnapshot(
+                speed = speed,
+                pitch = pitch,
+                effects = Settings.shared.playbackEffectConfig,
+            )
+        onSpeedChange(modeSpeed)
+        onPitchChange?.invoke(modePitch)
+        Settings.shared.applyPlaybackEffectConfig(modeEffects)
+        val generation = appliedGeneration + 1
+        appliedGeneration = generation
+        appliedMode = AppliedTempoPitchMode(mode, snapshot, generation)
+    }
     PopupVisibility(visible = savingPreset) {
         AlertDialog(
             onDismissRequest = { savingPreset = false },
@@ -355,6 +404,24 @@ fun TempoPitchControls(
                 )
             },
         )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(Res.string.playback_effect_purple_grade))
+                Text(
+                    stringResource(Res.string.playback_effect_purple_grade_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            ExpressiveSwitch(
+                checked = purpleGradeEnabled,
+                onCheckedChange = { enabled -> Settings.shared.purpleGradeEnabled = enabled },
+                enabled = effectsEnabled,
+            )
+        }
         TextButton(modifier = Modifier.navigationPopupSource(), onClick = {
             presetName.setTextAndPlaceCursorAtEnd("")
             savingPreset = true
@@ -362,11 +429,7 @@ fun TempoPitchControls(
         Text(stringResource(Res.string.tempo_pitch_modes))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(
-                onClick = {
-                    onSpeedChange(SLOWED_REVERB_SPEED)
-                    onPitchChange?.invoke(slowedReverbPitch)
-                    Settings.shared.applyPlaybackEffectConfig(slowedReverbEffects)
-                },
+                onClick = { applyMode(TempoPitchMode.SLOWED_REVERB, SLOWED_REVERB_SPEED, slowedReverbPitch, slowedReverbEffects) },
                 enabled = canApplyMode,
                 modifier = Modifier.weight(1f),
                 shapes = ButtonDefaults.shapes(),
@@ -374,15 +437,54 @@ fun TempoPitchControls(
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             TextButton(
-                onClick = {
-                    onSpeedChange(CHOPPED_SCREWED_SPEED)
-                    onPitchChange?.invoke(choppedScrewedPitch)
-                    Settings.shared.applyPlaybackEffectConfig(choppedScrewedEffects)
-                },
+                onClick = { applyMode(TempoPitchMode.CHOPPED_SCREWED, CHOPPED_SCREWED_SPEED, choppedScrewedPitch, choppedScrewedEffects) },
                 enabled = canApplyMode,
                 modifier = Modifier.weight(1f),
                 shapes = ButtonDefaults.shapes(),
             ) { Text(stringResource(Res.string.tempo_pitch_mode_chopped_screwed)) }
+        }
+        appliedMode?.let { applied ->
+            val modeLabel =
+                stringResource(
+                    when (applied.mode) {
+                        TempoPitchMode.SLOWED_REVERB -> Res.string.tempo_pitch_mode_slowed_reverb
+                        TempoPitchMode.CHOPPED_SCREWED -> Res.string.tempo_pitch_mode_chopped_screwed
+                    },
+                )
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(Res.string.tempo_pitch_mode_applied, modeLabel),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = {
+                            val snapshot = applied.snapshot
+                            onSpeedChange(snapshot.speed)
+                            onPitchChange?.invoke(snapshot.pitch)
+                            Settings.shared.applyPlaybackEffectConfig(snapshot.effects)
+                            appliedMode = null
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(stringResource(Res.string.tempo_pitch_mode_undo)) }
+                    TextButton(
+                        onClick = {
+                            presetName.setTextAndPlaceCursorAtEnd("")
+                            savingPreset = true
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(stringResource(Res.string.tempo_pitch_save_preset)) }
+                }
+            }
         }
         if (presets.isNotEmpty()) {
             Text(stringResource(Res.string.tempo_pitch_presets))
