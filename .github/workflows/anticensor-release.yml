@@ -540,7 +540,7 @@ jobs:
           for apk in "${built[@]}"; do
             verify_output="$("${apksigners[-1]}" verify --verbose --print-certs "$apk")"
             printf '%s\n' "$verify_output"
-            fingerprint="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$verify_output")"
+            fingerprint="$(sed -nE 's/.*certificate SHA-256 digest: //p' <<<"$verify_output" | head -n 1)"
             test -n "$fingerprint" || { echo "apksigner did not report a signing certificate for ${apk}" >&2; exit 1; }
             echo "Signing certificate SHA-256 fingerprint ($(basename "$apk")): ${fingerprint}"
             (cd dist && sha256sum "$(basename "$apk")" > "$(basename "$apk").sha256")
