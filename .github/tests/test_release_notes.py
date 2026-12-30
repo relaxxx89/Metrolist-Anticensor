@@ -69,7 +69,9 @@ class StableReleaseNotesTest(unittest.TestCase):
         (root / 'docs').mkdir()
         (root / 'docs/changelog.md').write_text(f'---v14.0.0\n{notes}\n---v13.7.0\nOld notes\n')
         (root / 'androidApp').mkdir()
-        (root / 'androidApp/build.gradle.kts').write_text(f'    versionCode = {version_code}\n')
+        (root / 'androidApp/build.gradle.kts').write_text(
+            f'    versionCode = providers.gradleProperty("forkVersionCode").getOrNull()?.toIntOrNull() ?: {version_code}\n'
+        )
         fastlane = root / f'fastlane/metadata/android/en-US/changelogs/{version_code}.txt'
         fastlane.parent.mkdir(parents=True)
         fastlane.write_text('Store notes\n')
@@ -112,7 +114,9 @@ class StableReleaseNotesTest(unittest.TestCase):
 
     def test_real_fastlane_note_matches_android_code_and_store_limit(self):
         build = (ROOT / 'androidApp/build.gradle.kts').read_text()
-        code = re.search(r'^\s*versionCode\s*=\s*(\d+)\s*$', build, re.MULTILINE)[1]
+        # Fork CI overrides versionCode via a Gradle property; the trailing literal is the upstream base fallback.
+        code = re.search(r'^\s*versionCode\s*=.*?(\d+)\s*$', build, re.MULTILINE)[1]
+        self.assertEqual('158', code)
         notes = (ROOT / f'fastlane/metadata/android/en-US/changelogs/{code}.txt').read_text()
         self.assertTrue(notes.strip())
         self.assertLessEqual(len(notes), 500)
