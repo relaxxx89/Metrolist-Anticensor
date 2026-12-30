@@ -245,31 +245,37 @@ class LiveLoudnessNormalizer(
         val a2: Float,
     )
 
-    private companion object {
-        const val PCM16_SCALE = 32768f
-        const val HOPS_PER_SECOND = 10
-        const val HOP_SECONDS = 0.1
-        const val HOP_WINDOW = 4
-        const val MAX_BLOCKS = 7200
-        const val INITIAL_BLOCK_CAPACITY = 512
-        const val LOUDNESS_OFFSET = -0.691
-        const val ABSOLUTE_GATE_LUFS = -70.0
-        const val RELATIVE_GATE_LU = 10.0
-        const val MIN_GATED_SECONDS = 2.0
-        const val TRUST_SECONDS = 8.0
-        const val MIN_GAIN_DB = -15.0
-        const val MAX_GAIN_DB = NORMALIZATION_MAX_BOOST_DB
-        const val MAX_GAIN_RISE_DB_PER_HOP = 0.04
-        const val MAX_GAIN_FALL_DB_PER_HOP = 0.2
-        const val MIN_TARGET_LUFS = -40f
-        const val MAX_TARGET_LUFS = 0f
-        const val SHELF_FREQUENCY_HZ = 1681.974863
-        const val SHELF_GAIN_DB = 3.9998
-        const val SHELF_Q = 0.7072
-        const val HIGHPASS_FREQUENCY_HZ = 38.9851
-        const val HIGHPASS_Q = 0.50013
+    companion object {
+        /** Gated seconds before a provisional integrated loudness estimate may be reported. */
+        const val REPORT_MIN_GATED_SECONDS = 8.0
 
-        fun highShelfCoefficients(
+        /** Gated seconds after which a live estimate covers the accumulated playback reliably. */
+        const val REPORT_FULL_GATED_SECONDS = 20.0
+
+        private const val PCM16_SCALE = 32768f
+        private const val HOPS_PER_SECOND = 10
+        private const val HOP_SECONDS = 0.1
+        private const val HOP_WINDOW = 4
+        private const val MAX_BLOCKS = 7200
+        private const val INITIAL_BLOCK_CAPACITY = 512
+        private const val LOUDNESS_OFFSET = -0.691
+        private const val ABSOLUTE_GATE_LUFS = -70.0
+        private const val RELATIVE_GATE_LU = 10.0
+        private const val MIN_GATED_SECONDS = 2.0
+        private const val TRUST_SECONDS = 3.0
+        private const val MIN_GAIN_DB = -15.0
+        private const val MAX_GAIN_DB = NORMALIZATION_MAX_BOOST_DB
+        private const val MAX_GAIN_RISE_DB_PER_HOP = 0.15
+        private const val MAX_GAIN_FALL_DB_PER_HOP = 0.2
+        private const val MIN_TARGET_LUFS = -40f
+        private const val MAX_TARGET_LUFS = 0f
+        private const val SHELF_FREQUENCY_HZ = 1681.974863
+        private const val SHELF_GAIN_DB = 3.9998
+        private const val SHELF_Q = 0.7072
+        private const val HIGHPASS_FREQUENCY_HZ = 38.9851
+        private const val HIGHPASS_Q = 0.50013
+
+        private fun highShelfCoefficients(
             sampleRate: Int,
             f0: Double,
             gainDb: Double,
@@ -295,7 +301,7 @@ class LiveLoudnessNormalizer(
             )
         }
 
-        fun highpassCoefficients(
+        private fun highpassCoefficients(
             sampleRate: Int,
             f0: Double,
             q: Double,

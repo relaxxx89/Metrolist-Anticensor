@@ -40,7 +40,6 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.koin.mp.KoinPlatform
 import java.io.File
@@ -70,7 +69,6 @@ internal object LocalUncensor {
     private const val MAX_LOUDNESS_ENTRIES = 128
     private const val MAX_PENDING_MEASUREMENTS = 16
     private const val MAX_MEASURED_SECONDS = 3L * 60 * 60
-    private const val MEASURE_AWAIT_MS = 2500L
     private const val LOUDNESS_PERSIST_INTERVAL_MS = 60_000L
     private const val LOUDNESS_PERSIST_DELTA_DB = 0.1
     private const val MAX_RULES_IMPORT_BYTES = 10L * 1024 * 1024
@@ -731,8 +729,8 @@ internal object LocalUncensor {
     /**
      * Loudness for a replacement file. Authoritative persisted measurements and tag values seed the
      * bounded cache immediately. A non-authoritative live estimate is used for this play and upgraded
-     * in the background. On a miss the play waits briefly for the shared measurement job; if that
-     * does not finish, the play proceeds unnormalized while the job finishes in the background.
+     * in the background. On a miss the play starts unnormalized while a background measurement runs and
+     * applies on the next play; only an already-complete shared measurement can be reused now.
      */
     private suspend fun loudnessFor(
         file: File,
@@ -751,20 +749,20 @@ internal object LocalUncensor {
             return existing.loudnessDb
         }
         if (Settings.shared.audioNormalization) {
-            val measured =
-                measurementJob(file, stamp)?.let { job ->
+            val job = measurementJob(file, stamp)
+            if (job != null && job.isCompleted) {
+                val measured =
                     try {
-                        withTimeoutOrNull(MEASURE_AWAIT_MS) { job.await() }
+                        job.await()
                     } catch (error: CancellationException) {
-                        throw error
+                        currentCoroutineContext().ensureActive()
+                        null
                     } catch (_: Exception) {
-                        // A failed measurement falls through to the enqueue-and-return-null path below.
                         null
                     }
-                }
-            if (measured != null && stampOf(file) == stamp) return measured
+                if (measured != null && stampOf(file) == stamp) return measured
+            }
         }
-        enqueueMeasurement(file, stamp)
         return null
     }
 
@@ -782,7 +780,7 @@ internal object LocalUncensor {
             }
         }.getOrNull()?.takeIf { it.isAbsolute }
 
-    /** Persists a live-measured loudness for the replacement resources that lack metadata. */
+    /** Persists a provisional live-measured loudness non-authoritatively for replacement resources that lack metadata. */
     fun recordMeasuredLoudness(
         resource: PlaybackResource,
         lufs: Double,
