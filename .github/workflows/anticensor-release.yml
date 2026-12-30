@@ -64,16 +64,7 @@ jobs:
           if git merge-base --is-ancestor "$upstream_commit" HEAD; then
             echo "Fork main already contains ${upstream_tag}."
           else
-            echo "Merging upstream ${upstream_tag} into fork main."
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            if ! git merge --no-edit -m "chore(sync): merge upstream ${upstream_tag}" "$upstream_commit"; then
-              git merge --abort || true
-              echo "::error::Could not merge upstream ${upstream_tag} automatically. Resolve the conflicts on main and push again."
-              exit 1
-            fi
-            merged=true
-            git push origin HEAD:main
+            echo "upstream ${upstream_tag} not merged yet; sync PR/branch pending (see upstream-sync workflow)"
           fi
 
           version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
