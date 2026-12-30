@@ -11,7 +11,10 @@ import com.metrolist.shared.network.bodyAsTextLimited
 import com.metrolist.shared.network.createHttpClient
 import com.metrolist.shared.settings.Settings
 import io.ktor.client.HttpClient
+import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +22,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -32,11 +38,41 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 
 object UncensorCatalog {
     private const val MAX_BYTES = 8_000_000
+    internal const val MAX_TOTAL_BYTES = 16_000_000L
+
+    data class SourceStatus(
+        val url: String,
+        val lastSuccessMs: Long = 0L,
+        val lastError: String? = null,
+        val entryCount: Int = 0,
+        val etag: String? = null,
+    )
+
+    data class CatalogStatus(
+        val sources: Map<String, SourceStatus> = emptyMap(),
+        val lastRefreshMs: Long = 0L,
+        val totalEntries: Int = 0,
+    )
+
+    internal data class CatalogFetchResult(
+        val body: String? = null,
+        val etag: String? = null,
+        val notModified: Boolean = false,
+    )
+
+    private class RefreshBudget(
+        var remainingBytes: Long,
+    )
+
+    private class CatalogByteCapException(
+        message: String,
+    ) : Exception(message)
 
     private val trackLink = Regex("""<a href="https://music\.yandex\.ru/track/\d+">(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
     private val artistLink = Regex("""<a href="https://music\.yandex\.ru/artist/\d+">(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
@@ -67,6 +103,11 @@ object UncensorCatalog {
         )
 
     private val refreshLock = Mutex()
+    private val sourceEtags = mutableMapOf<String, String>()
+    private val sourceRows = mutableMapOf<String, Set<String>>()
+    private val sourceStatuses = mutableMapOf<String, SourceStatus>()
+    private val mutableStatus = MutableStateFlow(CatalogStatus())
+    val status: StateFlow<CatalogStatus> = mutableStatus.asStateFlow()
 
     // Toggling the optional sources never invalidates or refetches the base.
     fun start(
@@ -81,7 +122,7 @@ object UncensorCatalog {
                         if (!enabled) return@collectLatest
                         while (true) {
                             try {
-                                refreshGroup(settings, ::fetchCatalog, extra)
+                                refreshGroup(settings, ::fetchCatalog, extra, RefreshBudget(MAX_TOTAL_BYTES))
                                 delay(6.hours)
                             } catch (error: CancellationException) {
                                 throw error
@@ -96,18 +137,27 @@ object UncensorCatalog {
     }
 
     suspend fun refresh(settings: Settings = Settings.shared) {
-        refresh(settings) { url -> fetchCatalog(url) }
+        refreshConditional(settings) { url, etag -> fetchCatalog(url, etag) }
     }
 
     internal suspend fun refresh(
         settings: Settings,
         fetch: suspend (String) -> String?,
     ) {
+        refreshConditional(settings) { url, _ -> CatalogFetchResult(body = fetch(url)) }
+    }
+
+    internal suspend fun refreshConditional(
+        settings: Settings,
+        maxTotalBytes: Long = MAX_TOTAL_BYTES,
+        fetch: suspend (String, String?) -> CatalogFetchResult,
+    ) {
         withContext(Dispatchers.IO) {
+            val budget = RefreshBudget(maxTotalBytes)
             var failure: Exception? = null
             for (extra in listOf(false, true)) {
                 try {
-                    refreshGroup(settings, fetch, extra)
+                    refreshGroup(settings, fetch, extra, budget)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
@@ -120,8 +170,9 @@ object UncensorCatalog {
 
     private suspend fun refreshGroup(
         settings: Settings,
-        fetch: suspend (String) -> String?,
+        fetch: suspend (String, String?) -> CatalogFetchResult,
         extra: Boolean,
+        budget: RefreshBudget,
     ) = refreshLock.withLock {
         val result = mutableSetOf<String>()
         var lastError: Exception? = null
@@ -129,14 +180,33 @@ object UncensorCatalog {
             currentCoroutineContext().ensureActive()
             if (!settings.localUncensorEnabled || (extra && !settings.localUncensorExtended)) return@withLock
             try {
-                val body = fetch(url) ?: error("Catalog request failed: $url")
-                val parsed = parser(body)
-                check(parsed.isNotEmpty()) { "Empty catalog: $url" }
-                result.addAll(parsed)
+                if (budget.remainingBytes <= 0L) throw CatalogByteCapException("Catalog refresh byte cap exhausted")
+                val response = fetch(url, sourceEtags[url])
+                if (response.notModified) {
+                    val cached = sourceRows[url] ?: error("Catalog not modified without cached rows: $url")
+                    result.addAll(cached)
+                    response.etag?.let { sourceEtags[url] = it }
+                    recordSourceSuccess(url, cached.size, response.etag ?: sourceEtags[url])
+                } else {
+                    val body = response.body ?: error("Catalog request failed: $url")
+                    val bytes = body.encodeToByteArray().size.toLong()
+                    if (bytes > budget.remainingBytes) {
+                        throw CatalogByteCapException("Catalog refresh byte cap exceeded at $url")
+                    }
+                    budget.remainingBytes -= bytes
+                    val parsed = parser(body)
+                    check(parsed.isNotEmpty()) { "Empty catalog: $url" }
+                    result.addAll(parsed)
+                    sourceRows[url] = parsed
+                    if (response.etag != null) sourceEtags[url] = response.etag else sourceEtags.remove(url)
+                    recordSourceSuccess(url, parsed.size, response.etag)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 lastError = error
+                recordSourceFailure(url, error)
+                if (error is CatalogByteCapException) break
             }
         }
         currentCoroutineContext().ensureActive()
@@ -149,17 +219,82 @@ object UncensorCatalog {
             val text = result.sorted().joinToString("\n")
             if (extra) settings.localUncensorExtraCatalog = text else settings.localUncensorBaseCatalog = text
         }
+        publishStatus(settings)
         lastError?.let { throw it }
     }
 
-    private suspend fun fetchCatalog(url: String): String {
-        val body =
-            client.prepareGet(url).execute { response ->
-                check(response.status.isSuccess()) { "HTTP ${response.status.value} for $url" }
-                response.bodyAsTextLimited(MAX_BYTES)
-            }
-        return checkNotNull(body) { "Catalog response is too large: $url" }
+    private fun recordSourceSuccess(
+        url: String,
+        entryCount: Int,
+        etag: String?,
+    ) {
+        val previous = sourceStatuses[url] ?: SourceStatus(url)
+        sourceStatuses[url] =
+            previous.copy(
+                lastSuccessMs = Clock.System.now().toEpochMilliseconds(),
+                lastError = null,
+                entryCount = entryCount,
+                etag = etag,
+            )
     }
+
+    private fun recordSourceFailure(
+        url: String,
+        error: Exception,
+    ) {
+        val previous = sourceStatuses[url] ?: SourceStatus(url, etag = sourceEtags[url])
+        sourceStatuses[url] =
+            previous.copy(
+                lastError = error.message ?: error.toString(),
+                entryCount = sourceRows[url]?.size ?: previous.entryCount,
+            )
+    }
+
+    private fun publishStatus(settings: Settings) {
+        val totalEntries =
+            settings.localUncensorCatalog
+                .lineSequence()
+                .filter(String::isNotBlank)
+                .distinct()
+                .count()
+        mutableStatus.value =
+            CatalogStatus(
+                sources = sourceStatuses.toMap(),
+                lastRefreshMs = Clock.System.now().toEpochMilliseconds(),
+                totalEntries = totalEntries,
+            )
+    }
+
+    private suspend fun fetchCatalog(
+        url: String,
+        etag: String?,
+    ): CatalogFetchResult =
+        client
+            .prepareGet(url) {
+                if (!etag.isNullOrBlank()) header(HttpHeaders.IfNoneMatch, etag)
+            }.execute { response ->
+                when {
+                    response.status == HttpStatusCode.NotModified -> {
+                        CatalogFetchResult(
+                            etag = response.headers[HttpHeaders.ETag] ?: etag,
+                            notModified = true,
+                        )
+                    }
+
+                    response.status.isSuccess() -> {
+                        val body = response.bodyAsTextLimited(MAX_BYTES)
+                        checkNotNull(body) { "Catalog response is too large: $url" }
+                        CatalogFetchResult(
+                            body = body,
+                            etag = response.headers[HttpHeaders.ETag],
+                        )
+                    }
+
+                    else -> {
+                        error("HTTP ${response.status.value} for $url")
+                    }
+                }
+            }
 
     // Ignore Spotify audio links and verification details; only index recording metadata.
     @Serializable

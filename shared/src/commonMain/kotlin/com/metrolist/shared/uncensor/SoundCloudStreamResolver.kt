@@ -38,6 +38,7 @@ import kotlin.math.abs
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
 data class ResolvedSoundCloudTrack(
     val streamUrl: String,
@@ -49,6 +50,7 @@ data class ResolvedSoundCloudTrack(
     val durationSeconds: Long?,
     val contentLengthBytes: Long?,
     val isHls: Boolean,
+    val fetchedAtMs: Long = 0L,
 )
 
 object SoundCloudStreamResolver {
@@ -214,6 +216,7 @@ object SoundCloudStreamResolver {
             durationSeconds = resolved.track.durationMs?.div(1000),
             contentLengthBytes = cached.contentLengthBytes,
             isHls = hls,
+            fetchedAtMs = cached.fetchedAtMs,
         )
     }
 
@@ -227,6 +230,8 @@ object SoundCloudStreamResolver {
     ): Boolean {
         val resolved = resolve(song) ?: return false
         if (resolved.isHls || resolved.mimeType.orEmpty().contains("mpegurl", ignoreCase = true)) return false
+        val expectedLen = resolved.contentLengthBytes
+        if (expectedLen != null && expectedLen > MAX_DOWNLOAD_BYTES) return false
         return client
             .prepareGet(resolved.streamUrl) {
                 resolved.headers.forEach { (name, value) -> header(name, value) }
@@ -238,6 +243,8 @@ object SoundCloudStreamResolver {
                 }
             }.execute { response ->
                 if (response.status.value !in 200..299) return@execute false
+                val contentType = response.headers[HttpHeaders.ContentType]
+                if (isHtmlContentType(contentType)) return@execute false
                 val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
                 if (contentLength != null && contentLength > MAX_DOWNLOAD_BYTES) return@execute false
                 val channel = response.bodyAsChannel()
@@ -253,7 +260,7 @@ object SoundCloudStreamResolver {
                         if (total > MAX_DOWNLOAD_BYTES) return@execute false
                         writeBytes(if (count == buffer.size) buffer.copyOf() else buffer.copyOf(count))
                     }
-                    total > 0L
+                    validateDownloaded(expectedLen ?: contentLength, total, contentType)
                 } finally {
                     channel.cancel(null)
                 }
@@ -271,7 +278,7 @@ object SoundCloudStreamResolver {
             url = resolved.streamUrl,
             headers = resolved.headers,
             loudnessDb = null,
-            expiresAt = Clock.System.now() + 4.minutes,
+            expiresAt = cacheExpiresAt(resolved.fetchedAtMs),
             perceptualLoudnessDb = null,
             loudnessIdentity = resolved.trackId?.let { "track:$it" },
             contentLengthBytes = resolved.contentLengthBytes,
@@ -282,6 +289,8 @@ object SoundCloudStreamResolver {
             requireBoundedRange = false,
         )
     }
+
+    internal fun cacheExpiresAt(fetchedAtMs: Long): Instant = Instant.fromEpochMilliseconds(fetchedAtMs + resolveTtlMs)
 
     private fun cacheKey(song: SongItem): String = "${song.id}\n${song.duration}"
 
@@ -761,6 +770,48 @@ object SoundCloudStreamResolver {
         return null
     }
 }
+
+internal const val MAX_HLS_SEGMENTS = 2000
+
+internal fun parseHlsPlaylist(
+    playlistUrl: String,
+    playlistBody: String,
+): List<String> {
+    val segments = mutableListOf<String>()
+    for (rawLine in playlistBody.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) continue
+        if (line.startsWith("#")) {
+            if (line.startsWith("#EXT-X-KEY", ignoreCase = true)) {
+                throw IllegalArgumentException("Encrypted HLS playlists are not supported")
+            }
+            if (line.startsWith("#EXT-X-BYTERANGE", ignoreCase = true)) {
+                throw IllegalArgumentException("Byte-range HLS playlists are not supported")
+            }
+            continue
+        }
+        if (segments.size >= MAX_HLS_SEGMENTS) {
+            throw IllegalArgumentException("HLS playlist has more than $MAX_HLS_SEGMENTS segments")
+        }
+        segments += resolveRelativeUrl(playlistUrl, line)
+    }
+    if (segments.isEmpty()) throw IllegalArgumentException("HLS playlist has no segments")
+    return segments
+}
+
+internal fun validateDownloaded(
+    expectedLen: Long?,
+    actual: Long,
+    contentType: String?,
+): Boolean {
+    if (isHtmlContentType(contentType)) return false
+    if (actual <= 0L) return false
+    if (expectedLen != null && expectedLen > 0L && actual < expectedLen) return false
+    return true
+}
+
+private fun isHtmlContentType(contentType: String?): Boolean =
+    contentType?.substringBefore(';')?.trim()?.equals("text/html", ignoreCase = true) == true
 
 /** Resolves an HLS playlist reference against [baseUrl] without platform URL classes. */
 internal fun resolveRelativeUrl(

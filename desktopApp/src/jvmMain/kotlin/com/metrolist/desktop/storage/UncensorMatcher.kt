@@ -8,279 +8,54 @@ package com.metrolist.desktop.storage
 
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playback.ffmpeg.LocalAudioTags
+import com.metrolist.shared.uncensor.UncensorAudioTags
+import com.metrolist.shared.uncensor.UncensorRecording
 import java.io.File
-import java.text.Normalizer
-import kotlin.math.abs
+import com.metrolist.shared.uncensor.UncensorMatcher as SharedUncensorMatcher
+import com.metrolist.shared.uncensor.UncensorMatcher.Identity as SharedIdentity
 
 internal object UncensorMatcher {
-    private val punctuation = Regex("""[^\p{L}\p{N}]+""")
-    private val artistSeparator = Regex("""(?i)\s+(?:feat(?:uring)?|ft)\.?\s+|\s+[xх]\s+|[,;&/]""")
-    private val featured = Regex("""(?i)(?:\s*[(\[]|\s+)(?:feat(?:uring)?|ft)\.?\s+[^)\]]*[)\]]?""")
-    private val edition = Regex("""(?:^| )(?:без цензуры|нецензурная версия|оригинал|uncensored|explicit|no censor|original version)$""")
-    private val clean = Regex("""(?:^| )(?:clean(?: version)?|censored|radio edit|цензурная версия|с цензурой)$""")
-    private val separator = Regex("""\s+[-–—]\s+""")
-    private val number = Regex("""^\d{1,3}[.) -]+""")
-    private val uncensoredMarkers =
-        listOf(
-            "нецензурная версия",
-            "без цензуры",
-            "без ценз",
-            "полная версия",
-            "старая версия",
-            "no censorship",
-            "no censor",
-            "full version",
-            "old version",
-            "нецензурная",
-            "uncensored",
-            "uncensor",
-            "оригинал",
-            "original",
-            "перезалив",
-            "reupload",
-            "explicit",
-            "orig",
-            "full",
-            "слив",
-            "leak",
-            "og",
-        )
-    private val unwantedMarkers =
-        listOf(
-            "bass boosted",
-            "type beat",
-            "speed up",
-            "sped up",
-            "nightcore",
-            "slowed",
-            "reverb",
-            "remix",
-            "rmx",
-            "cover",
-            "кавер",
-            "instrumental",
-            "инструментал",
-            "minus",
-            "минус",
-            "karaoke",
-            "караоке",
-            "mashup",
-            "мэшап",
-            "acapella",
-            "акапелла",
-            "piano",
-            "guitar",
-            "snippet",
-            "сниппет",
-            "teaser",
-            "концерт",
-            "pitch",
-            "clean",
-            "censored",
-            "цензура",
-            "цензурная",
-            "зацензурено",
-            "8d",
-            "live",
-        )
-    private val transliteration =
-        "абвгдежзийклмнопрстуфхцчшщъыьэюя"
-            .toList()
-            .zip(
-                listOf(
-                    "a",
-                    "b",
-                    "v",
-                    "g",
-                    "d",
-                    "e",
-                    "zh",
-                    "z",
-                    "i",
-                    "i",
-                    "k",
-                    "l",
-                    "m",
-                    "n",
-                    "o",
-                    "p",
-                    "r",
-                    "s",
-                    "t",
-                    "u",
-                    "f",
-                    "h",
-                    "ts",
-                    "ch",
-                    "sh",
-                    "shch",
-                    "",
-                    "y",
-                    "",
-                    "e",
-                    "yu",
-                    "ya",
-                ),
-            ).toMap()
-
-    private fun normalize(text: String): String =
-        Normalizer
-            .normalize(text, Normalizer.Form.NFKC)
-            .lowercase()
-            .replace('ё', 'е')
-            .replace(punctuation, " ")
-            .trim()
-
-    private fun alias(text: String): String =
-        if (text.length < 3) {
-            text
-        } else {
-            buildString {
-                for (letter in text) append(transliteration[letter] ?: letter.toString())
-            }.ifBlank { text }
-        }
-
-    private fun artistSet(values: List<String>): Set<String> =
-        values
-            .flatMap { artistSeparator.split(it) }
-            .map(::normalize)
-            .filter(String::isNotBlank)
-            .toSet()
-
-    private fun baseTitle(title: String): String = normalize(title.replace(featured, " "))
-
-    // Keep remix, live and other edition qualifiers: those recordings are not interchangeable.
-    private fun title(value: String): String {
-        val raw = baseTitle(value)
-        return raw
-            .replace(edition, "")
-            .replace(clean, "")
-            .trim()
-            .ifEmpty { raw }
-    }
-
-    class Identity(
+    class Identity internal constructor(
+        internal val shared: SharedIdentity,
         val title: String,
         val artists: Set<String>,
-        val primaryArtist: String? = null,
+        val primaryArtist: String?,
     ) {
-        val lookup = alias(title)
-        private val artistAliases = artists.map(::alias).toSet()
+        constructor(
+            title: String,
+            artists: Set<String>,
+            primaryArtist: String? = null,
+        ) : this(SharedIdentity(title, artists, primaryArtist), title, artists, primaryArtist)
 
-        fun matches(other: Identity): Boolean = lookup == other.lookup && artistAliases.any { it in other.artistAliases }
+        val lookup: String get() = shared.lookup
 
-        fun exact(other: Identity): Boolean = title == other.title && artists.any { it in other.artists }
+        fun matches(other: Identity): Boolean = shared.matches(other.shared)
 
-        fun artistMatches(value: String): Boolean {
-            val normalized = normalize(value)
-            if (normalized.isBlank()) return false
-            val parts = artistSet(listOf(value))
-            if (parts.size == 1) {
-                val only = parts.single()
-                if (only !in artists && alias(only) !in artistAliases) return false
-                val primary = primaryArtist ?: return true
-                return only == primary || alias(only) == alias(primary)
-            }
-            return normalized in artists || alias(normalized) in artistAliases ||
-                parts.any { it in artists || alias(it) in artistAliases }
-        }
+        fun exact(other: Identity): Boolean = shared.exact(other.shared)
+
+        fun artistMatches(value: String): Boolean = shared.artistMatches(value)
     }
 
-    fun song(item: SongItem): Identity {
-        val names = (item.canonicalArtists ?: item.artists).map { it.name }
-        val parsed = artistSet(names)
-        return Identity(title(item.canonicalTitle ?: item.title), parsed, parsed.firstOrNull())
-    }
+    private fun identity(shared: SharedIdentity): Identity = Identity(shared, shared.title, shared.artists, shared.primaryArtist)
 
-    private fun phoneticEquivalent(
-        left: String,
-        right: String,
-    ): Boolean {
-        val normalizedLeft = normalize(left)
-        val normalizedRight = normalize(right)
-        return normalizedLeft.isNotBlank() && normalizedRight.isNotBlank() &&
-            (normalizedLeft == normalizedRight || (normalizedLeft.length >= 3 && alias(normalizedLeft) == alias(normalizedRight)))
-    }
+    fun song(item: SongItem): Identity = identity(SharedUncensorMatcher.song(item))
 
-    private fun containsPhrase(
-        spaced: String,
-        phrase: String,
-    ): Boolean = " $spaced ".contains(" $phrase ")
-
-    fun hasUncensoredTag(value: String): Boolean {
-        val spaced = normalize(value)
-        return spaced.isNotBlank() && uncensoredMarkers.any { containsPhrase(spaced, it) }
-    }
-
-    private fun stripUncensoredMarkers(value: String): String {
-        val spaced = normalize(value)
-        if (spaced.isBlank()) return ""
-        var padded = " $spaced "
-        for (marker in uncensoredMarkers.sortedByDescending(String::length)) {
-            val needle = " $marker "
-            while (padded.contains(needle)) padded = padded.replace(needle, " ")
-        }
-        return padded.trim()
-    }
+    fun hasUncensoredTag(value: String): Boolean = SharedUncensorMatcher.hasUncensoredTag(value)
 
     fun soundCloudExact(
         item: SongItem,
         candidateTitle: String,
         hints: List<String>,
-    ): Boolean {
-        val target = song(item)
-        val rawTitle = item.canonicalTitle ?: item.title
-
-        fun titleMatches(candidate: String): Boolean =
-            phoneticEquivalent(candidate, rawTitle) ||
-                phoneticEquivalent(candidate, target.title) ||
-                phoneticEquivalent(baseTitle(candidate), target.title)
-
-        if (titleMatches(candidateTitle) && hints.any(target::artistMatches)) return true
-        val parts = separator.split(candidateTitle, limit = 2)
-        if (parts.size == 2) {
-            if (target.artistMatches(parts[0]) && titleMatches(parts[1])) return true
-            if (target.artistMatches(parts[1]) && titleMatches(parts[0])) return true
-        }
-        return false
-    }
+    ): Boolean = SharedUncensorMatcher.soundCloudExact(item, candidateTitle, hints)
 
     fun soundCloudReupload(
         item: SongItem,
         candidateTitle: String,
         hints: List<String>,
-    ): Boolean {
-        val stripped = stripUncensoredMarkers(candidateTitle)
-        if (stripped.isBlank()) return false
-        val targetTitle = normalize(item.canonicalTitle ?: item.title)
-        if (unwantedMarkers.any { containsPhrase(stripped, it) && !containsPhrase(targetTitle, it) }) return false
-        if (soundCloudExact(item, stripped, hints)) return true
-
-        val target = song(item)
-        val artistNames = (item.canonicalArtists ?: item.artists).map { it.name }
-        val artistForms =
-            listOf(normalize(artistNames.joinToString(" ")), target.primaryArtist)
-                .filterNotNull()
-                .filter(String::isNotBlank)
-                .distinct()
-        val titleForms = listOf(targetTitle, target.title).filter(String::isNotBlank).distinct()
-        return artistForms.any { artist ->
-            titleForms.any { title ->
-                phoneticEquivalent(stripped, "$artist $title") || phoneticEquivalent(stripped, "$title $artist")
-            }
-        }
-    }
+    ): Boolean = SharedUncensorMatcher.soundCloudReupload(item, candidateTitle, hints)
 
     fun catalog(text: String): Map<String, List<Identity>> =
-        text
-            .lineSequence()
-            .mapNotNull { line ->
-                val fields = line.split('\t', limit = 2)
-                if (fields.size != 2) return@mapNotNull null
-                artistSet(listOf(fields[0]))
-                    .let { parsed -> Identity(title(fields[1]), parsed, parsed.firstOrNull()) }
-                    .takeIf { it.title.isNotBlank() && it.artists.isNotEmpty() }
-            }.groupBy { it.lookup }
+        SharedUncensorMatcher.catalog(text).mapValues { (_, identities) -> identities.map(::identity) }
 
     data class Recording(
         val file: File,
@@ -293,16 +68,14 @@ internal object UncensorMatcher {
         file: File,
         tags: LocalAudioTags,
     ): Recording? {
-        val name = file.nameWithoutExtension
-        val parts = separator.split(name, limit = 2)
-        val artist = tags.artist ?: parts.takeIf { it.size == 2 }?.first()?.replaceFirst(number, "") ?: return null
-        val track = tags.title ?: parts.last().replaceFirst(number, "")
-        val raw = baseTitle(track)
-        val fileTitle = baseTitle(name)
-        if (clean.containsMatchIn(raw) || clean.containsMatchIn(fileTitle)) return null
-        val identity = Identity(title(track), artistSet(listOf(artist)))
-        if (identity.title.isBlank() || identity.artists.isEmpty()) return null
-        return Recording(file, identity, edition.containsMatchIn(raw) || edition.containsMatchIn(fileTitle), tags.seconds)
+        val sharedTags = UncensorAudioTags(artist = tags.artist, title = tags.title, seconds = tags.seconds)
+        val recording = SharedUncensorMatcher.recording(file.absolutePath, file.name, sharedTags) ?: return null
+        return Recording(
+            file = file,
+            identity = identity(recording.identity),
+            explicit = recording.explicit,
+            seconds = recording.seconds,
+        )
     }
 
     fun best(
@@ -310,17 +83,20 @@ internal object UncensorMatcher {
         seconds: Long?,
         candidates: List<Recording>,
     ): File? {
-        val matched =
-            candidates.filter { candidate ->
-                target.matches(candidate.identity) &&
-                    (seconds == null || seconds <= 0 || candidate.seconds == null || abs(seconds - candidate.seconds) <= 5) &&
-                    LocalUncensor.isAudio(candidate.file)
+        val sharedCandidates =
+            candidates.mapIndexed { index, recording ->
+                UncensorRecording(
+                    key = index.toString(),
+                    name = recording.file.name,
+                    identity = recording.identity.shared,
+                    explicit = recording.explicit,
+                    seconds = recording.seconds,
+                )
             }
-        val exact = matched.filter { target.exact(it.identity) }.ifEmpty { matched }
-        return exact
-            .filter { it.explicit }
-            .ifEmpty { exact }
-            .singleOrNull()
-            ?.file
+        val best =
+            SharedUncensorMatcher.best(target.shared, seconds, sharedCandidates) { recording ->
+                LocalUncensor.isAudio(candidates[recording.key.toInt()].file)
+            } ?: return null
+        return candidates[best.key.toInt()].file
     }
 }
