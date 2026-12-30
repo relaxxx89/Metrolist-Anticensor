@@ -19,13 +19,8 @@ import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.ProxySelector
-import java.net.SocketAddress
 import java.net.SocketTimeoutException
-import java.net.URI
-import java.net.URISyntaxException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
@@ -35,6 +30,15 @@ actual val sharedHttpTransportHandlesFailures = true
 actual fun Throwable.isHttpTransportException(): Boolean = this is IOException
 
 val sharedOkHttpClient: OkHttpClient by lazy {
+    // Explicit JVM proxy properties stay authoritative; otherwise honor the environment like other CLI tools.
+    val explicitProxyProps =
+        System.getProperty("http.proxyHost") != null || System.getProperty("https.proxyHost") != null
+    val envSelector =
+        proxySelectorForEnv(
+            env = System.getenv().orEmpty(),
+            explicitPropsSet = explicitProxyProps,
+            delegate = ProxySelector.getDefault(),
+        )
     OkHttpClient
         .Builder()
         // A blackholed TLS handshake (e.g. an IPv6 route that drops the ClientHello) must time out so
@@ -49,16 +53,8 @@ val sharedOkHttpClient: OkHttpClient by lazy {
                 val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), null) }
                 sslSocketFactory(context.socketFactory, trustManager)
             }
-        }.apply {
-            // Explicit JVM proxy properties stay authoritative; otherwise honor the environment like other CLI tools.
-            val explicitProxyProps =
-                System.getProperty("http.proxyHost") != null || System.getProperty("https.proxyHost") != null
-            proxySelectorForEnv(
-                env = System.getenv().orEmpty(),
-                explicitPropsSet = explicitProxyProps,
-                delegate = ProxySelector.getDefault(),
-            )?.let { proxySelector(it) }
-        }.proxyAuthenticator(systemProxyAuthenticator())
+        }.apply { envSelector?.let { proxySelector(it) } }
+        .proxyAuthenticator(EnvProxyAuthenticator(envSelector, systemProxyAuthenticator()))
         .eventListenerFactory {
             object : EventListener() {
                 override fun callFailed(
@@ -84,102 +80,6 @@ internal fun shouldLogHttpCallFailure(
     !callWasCanceled ||
         error is SocketTimeoutException ||
         (error is InterruptedIOException && error.message == "timeout")
-
-/** Returns null when explicit JVM proxy properties are set, so the default selector stays in charge. */
-internal fun proxySelectorForEnv(
-    env: Map<String, String>,
-    explicitPropsSet: Boolean,
-    delegate: ProxySelector?,
-): ProxySelector? = if (explicitPropsSet) null else EnvProxySelector(env, delegate)
-
-/**
- * Selects proxies from HTTP(S)_PROXY, ALL_PROXY and NO_PROXY environment variables, which the JVM's
- * default selector ignores. Without a matching environment proxy, selection falls back to [delegate].
- */
-internal class EnvProxySelector(
-    env: Map<String, String>,
-    private val delegate: ProxySelector?,
-) : ProxySelector() {
-    private val httpsProxy: Proxy? = firstProxy(env, "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
-    private val httpProxy: Proxy? = firstProxy(env, "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
-
-    // Comma-separated hosts; ports and a leading dot are ignored for matching.
-    private val noProxyEntries: List<String> =
-        listOfNotNull(env["NO_PROXY"], env["no_proxy"])
-            .flatMap { it.split(',') }
-            .map(::normalizeNoProxyEntry)
-            .filter { it.isNotEmpty() }
-
-    override fun select(uri: URI?): List<Proxy> {
-        val envProxy =
-            when (uri?.scheme?.lowercase()) {
-                "https" -> httpsProxy
-                "http" -> httpProxy
-                else -> null
-            }
-        val host = uri?.host
-        if (envProxy != null && host != null && !isBypassed(host)) return listOf(envProxy)
-        return delegate?.select(uri) ?: listOf(Proxy.NO_PROXY)
-    }
-
-    override fun connectFailed(
-        uri: URI?,
-        sa: SocketAddress?,
-        ioe: IOException?,
-    ) {
-        delegate?.connectFailed(uri, sa, ioe)
-    }
-
-    private fun isBypassed(host: String): Boolean {
-        val normalized = host.lowercase()
-        return noProxyEntries.any { it == "*" || normalized == it || normalized.endsWith(".$it") }
-    }
-}
-
-private fun firstProxy(
-    env: Map<String, String>,
-    vararg keys: String,
-): Proxy? = keys.firstNotNullOfOrNull { key -> env[key]?.let(::parseProxyUrl) }
-
-private fun normalizeNoProxyEntry(entry: String): String =
-    entry
-        .trim()
-        .lowercase()
-        .substringBefore(':')
-        .removePrefix(".")
-
-/**
- * Parses http(s):// and socks(5):// proxy values into a proxy with an unresolved address, leaving DNS to
- * connect time. Userinfo is ignored: proxyAuthenticator answers 407 challenges with OS credentials on Windows.
- * Blank, unsupported or malformed values yield null.
- */
-internal fun parseProxyUrl(value: String?): Proxy? {
-    val text = value?.trim().orEmpty()
-    if (text.isEmpty()) return null
-    val uri =
-        try {
-            URI(text)
-        } catch (_: URISyntaxException) {
-            return null
-        }
-    val host = uri.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() } ?: return null
-    val scheme = uri.scheme?.lowercase() ?: return null
-    val type =
-        when (scheme) {
-            "http", "https" -> Proxy.Type.HTTP
-            "socks", "socks5" -> Proxy.Type.SOCKS
-            else -> return null
-        }
-    val defaultPort =
-        when (scheme) {
-            "https" -> 443
-            "http" -> 80
-            else -> 1080
-        }
-    val port = if (uri.port != -1) uri.port else defaultPort
-    if (port !in 1..65535) return null
-    return Proxy(type, InetSocketAddress.createUnresolved(host, port))
-}
 
 internal expect fun apiOkHttpClient(): OkHttpClient
 

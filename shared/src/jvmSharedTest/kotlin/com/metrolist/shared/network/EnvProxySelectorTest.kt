@@ -5,6 +5,7 @@
 
 package com.metrolist.shared.network
 
+import okhttp3.Credentials
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -38,7 +39,19 @@ class EnvProxySelectorTest {
         assertProxy(parseProxyUrl("https://user:pass@proxy.example"), Proxy.Type.HTTP, "proxy.example", 443)
         assertProxy(parseProxyUrl("https://proxy.example:8443"), Proxy.Type.HTTP, "proxy.example", 8443)
         assertProxy(parseProxyUrl("socks5://127.0.0.1:1080"), Proxy.Type.SOCKS, "127.0.0.1", 1080)
+        assertProxy(parseProxyUrl("socks5h://127.0.0.1:1080"), Proxy.Type.SOCKS, "127.0.0.1", 1080)
         assertProxy(parseProxyUrl("socks://proxy.example"), Proxy.Type.SOCKS, "proxy.example", 1080)
+    }
+
+    @Test
+    fun parseProxyEndpointReadsAndDecodesUserinfo() {
+        val endpoint = assertNotNull(parseProxyEndpoint("http://user:p%40ss@proxy.example:8080"))
+        assertEquals("user", endpoint.username)
+        assertEquals("p@ss", endpoint.password)
+        assertEquals(Credentials.basic("user", "p@ss"), endpoint.basicAuthorization)
+        assertEquals("http://proxy.example:8080", endpoint.url())
+        assertEquals("http://user:p%40ss@proxy.example:8080", endpoint.url(includeCredentials = true))
+        assertNull(parseProxyEndpoint("socks5h://[::1]:1080")?.username)
     }
 
     @Test
@@ -137,6 +150,85 @@ class EnvProxySelectorTest {
 
         val wildcard = EnvProxySelector(mapOf("HTTPS_PROXY" to "http://proxy.example:8080", "no_proxy" to "*"), delegate)
         assertEquals(delegate.result, wildcard.select(URI("https://music.youtube.com/")))
+    }
+
+    @Test
+    fun noProxyHandlesIpv6BracketsAndWildcardSuffixes() {
+        val delegate = RecordingSelector()
+        val selector =
+            EnvProxySelector(
+                mapOf(
+                    "HTTPS_PROXY" to "http://proxy.example:8080",
+                    "NO_PROXY" to "[::1]:8443, *.wild.example, ::2",
+                ),
+                delegate,
+            )
+        assertEquals(delegate.result, selector.select(URI("https://[::1]/")))
+        assertEquals(delegate.result, selector.select(URI("https://[::2]/")))
+        assertEquals(delegate.result, selector.select(URI("https://wild.example/")))
+        assertEquals(delegate.result, selector.select(URI("https://a.b.wild.example/")))
+        assertProxy(selector.select(URI("https://notwild.example/")).single(), Proxy.Type.HTTP, "proxy.example", 8080)
+    }
+
+    @Test
+    fun httpsFallsBackToHttpProxyAndAppliesUserinfoBasicAuth() {
+        val selector =
+            EnvProxySelector(
+                mapOf("HTTP_PROXY" to "http://user:pass@proxy.example:2080", "HTTPS_PROXY" to "http://other.example:8443"),
+                null,
+            )
+        val proxy = selector.select(URI("https://example.com/")).single()
+        assertProxy(proxy, Proxy.Type.HTTP, "other.example", 8443)
+        assertNull(selector.proxyAuthorization(proxy))
+
+        val fallback =
+            EnvProxySelector(
+                mapOf("HTTP_PROXY" to "http://user:pass@proxy.example:2080"),
+                null,
+            )
+        val fallbackProxy = fallback.select(URI("https://example.com/")).single()
+        assertProxy(fallbackProxy, Proxy.Type.HTTP, "proxy.example", 2080)
+        assertEquals(Credentials.basic("user", "pass"), fallback.proxyAuthorization(fallbackProxy))
+    }
+
+    @Test
+    fun ffmpegProxyOptionsFollowSchemePrecedenceAndNoProxy() {
+        val env =
+            mapOf(
+                "HTTPS_PROXY" to "http://user:pass@https-proxy.example:8443",
+                "HTTP_PROXY" to "http://http-proxy.example:2080",
+                "NO_PROXY" to "localhost, .bypass.example",
+            )
+        val httpsOptions = mutableMapOf<String, String>()
+        applyEnvProxyOptions(httpsOptions, "https://music.youtube.com/stream", env)
+        assertEquals("http://user:pass@https-proxy.example:8443", httpsOptions["https_proxy"])
+        assertEquals("http://user:pass@https-proxy.example:8443", httpsOptions["http_proxy"])
+
+        val httpOptions = mutableMapOf<String, String>()
+        applyEnvProxyOptions(httpOptions, "http://music.youtube.com/stream", env)
+        assertEquals("http://http-proxy.example:2080", httpOptions["http_proxy"])
+        assertNull(httpOptions["https_proxy"])
+
+        val bypassed = mutableMapOf<String, String>()
+        applyEnvProxyOptions(bypassed, "https://sub.bypass.example/stream", env)
+        assertTrue(bypassed.isEmpty())
+
+        val local = mutableMapOf<String, String>()
+        applyEnvProxyOptions(local, "http://localhost:8080/stream", env)
+        assertTrue(local.isEmpty())
+    }
+
+    @Test
+    fun envProxyEndpointsListConfiguredHostsForMonitoring() {
+        val endpoints =
+            envProxyEndpoints(
+                mapOf(
+                    "HTTPS_PROXY" to "http://https-proxy.example:8443",
+                    "ALL_PROXY" to "socks5h://127.0.0.1:1080",
+                    "HTTP_PROXY" to "http://http-proxy.example:2080",
+                ),
+            )
+        assertEquals(listOf("https-proxy.example", "127.0.0.1", "http-proxy.example"), endpoints.map { it.host })
     }
 
     @Test

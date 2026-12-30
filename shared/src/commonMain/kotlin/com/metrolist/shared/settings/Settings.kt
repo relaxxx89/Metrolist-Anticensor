@@ -84,6 +84,13 @@ import com.metrolist.shared.constants.DelegatedSessionIdKey
 import com.metrolist.shared.constants.DeletedPlaylistIdsJsonKey
 import com.metrolist.shared.constants.DensityScaleKey
 import com.metrolist.shared.constants.DesktopLyricsPaneWidthKey
+import com.metrolist.shared.constants.DesktopProxyEnabledKey
+import com.metrolist.shared.constants.DesktopProxyHostKey
+import com.metrolist.shared.constants.DesktopProxyPasswordKey
+import com.metrolist.shared.constants.DesktopProxyPortKey
+import com.metrolist.shared.constants.DesktopProxyType
+import com.metrolist.shared.constants.DesktopProxyTypeKey
+import com.metrolist.shared.constants.DesktopProxyUsernameKey
 import com.metrolist.shared.constants.DesktopQueuePaneWidthKey
 import com.metrolist.shared.constants.DesktopRenderBackendKey
 import com.metrolist.shared.constants.DesktopStoppedDownloadIdsJsonKey
@@ -1318,6 +1325,14 @@ class Settings(
     var savedWidth by preference(1080)
     var savedHeight by preference(720)
 
+    // Desktop HTTP proxy, read by HttpClientProvider on restart.
+    var desktopProxyEnabled by preference(DesktopProxyEnabledKey, false)
+    var desktopProxyType by preference(DesktopProxyTypeKey, DesktopProxyType.HTTP)
+    var desktopProxyHost by preference(DesktopProxyHostKey, "")
+    var desktopProxyPort by preference(DesktopProxyPortKey, "")
+    var desktopProxyUsername by preference(DesktopProxyUsernameKey, "")
+    var desktopProxyPassword by preference(DesktopProxyPasswordKey, "")
+
     // Read these non-reactive payloads on demand to avoid retaining a second copy in Compose state.
     private fun blobPreference(key: String): ReadWriteProperty<Settings, String> {
         settingTypes[key] = SettingType.STRING
@@ -1801,6 +1816,12 @@ class Settings(
                     DevtoolsPlaybackClientKey,
                     DevtoolsBenchmarkClientsKey,
                     DesktopRenderBackendKey,
+                    DesktopProxyEnabledKey,
+                    DesktopProxyTypeKey,
+                    DesktopProxyHostKey,
+                    DesktopProxyPortKey,
+                    DesktopProxyUsernameKey,
+                    DesktopProxyPasswordKey,
                     "playbackClientHealthJson",
                     "appleMusicArtistCacheJson",
                     LastFmArtistCacheJsonKey,

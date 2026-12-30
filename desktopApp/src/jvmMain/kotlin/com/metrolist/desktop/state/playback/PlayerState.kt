@@ -1674,7 +1674,12 @@ object PlayerState {
         startArtworkFetch: Boolean,
     ) {
         val nextTrack = newTrack?.let(SongMetadataState::apply)
-        if (currentTrack?.id != nextTrack?.id) {
+        val previousTrackId = currentTrack?.id
+        val trackChanged = previousTrackId != nextTrack?.id
+        if (trackChanged) {
+            if (previousTrackId != null) {
+                scope.launch(Dispatchers.IO) { LocalUncensor.flushPendingLoudness() }
+            }
             playbackDuration.value =
                 if (!castManager.state.value.isConnected && player.currentSong.value?.id == nextTrack?.id) {
                     player.duration.value.takeIf { it > 0L } ?: ((nextTrack?.duration ?: 0L) * 1000L)

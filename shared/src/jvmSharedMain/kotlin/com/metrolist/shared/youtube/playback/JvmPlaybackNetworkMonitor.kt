@@ -1,5 +1,6 @@
 package com.metrolist.shared.youtube.playback
 
+import com.metrolist.shared.network.envProxyEndpoints
 import com.metrolist.shared.utils.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -129,14 +130,16 @@ private fun snapshotNetworkSignal(playbackUrl: String?): PlaybackNetworkSignal {
             ?.toList()
             .orEmpty()
             .filter { network -> runCatching { network.isUp }.getOrDefault(false) }
-    val proxies =
+    val systemProxies =
         listOf("https", "http", "socks").mapNotNull { scheme ->
             System.getProperty("$scheme.proxyHost")?.takeIf(String::isNotBlank)?.let { host ->
                 host to System.getProperty("$scheme.proxyPort").orEmpty()
             }
         }
+    val envProxies = envProxyEndpoints().map { it.host to it.port.toString() }
+    val proxies = (systemProxies + envProxies).distinct()
     val hosts =
-        proxies.map { it.first }.ifEmpty {
+        proxies.map { it.first }.distinct().ifEmpty {
             listOf(runCatching { playbackUrl?.let(::URI)?.host }.getOrNull() ?: YOUTUBE_MUSIC_HOST)
         }
     val addresses = interfaces.flatMap { network -> network.inetAddresses.toList().map { it to network.name } }.toMap()
