@@ -25,7 +25,7 @@ import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.automix.AutomixTransition
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.isMixingTransition
-import com.metrolist.shared.playback.normalizationGain
+import com.metrolist.shared.playback.knownNormalizationGain
 import com.metrolist.shared.playback.playbackCrossfadeDurationMs
 import com.metrolist.shared.playback.playbackCrossfadeGains
 import com.metrolist.shared.playback.playbackCrossfadeProgress
@@ -615,7 +615,9 @@ internal class AndroidQueueTransitions(
         }
         val edits = MixingTransitionChanges.forPair(origin, from.id, nextSong.id, includeCurrent = attempt != plainOnlyAttempt)
 
-        fun gainRatio() = resource.normalizationGain() / player.currentPlaybackResource.value.normalizationGain()
+        fun gainRatio() =
+            (resource.knownNormalizationGain() ?: 1f) /
+                (player.currentPlaybackResource.value.knownNormalizationGain() ?: 1f)
 
         val gains =
             snapshotFlow { Settings.shared.audioNormalization to Settings.shared.loudnessLevel }

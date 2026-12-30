@@ -14,7 +14,7 @@ import com.metrolist.shared.playback.automix.AUTOMIX_REPLACE_LEAD_MS
 import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.automix.AutomixSources
 import com.metrolist.shared.playback.automix.AutomixTransition
-import com.metrolist.shared.playback.normalizationGain
+import com.metrolist.shared.playback.knownNormalizationGain
 import com.metrolist.shared.playback.playbackCrossfadeGains
 import com.metrolist.shared.settings.MixedPlaylists
 import com.metrolist.shared.settings.Settings
@@ -318,7 +318,7 @@ internal class DesktopQueueTransitions(
                 val from = queue.currentItem() ?: return@launch
                 val edits = MixingTransitionChanges.forPair(mixingOrigin, from.id, next.id, includeCurrent = attempt != plainOnlyAttempt)
                 val current = player.currentPlaybackResource.value ?: return@launch
-                val ratios = snapshotFlow { resource.normalizationGain() / current.normalizationGain() }
+                val ratios = snapshotFlow { (resource.knownNormalizationGain() ?: 1f) / (current.knownNormalizationGain() ?: 1f) }
                 var armedRequest: Pair<Int, Float>? = null
                 edits.withIndex().combine(ratios) { edit, ratio -> edit.index to ratio }.collect { request ->
                     mixJob?.cancel()

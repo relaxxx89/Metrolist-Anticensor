@@ -8,7 +8,10 @@ package com.metrolist.shared.equalizer
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlin.math.tanh
 
 data class PlaybackEffectConfig(
@@ -19,9 +22,11 @@ data class PlaybackEffectConfig(
     val chopIntervalMs: Int = 4000,
     val chopSliceMs: Int = 120,
     val chopRepeatCount: Int = 2,
+    val chopSmart: Boolean = false,
+    val makeupGainDb: Float = 0f,
 ) {
     val isActive: Boolean
-        get() = reverbWet > 0.001f || lowpassHz > 0f || chopEnabled
+        get() = reverbWet > 0.001f || lowpassHz > 0f || chopEnabled || makeupGainDb != 0f
 
     companion object {
         val IDENTITY = PlaybackEffectConfig()
@@ -40,15 +45,32 @@ class PlaybackEffectProcessor(
     private val chopFadeFrames = (sampleRate * CHOP_FADE_MS / 1000).coerceAtLeast(1)
     private val chopWrapHalf = (chopFadeFrames / 2).coerceAtLeast(1)
     private val chopRing = Array(channelCount) { FloatArray(chopCapacity) }
+    private val chopSnapshot = Array(channelCount) { FloatArray(chopCapacity) }
     private val lowpassState = FloatArray(channelCount)
     private val wetHighpassState = FloatArray(channelCount)
     private val wetHighpassCoeff = 1f - exp(-2f * PI.toFloat() * WET_HIGHPASS_HZ / sampleRate)
     private val reverb = Reverb(sampleRate, channelCount)
 
+    private val hopFrames = (sampleRate.toLong() * SMART_HOP_MS / 1000L).toInt().coerceAtLeast(1)
+    private val hopHistorySize = ((sampleRate.toLong() + hopFrames - 1L) / hopFrames).toInt().coerceAtLeast(1)
+    private val smartMinSliceFrames = (sampleRate.toLong() * SMART_MIN_SLICE_MS / 1000L).toInt().coerceAtLeast(1)
+    private val smartMaxSliceFrames = (sampleRate.toLong() * SMART_MAX_SLICE_MS / 1000L).toInt().coerceAtLeast(1)
+    private val smartRefractoryFrames = (sampleRate.toLong() * SMART_REFRACTORY_MS / 1000L).toInt().coerceAtLeast(1)
+    private val smartFallbackMinFrames = (sampleRate.toLong() * SMART_FALLBACK_MIN_MS / 1000L).toInt().coerceAtLeast(1)
+    private val smartNoBeatTimeoutFrames = (sampleRate.toLong() * SMART_NO_BEAT_TIMEOUT_MS / 1000L).toInt().coerceAtLeast(1)
+    private val smartLowBandCoeff = 1f - exp(-2f * PI.toFloat() * SMART_LOW_BAND_HZ / sampleRate)
+    private val smartHighBandCoeff = 1f - exp(-2f * PI.toFloat() * SMART_HIGH_BAND_HZ / sampleRate)
+    private val hopEnergyHistory = FloatArray(hopHistorySize)
+    private val onsetFrames = LongArray(SMART_ONSET_HISTORY)
+    private val beatScratch = FloatArray(SMART_BEAT_INTERVALS)
+    private val beatDeviationScratch = FloatArray(SMART_BEAT_INTERVALS)
+
     private var appliedConfig: PlaybackEffectConfig? = null
     private var reverbWet = 0f
     private var lowpassCoeff = 0f
+    private var makeupGainLinear = 1f
     private var chopEnabled = false
+    private var chopSmart = false
     private var chopIntervalFrames = 0
     private var chopSliceFrames = 0
     private var chopRepeatCount = 2
@@ -61,8 +83,31 @@ class PlaybackEffectProcessor(
     private var chopRemaining = 0
     private var chopTotalFrames = 0
     private var chopActiveSliceFrames = 0
-    private var chopSliceStart = 0
     private var chopPlayedFrames = 0
+
+    private var lowBandLp = 0f
+    private var highBandLp = 0f
+    private var hopSamples = 0
+    private var hopLowSum = 0f
+    private var hopHighSum = 0f
+    private var hopFullSum = 0f
+    private var hopPrimed = false
+    private var prevLogLow = LOW_STATE_LOG_DB
+    private var prevLogHigh = LOW_STATE_LOG_DB
+    private var prevFlux = 0f
+    private var fluxMean = 0f
+    private var fluxDeviation2 = 0f
+    private var hopWritePos = 0
+    private var hopFilled = 0
+    private var runningEnergy = 0f
+    private var onsetCount = 0
+    private var onsetWritePos = 0
+    private var lastOnsetFrame = -1L
+    private var beatPeriodFrames = 0f
+    private var beatConfident = false
+    private var pendingChop = false
+    private var pendingStartFrame = 0L
+    private var chopSkipCount = 0
 
     init {
         require(sampleRate > 0 && channelCount > 0)
@@ -79,6 +124,8 @@ class PlaybackEffectProcessor(
                 chopIntervalMs = config.chopIntervalMs.coerceIn(MIN_CHOP_INTERVAL_MS, MAX_CHOP_INTERVAL_MS),
                 chopSliceMs = config.chopSliceMs.coerceIn(MIN_CHOP_SLICE_MS, MAX_CHOP_SLICE_MS),
                 chopRepeatCount = config.chopRepeatCount.coerceIn(MIN_CHOP_REPEAT_COUNT, MAX_CHOP_REPEAT_COUNT),
+                chopSmart = config.chopSmart,
+                makeupGainDb = config.makeupGainDb.coerceIn(MIN_MAKEUP_GAIN_DB, MAX_MAKEUP_GAIN_DB),
             )
         if (normalized == appliedConfig) return
         val previous = appliedConfig
@@ -107,10 +154,21 @@ class PlaybackEffectProcessor(
             (sampleRate.toLong() * normalized.chopSliceMs / 1000L).toInt().coerceAtLeast(1).coerceAtMost(chopCapacity)
         chopRepeatCount = normalized.chopRepeatCount
         chopEnabled = normalized.chopEnabled
+        chopSmart = normalized.chopSmart
+        makeupGainLinear = 10.0.pow(normalized.makeupGainDb / 20.0).toFloat()
+        val chopParamsChanged =
+            previous == null ||
+                previous.chopEnabled != normalized.chopEnabled ||
+                previous.chopSmart != normalized.chopSmart ||
+                previous.chopIntervalMs != normalized.chopIntervalMs ||
+                previous.chopSliceMs != normalized.chopSliceMs ||
+                previous.chopRepeatCount != normalized.chopRepeatCount
+        if (!chopEnabled || chopParamsChanged) clearSmartState()
         val reschedule =
             previous == null ||
                 previous.chopIntervalMs != normalized.chopIntervalMs ||
                 previous.chopSliceMs != normalized.chopSliceMs ||
+                previous.chopSmart != normalized.chopSmart ||
                 (!previous.chopEnabled && normalized.chopEnabled)
         if (!chopEnabled) {
             chopRemaining = 0
@@ -121,6 +179,7 @@ class PlaybackEffectProcessor(
 
     fun reset() {
         clearChopState()
+        clearSmartState()
         inputFramesProcessed = 0L
         nextChopAt = if (chopEnabled) chopIntervalFrames.toLong() else 0L
         lowpassState.fill(0f)
@@ -130,14 +189,56 @@ class PlaybackEffectProcessor(
 
     private fun clearChopState() {
         chopRing.forEach { it.fill(0f) }
+        chopSnapshot.forEach { it.fill(0f) }
         ringWritePos = 0
         ringFilled = 0
         chopRemaining = 0
         chopTotalFrames = 0
         chopActiveSliceFrames = 0
-        chopSliceStart = 0
         chopPlayedFrames = 0
         chopEventIndex = 0
+    }
+
+    /** Copies the newest [slice] ring frames ending at [endPos] (exclusive) into [chopSnapshot]. */
+    private fun captureChopSlice(
+        slice: Int,
+        endPos: Int = ringWritePos,
+    ) {
+        for (channel in 0 until channelCount) {
+            for (i in 0 until slice) {
+                var index = endPos - slice + i
+                if (index < 0) index += chopCapacity
+                chopSnapshot[channel][i] = chopRing[channel][index]
+            }
+        }
+    }
+
+    private fun clearSmartState() {
+        lowBandLp = 0f
+        highBandLp = 0f
+        hopSamples = 0
+        hopLowSum = 0f
+        hopHighSum = 0f
+        hopFullSum = 0f
+        hopPrimed = false
+        prevLogLow = LOW_STATE_LOG_DB
+        prevLogHigh = LOW_STATE_LOG_DB
+        prevFlux = 0f
+        fluxMean = 0f
+        fluxDeviation2 = 0f
+        hopWritePos = 0
+        hopFilled = 0
+        hopEnergyHistory.fill(0f)
+        runningEnergy = 0f
+        onsetCount = 0
+        onsetWritePos = 0
+        lastOnsetFrame = -1L
+        onsetFrames.fill(0L)
+        beatPeriodFrames = 0f
+        beatConfident = false
+        pendingChop = false
+        pendingStartFrame = 0L
+        chopSkipCount = 0
     }
 
     fun processPcm16(
@@ -173,11 +274,9 @@ class PlaybackEffectProcessor(
     ) {
         val frames = sampleCount / channelCount
         for (frame in 0 until frames) {
-            if (chopEnabled && chopRemaining == 0 && inputFramesProcessed >= nextChopAt && ringFilled >= chopSliceFrames) {
+            if (chopEnabled && !chopSmart && chopRemaining == 0 && inputFramesProcessed >= nextChopAt && ringFilled >= chopSliceFrames) {
                 val slice = chopSliceFrames.coerceAtMost(ringFilled)
-                var start = ringWritePos - slice
-                if (start < 0) start += chopCapacity
-                chopSliceStart = start
+                captureChopSlice(slice)
                 chopPlayedFrames = 0
                 chopActiveSliceFrames = slice
                 // Cycles through eight chop events so most repeats use the configured count while
@@ -226,24 +325,28 @@ class PlaybackEffectProcessor(
                 blendFromOther = false
             }
             val base = frame * channelCount
+            var monoSum = 0f
             for (channel in 0 until channelCount) {
                 val index = base + channel
                 val input = read(index)
+                monoSum += input
+                // Input keeps writing to the ring during chops so the next slice captures fresh audio;
+                // the active chop reads the snapshot taken when it started.
+                chopRing[channel][ringWritePos] = input
                 var sample: Float
                 if (chopping) {
-                    // Chops consume input frames without writing them to the ring, so output frames match
-                    // the input count and playback position clocks stay aligned.
+                    // Chops substitute repeated frames for incoming frames without inserting frames, so
+                    // output frame counts and playback position clocks stay aligned.
                     val repeated =
                         if (wrapWeight > 0f && otherOffset != currentOffset) {
-                            val current = chopRing[channel][sliceRingIndex(currentOffset)]
-                            val other = chopRing[channel][sliceRingIndex(otherOffset)]
+                            val current = chopSnapshot[channel][currentOffset]
+                            val other = chopSnapshot[channel][otherOffset]
                             if (blendFromOther) other + (current - other) * wrapWeight else current + (other - current) * wrapWeight
                         } else {
-                            chopRing[channel][sliceRingIndex(currentOffset)]
+                            chopSnapshot[channel][currentOffset]
                         }
                     sample = input + (repeated - input) * fadeWeight
                 } else {
-                    chopRing[channel][ringWritePos] = input
                     sample = input
                 }
                 if (reverbWet > REVERB_WET_EPSILON) {
@@ -260,6 +363,7 @@ class PlaybackEffectProcessor(
                     lowpassState[channel] = filtered
                     sample = filtered
                 }
+                if (makeupGainLinear != 1f) sample *= makeupGainLinear
                 write(index, softClip(sample))
             }
             inputFramesProcessed++
@@ -268,18 +372,243 @@ class PlaybackEffectProcessor(
                 if (chopPlayedFrames >= chopActiveSliceFrames) chopPlayedFrames = 0
                 chopRemaining--
                 if (chopRemaining == 0) nextChopAt = inputFramesProcessed + chopIntervalFrames
-            } else {
-                ringWritePos++
-                if (ringWritePos >= chopCapacity) ringWritePos = 0
-                if (ringFilled < chopCapacity) ringFilled++
+            }
+            ringWritePos++
+            if (ringWritePos >= chopCapacity) ringWritePos = 0
+            if (ringFilled < chopCapacity) ringFilled++
+            if (chopEnabled && chopSmart) {
+                val mono = monoSum / channelCount
+                lowBandLp += smartLowBandCoeff * (mono - lowBandLp)
+                highBandLp += smartHighBandCoeff * (mono - highBandLp)
+                val low = lowBandLp
+                val high = mono - highBandLp
+                hopLowSum += low * low
+                hopHighSum += high * high
+                hopFullSum += mono * mono
+                hopSamples++
+                if (hopSamples >= hopFrames) processSmartHop()
             }
         }
     }
 
-    private fun sliceRingIndex(offset: Int): Int {
-        var index = chopSliceStart + offset
-        if (index >= chopCapacity) index -= chopCapacity
-        return index
+    private fun processSmartHop() {
+        val invHop = 1f / hopFrames
+        val lowMean = hopLowSum * invHop
+        val highMean = hopHighSum * invHop
+        val fullMean = hopFullSum * invHop
+        val lowDb = 10f * log10(lowMean + ENERGY_EPS)
+        val highDb = 10f * log10(highMean + ENERGY_EPS)
+        val fullDb = 10f * log10(fullMean + ENERGY_EPS)
+        hopLowSum = 0f
+        hopHighSum = 0f
+        hopFullSum = 0f
+        hopSamples = 0
+
+        runningEnergy += (fullMean - runningEnergy) * SMART_LEVEL_EMA_ALPHA
+
+        hopEnergyHistory[hopWritePos] = fullMean
+        hopWritePos++
+        if (hopWritePos >= hopHistorySize) hopWritePos = 0
+        if (hopFilled < hopHistorySize) hopFilled++
+
+        val flux =
+            if (!hopPrimed) {
+                hopPrimed = true
+                prevLogLow = lowDb
+                prevLogHigh = highDb
+                0f
+            } else {
+                val risingLow = maxOf(0f, lowDb - prevLogLow)
+                val risingHigh = maxOf(0f, highDb - prevLogHigh)
+                prevLogLow = lowDb
+                prevLogHigh = highDb
+                risingLow + risingHigh
+            }
+        val threshold = fluxMean + SMART_FLUX_THRESHOLD_K * sqrt(fluxDeviation2)
+        val fluxDelta = flux - fluxMean
+        fluxMean += SMART_FLUX_EMA_ALPHA * fluxDelta
+        fluxDeviation2 += SMART_FLUX_EMA_ALPHA * (fluxDelta * fluxDelta - fluxDeviation2)
+        val nowFrame = inputFramesProcessed
+        val onset =
+            flux > threshold && flux > prevFlux &&
+                (lastOnsetFrame < 0L || nowFrame - lastOnsetFrame >= smartRefractoryFrames) &&
+                fullDb > SMART_ONSET_FLOOR_DB
+        prevFlux = flux
+
+        var previousOnsetFrame = -1L
+        if (onset) {
+            previousOnsetFrame = lastOnsetFrame
+            recordOnset(nowFrame)
+        }
+        if (!chopEnabled || !chopSmart || chopRemaining > 0) return
+        if (!pendingChop && nowFrame >= nextChopAt) {
+            pendingChop = true
+            pendingStartFrame = nextChopAt
+            chopSkipCount = 0
+        }
+        if (!pendingChop) return
+        if (onset && previousOnsetFrame >= 0L) {
+            val span = nowFrame - previousOnsetFrame - hopFrames
+            if (span >= smartMinSliceFrames) {
+                if (tryStartSmartChop(span, fromOnset = true)) return
+            } else {
+                skipSmartChop(fromOnset = true)
+            }
+        }
+        if (!pendingChop) return
+        val timeoutFrames =
+            if (beatConfident && beatPeriodFrames > 0f) {
+                maxOf(
+                    (beatPeriodFrames * SMART_BEAT_FALLBACK_MULTIPLIER).roundToInt().toLong(),
+                    smartFallbackMinFrames.toLong(),
+                )
+            } else {
+                smartNoBeatTimeoutFrames.toLong()
+            }
+        if (nowFrame - pendingStartFrame >= timeoutFrames) {
+            val fallbackSlice = chopSliceFrames.coerceAtMost(ringFilled)
+            if (fallbackSlice > 0 && tryStartSmartChop(fallbackSlice.toLong(), fromOnset = false)) return
+            pendingChop = false
+            chopSkipCount = 0
+            nextChopAt = nowFrame + (chopIntervalFrames / 2).coerceAtLeast(1)
+        }
+    }
+
+    private fun tryStartSmartChop(
+        requestedSliceFrames: Long,
+        fromOnset: Boolean,
+    ): Boolean {
+        if (ringFilled <= 0) return false
+        val rawSlice =
+            if (fromOnset) {
+                requestedSliceFrames.coerceIn(smartMinSliceFrames.toLong(), smartMaxSliceFrames.toLong()).toInt()
+            } else {
+                requestedSliceFrames.toInt()
+            }
+        val slice = rawSlice.coerceAtMost(ringFilled).coerceAtMost(chopCapacity).coerceAtLeast(1)
+        if (!passesSliceGate(sliceRmsDb(slice))) {
+            skipSmartChop(fromOnset)
+            return false
+        }
+        val plays = smartPlaysFor(slice)
+        if (fromOnset) {
+            // End one hop before the newest frame so the slice spans the audio between onset hops.
+            val shifted = ringWritePos - hopFrames
+            captureChopSlice(slice, if (shifted < 0) shifted + chopCapacity else shifted)
+        } else {
+            captureChopSlice(slice)
+        }
+        chopPlayedFrames = 0
+        chopActiveSliceFrames = slice
+        chopTotalFrames = slice * plays
+        chopRemaining = chopTotalFrames
+        pendingChop = false
+        chopSkipCount = 0
+        return true
+    }
+
+    private fun skipSmartChop(fromOnset: Boolean) {
+        if (fromOnset) {
+            chopSkipCount++
+            if (chopSkipCount >= SMART_MAX_SKIPS) {
+                pendingChop = false
+                chopSkipCount = 0
+                nextChopAt = inputFramesProcessed + (chopIntervalFrames / 2).coerceAtLeast(1)
+            }
+        } else {
+            pendingChop = false
+            chopSkipCount = 0
+            nextChopAt = inputFramesProcessed + (chopIntervalFrames / 2).coerceAtLeast(1)
+        }
+    }
+
+    private fun smartPlaysFor(sliceFrames: Int): Int {
+        if (!beatConfident || beatPeriodFrames <= 0f) return chopRepeatCount
+        val scaled = chopRepeatCount.toFloat() * beatPeriodFrames / sliceFrames.toFloat()
+        return scaled.roundToInt().coerceIn(1, MAX_CHOP_REPEAT_COUNT)
+    }
+
+    private fun sliceRmsDb(sliceFrames: Int): Float {
+        if (hopFilled <= 0) return LOW_STATE_LOG_DB
+        val hops = ((sliceFrames + hopFrames - 1) / hopFrames).coerceIn(1, hopFilled)
+        var sum = 0f
+        for (i in 1..hops) {
+            var index = hopWritePos - i
+            if (index < 0) index += hopHistorySize
+            sum += hopEnergyHistory[index]
+        }
+        return 10f * log10(sum / hops + ENERGY_EPS)
+    }
+
+    private fun passesSliceGate(sliceDb: Float): Boolean {
+        val runningDb = 10f * log10(runningEnergy + ENERGY_EPS)
+        return sliceDb >= SMART_SLICE_FLOOR_DB && sliceDb >= runningDb - SMART_RELATIVE_GATE_DB
+    }
+
+    private fun recordOnset(frame: Long) {
+        onsetFrames[onsetWritePos] = frame
+        onsetWritePos++
+        if (onsetWritePos >= SMART_ONSET_HISTORY) onsetWritePos = 0
+        if (onsetCount < SMART_ONSET_HISTORY) onsetCount++
+        lastOnsetFrame = frame
+        updateBeatEstimate()
+    }
+
+    private fun onsetAtChronological(offset: Int): Long {
+        val start = if (onsetCount < SMART_ONSET_HISTORY) 0 else onsetWritePos
+        var index = start + offset
+        if (index >= SMART_ONSET_HISTORY) index -= SMART_ONSET_HISTORY
+        return onsetFrames[index]
+    }
+
+    private fun updateBeatEstimate() {
+        val intervalCount = onsetCount - 1
+        if (intervalCount <= 0) {
+            beatPeriodFrames = 0f
+            beatConfident = false
+            return
+        }
+        val used = minOf(intervalCount, SMART_BEAT_INTERVALS)
+        for (i in 0 until used) {
+            val newer = onsetAtChronological(onsetCount - 1 - i)
+            val older = onsetAtChronological(onsetCount - 2 - i)
+            var seconds = (newer - older).toFloat() / sampleRate
+            while (seconds < SMART_MIN_BEAT_SECONDS) seconds *= 2f
+            while (seconds > SMART_MAX_BEAT_SECONDS) seconds *= 0.5f
+            beatScratch[i] = seconds
+        }
+        sortScratch(beatScratch, used)
+        val median =
+            if (used % 2 == 1) {
+                beatScratch[used / 2]
+            } else {
+                (beatScratch[used / 2 - 1] + beatScratch[used / 2]) * 0.5f
+            }
+        for (i in 0 until used) beatDeviationScratch[i] = abs(beatScratch[i] - median)
+        sortScratch(beatDeviationScratch, used)
+        val mad =
+            if (used % 2 == 1) {
+                beatDeviationScratch[used / 2]
+            } else {
+                (beatDeviationScratch[used / 2 - 1] + beatDeviationScratch[used / 2]) * 0.5f
+            }
+        beatPeriodFrames = median * sampleRate
+        beatConfident = used >= SMART_MIN_BEAT_INTERVALS && median > 0f && mad / median < SMART_BEAT_MAD_RATIO
+    }
+
+    private fun sortScratch(
+        values: FloatArray,
+        count: Int,
+    ) {
+        for (i in 1 until count) {
+            val value = values[i]
+            var j = i - 1
+            while (j >= 0 && values[j] > value) {
+                values[j + 1] = values[j]
+                j--
+            }
+            values[j + 1] = value
+        }
     }
 
     private fun softClip(sample: Float): Float {
@@ -401,9 +730,35 @@ class PlaybackEffectProcessor(
         const val MAX_CHOP_REPEAT_COUNT = 4
         const val CHOP_EVENT_CYCLE = 8
         const val WET_HIGHPASS_HZ = 220f
-        const val CHOP_RING_MS = 300
+        const val CHOP_RING_MS = 900
         const val CHOP_FADE_MS = 4
         const val REVERB_WET_EPSILON = 0.001f
         const val SOFT_CLIP_KNEE = 0.95f
+        const val MIN_MAKEUP_GAIN_DB = -6f
+        const val MAX_MAKEUP_GAIN_DB = 9f
+        const val SMART_HOP_MS = 5
+        const val SMART_ONSET_HISTORY = 24
+        const val SMART_BEAT_INTERVALS = 12
+        const val SMART_MIN_SLICE_MS = 120
+        const val SMART_MAX_SLICE_MS = 700
+        const val SMART_REFRACTORY_MS = 120
+        const val SMART_ONSET_FLOOR_DB = -50f
+        const val SMART_SLICE_FLOOR_DB = -42f
+        const val SMART_RELATIVE_GATE_DB = 32f
+        const val SMART_MAX_SKIPS = 3
+        const val SMART_FALLBACK_MIN_MS = 600
+        const val SMART_NO_BEAT_TIMEOUT_MS = 1500
+        const val SMART_BEAT_FALLBACK_MULTIPLIER = 1.5f
+        const val SMART_MIN_BEAT_SECONDS = 0.28f
+        const val SMART_MAX_BEAT_SECONDS = 1f
+        const val SMART_BEAT_MAD_RATIO = 0.18f
+        const val SMART_MIN_BEAT_INTERVALS = 6
+        const val SMART_FLUX_EMA_ALPHA = 0.05f
+        const val SMART_FLUX_THRESHOLD_K = 3f
+        const val SMART_LEVEL_EMA_ALPHA = 0.02f
+        const val SMART_LOW_BAND_HZ = 180f
+        const val SMART_HIGH_BAND_HZ = 1200f
+        const val ENERGY_EPS = 1e-12f
+        const val LOW_STATE_LOG_DB = -120f
     }
 }

@@ -144,6 +144,10 @@ class AudioPlayer(
 
     private var currentVolume = 1.0f
     private var normalizationGain = 1f
+    private var liveNormalizationEnabled = false
+    private var liveNormalizationSuspended = false
+    private var liveNormalizationTargetLufs = -14f
+    private var liveLoudnessMeasuredListener: ((Double) -> Unit)? = null
     private var audioOutputEnabled = true
     private var preferredDevice: Any? = null
     private var currentPlaybackPitch = 1f
@@ -233,6 +237,9 @@ class AudioPlayer(
                         renderer = preparedRenderer
                         preparedRenderer?.setVolume(effectiveVolume())
                         preparedRenderer?.normalizationGain = normalizationGain
+                        preparedRenderer?.onLiveLoudnessMeasured = liveLoudnessMeasuredListener
+                        preparedRenderer?.setLiveSuspended(liveNormalizationSuspended)
+                        preparedRenderer?.setLiveNormalization(liveNormalizationEnabled, liveNormalizationTargetLufs)
                         isPaused = startPaused
                         isRunning = false
                         acceptingSeeks = true
@@ -264,6 +271,9 @@ class AudioPlayer(
             synchronized(preparationLock) {
                 it.setVolume(effectiveVolume())
                 it.normalizationGain = normalizationGain
+                it.onLiveLoudnessMeasured = liveLoudnessMeasuredListener
+                it.setLiveSuspended(liveNormalizationSuspended)
+                it.setLiveNormalization(liveNormalizationEnabled, liveNormalizationTargetLufs)
                 it.setPreferredDevice(preferredDevice)
             }
             it.setPlaybackSpeed(currentPlaybackSpeed)
@@ -551,6 +561,12 @@ class AudioPlayer(
                     output.setPreferredDevice(preferredDevice)
                     output.setPlaybackSpeed(currentPlaybackSpeed)
                     output.setPlaybackPitch(currentPlaybackPitch)
+                    // The successor's gain/live settings were stored on this player; install them on the adopted
+                    // renderer only now that finishStream has written the outgoing tail with the old configuration.
+                    output.onLiveLoudnessMeasured = liveLoudnessMeasuredListener
+                    output.setLiveNormalization(liveNormalizationEnabled, liveNormalizationTargetLufs)
+                    output.setLiveSuspended(liveNormalizationSuspended)
+                    output.resetLiveEstimator()
                     if (!output.continueStream(startMs, normalizationGain)) return false
                     pendingRendererPositionMs = null
                     renderer = output
@@ -841,6 +857,33 @@ class AudioPlayer(
             normalizationGain = gain
             renderer?.normalizationGain = normalizationGain
         }
+    }
+
+    fun setLiveNormalization(
+        enabled: Boolean,
+        targetLufs: Float,
+        onMeasured: ((Double) -> Unit)? = null,
+    ) {
+        synchronized(preparationLock) {
+            liveNormalizationEnabled = enabled
+            liveNormalizationTargetLufs = targetLufs
+            liveLoudnessMeasuredListener = if (enabled) onMeasured else null
+            renderer?.let { renderer ->
+                renderer.onLiveLoudnessMeasured = liveLoudnessMeasuredListener
+                renderer.setLiveNormalization(enabled, targetLufs)
+            }
+        }
+    }
+
+    fun setLiveSuspended(suspended: Boolean) {
+        synchronized(preparationLock) {
+            liveNormalizationSuspended = suspended
+            renderer?.setLiveSuspended(suspended)
+        }
+    }
+
+    fun resetLiveNormalization() {
+        synchronized(preparationLock) { renderer?.resetLiveEstimator() }
     }
 
     fun setVolume(

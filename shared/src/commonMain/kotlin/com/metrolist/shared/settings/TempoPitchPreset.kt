@@ -19,13 +19,16 @@ data class TempoPitchPreset(
     val chopIntervalMs: Int = 4000,
     val chopSliceMs: Int = 120,
     val chopRepeatCount: Int = 2,
+    val chopSmart: Boolean = false,
+    val makeupGainDb: Float = 0f,
 ) {
     internal val isValid: Boolean
         get() =
             id.isNotBlank() && name.isNotBlank() && speed in 0.5f..2f && pitch in 0.5f..2f &&
                 reverbWet in 0f..0.6f && reverbRoom in 0f..1f &&
                 (lowpassHz == 0f || lowpassHz in 800f..16000f) &&
-                chopIntervalMs in 1000..12000 && chopSliceMs in 40..300 && chopRepeatCount in 1..4
+                chopIntervalMs in 1000..12000 && chopSliceMs in 40..300 && chopRepeatCount in 1..4 &&
+                makeupGainDb in -6f..9f
 
     fun toConfig(): PlaybackEffectConfig =
         PlaybackEffectConfig(
@@ -36,6 +39,8 @@ data class TempoPitchPreset(
             chopIntervalMs = chopIntervalMs,
             chopSliceMs = chopSliceMs,
             chopRepeatCount = chopRepeatCount,
+            chopSmart = chopSmart,
+            makeupGainDb = makeupGainDb,
         )
 
     fun canApply(

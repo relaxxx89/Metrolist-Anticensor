@@ -56,6 +56,7 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
 import com.metrolist.android.App
 import com.metrolist.android.BuildConfig
+import com.metrolist.android.uncensor.AndroidLocalUncensor
 import com.metrolist.innertubex.extraction.generateClientPlaybackNonce
 import com.metrolist.innertubex.extraction.strategy.PlaybackClientCatalog
 import com.metrolist.innertubex.sabr.ExperimentalSabrApi
@@ -90,6 +91,7 @@ import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
 import com.metrolist.shared.playback.ffmpeg.SabrInputStream
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
+import com.metrolist.shared.playback.knownNormalizationGain
 import com.metrolist.shared.playback.normalizationGain
 import com.metrolist.shared.playback.playbackAudioQuality
 import com.metrolist.shared.playback.playbackCrossfadeGains
@@ -472,7 +474,23 @@ class ExoPlaybackPlayer(
         // In a Mix the sink can already be playing the next song while the main thread still owns the old one.
         lateinit var splice: AutomixSpliceAudioProcessor
         val normalization =
-            NormalizationAudioProcessor { if (splice.mixing) it.normalizationGain() else it.normalizationGain().coerceAtLeast(1f) }
+            NormalizationAudioProcessor(
+                gain = { res -> if (splice.mixing) res.normalizationGain() else res.knownNormalizationGain()?.coerceAtLeast(1f) },
+                liveTargetLufs = { Settings.shared.loudnessLevel.targetLufs },
+                onMeasuredLoudness = { res, lufs ->
+                    res?.let { resource ->
+                        val persistable =
+                            EqualizerProfiles.configuration.isIdentity &&
+                                !Settings.shared.playbackEffectConfig.isActive &&
+                                Settings.shared.audioBoostDb == 0f &&
+                                Settings.shared.playbackSpeed == 1f &&
+                                Settings.shared.playbackPitch == 1f
+                        if (persistable) {
+                            scope.launch(Dispatchers.IO) { AndroidLocalUncensor.recordMeasuredLoudness(resource, lufs) }
+                        }
+                    }
+                },
+            )
         splice = AutomixSpliceAudioProcessor(normalization).apply { mixing = isMixQueue() }
         lateinit var createdPlayer: ExoPlayer
         var routeObserved = false
@@ -2425,11 +2443,11 @@ class ExoPlaybackPlayer(
             } else {
                 null
             }
-        val normalizationGain = resource.normalizationGain()
+        val normalizationGain = resource.knownNormalizationGain() ?: 2f
         val canOffload =
             startup.isReady && player === exo && normalizationProcessors[player] != null &&
                 silenceSupport.keys.none { it !== player && it.audioSessionId == player.audioSessionId } &&
-                (nextPlaylistIndex == C.INDEX_UNSET || nextResource.normalizationGain() <= 1f) &&
+                (nextPlaylistIndex == C.INDEX_UNSET || nextResource.knownNormalizationGain()?.let { it <= 1f } ?: false) &&
                 AudioOffloadEligibility(
                     equalizer = EqualizerProfiles.configuration,
                     normalizationGain = normalizationGain,
@@ -2528,7 +2546,7 @@ class ExoPlaybackPlayer(
                 effectivePlaybackVolume(_volume.value, audioOutputEnabled),
                 sleepTimerGain,
                 if (tracker.fade == null) gain else 1f,
-                if (spliceProcessors[player]?.mixing == true) 1f else resource.normalizationGain().coerceAtMost(1f),
+                if (spliceProcessors[player]?.mixing == true) 1f else resource.knownNormalizationGain()?.coerceAtMost(1f) ?: 1f,
             )
         if (player === exo || (player === nextPlayer && nextStarted)) tracker.waitingForStart = false
     }

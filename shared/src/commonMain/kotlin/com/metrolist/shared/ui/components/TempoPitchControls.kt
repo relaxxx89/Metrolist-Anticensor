@@ -63,6 +63,8 @@ import com.metrolist.shared.generated.resources.playback_effect_darkness_value
 import com.metrolist.shared.generated.resources.playback_effect_reverb
 import com.metrolist.shared.generated.resources.playback_effect_reverb_value
 import com.metrolist.shared.generated.resources.playback_effect_room
+import com.metrolist.shared.generated.resources.playback_effect_smart_chop
+import com.metrolist.shared.generated.resources.playback_effect_smart_chop_hint
 import com.metrolist.shared.generated.resources.playback_pitch
 import com.metrolist.shared.generated.resources.playback_speed
 import com.metrolist.shared.generated.resources.playback_speed_value
@@ -113,11 +115,13 @@ private val choppedScrewedEffects =
     PlaybackEffectConfig(
         reverbWet = 0.14f,
         reverbRoom = 0.6f,
-        lowpassHz = 3800f,
+        lowpassHz = 2600f,
         chopEnabled = true,
         chopIntervalMs = 3500,
         chopSliceMs = 160,
         chopRepeatCount = 2,
+        chopSmart = true,
+        makeupGainDb = 1f,
     )
 
 private fun darknessToLowpassHz(percent: Float): Float {
@@ -312,6 +316,28 @@ fun TempoPitchControls(
                     )
                 },
                 enabled = effectsEnabled,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(Res.string.playback_effect_smart_chop))
+                Text(
+                    stringResource(Res.string.playback_effect_smart_chop_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            ExpressiveSwitch(
+                checked = effectConfig.chopSmart,
+                onCheckedChange = { smart ->
+                    Settings.shared.applyPlaybackEffectConfig(
+                        Settings.shared.playbackEffectConfig.copy(chopSmart = smart),
+                    )
+                },
+                enabled = effectsEnabled && effectConfig.chopEnabled,
             )
         }
         Spacer(Modifier.height(12.dp))
