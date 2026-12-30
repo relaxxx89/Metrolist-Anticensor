@@ -189,6 +189,30 @@ class UncensorCatalogTest {
         }
 
     @Test
+    fun persistedEtagIsSentAfterRestart() =
+        runTest {
+            val store = MapSettings()
+            val targetUrl = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md"
+            val first = Settings(store).apply { localUncensorEnabled = true }
+            UncensorCatalog.refreshConditional(first) { url, _ ->
+                UncensorCatalog.CatalogFetchResult(
+                    body = catalogBody(url),
+                    etag = if (url == targetUrl) "\"v1\"" else null,
+                )
+            }
+            assertTrue(first.localUncensorETag.contains(targetUrl))
+            val second = Settings(store).apply { localUncensorEnabled = true }
+            assertEquals(first.localUncensorETag, second.localUncensorETag)
+            var targetEtag: String? = null
+            UncensorCatalog.refreshConditional(second) { url, etag ->
+                if (url == targetUrl) targetEtag = etag
+                UncensorCatalog.CatalogFetchResult(body = catalogBody(url), etag = etag)
+            }
+            assertEquals("\"v1\"", targetEtag)
+            assertEquals("One\tSong", second.localUncensorCatalog)
+        }
+
+    @Test
     fun statusRecordsSourceFailureAndPreservesLastSuccess() =
         runTest {
             val settings = Settings(MapSettings()).apply { localUncensorEnabled = true }

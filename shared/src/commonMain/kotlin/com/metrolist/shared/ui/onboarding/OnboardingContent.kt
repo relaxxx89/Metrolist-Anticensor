@@ -104,6 +104,7 @@ enum class OnboardingPage {
     NOTIFICATIONS,
     LANGUAGE_LYRICS,
     PLAYBACK,
+    UNCENSOR,
     FINISH,
 }
 

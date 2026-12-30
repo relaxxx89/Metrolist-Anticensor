@@ -203,6 +203,10 @@ fun DesktopOnboarding(onComplete: (sendCrashReports: Boolean, openLogin: Boolean
                     OnboardingPage.FINISH -> {
                         stringResource(Res.string.onboarding_finish_description)
                     }
+
+                    OnboardingPage.UNCENSOR -> {
+                        error("Unsupported desktop onboarding page")
+                    }
                 },
             icon =
                 when (page) {
@@ -210,6 +214,7 @@ fun DesktopOnboarding(onComplete: (sendCrashReports: Boolean, openLogin: Boolean
                     OnboardingPage.CRASH_REPORTS -> MetrolistIcons.Outlined.Security
                     OnboardingPage.LANGUAGE_LYRICS -> MetrolistIcons.Outlined.Language
                     OnboardingPage.PLAYBACK -> MetrolistIcons.Outlined.PlayArrow
+                    OnboardingPage.UNCENSOR -> error("Unsupported desktop onboarding page")
                     OnboardingPage.FINISH -> MetrolistIcons.Filled.Check
                 },
             step = index + 1,
@@ -219,6 +224,7 @@ fun DesktopOnboarding(onComplete: (sendCrashReports: Boolean, openLogin: Boolean
                     OnboardingPage.WELCOME -> stringResource(Res.string.onboarding_begin_setup)
                     OnboardingPage.CRASH_REPORTS -> stringResource(Res.string.yes)
                     OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK -> stringResource(Res.string.continue_action)
+                    OnboardingPage.UNCENSOR -> error("Unsupported desktop onboarding page")
                     OnboardingPage.FINISH -> stringResource(Res.string.finish)
                 },
             secondaryLabel = if (page == OnboardingPage.CRASH_REPORTS) stringResource(Res.string.no) else null,
