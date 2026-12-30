@@ -5,6 +5,7 @@ data class ReleaseVersion(
     val minor: Int,
     val patch: Int,
     val prerelease: List<String>,
+    val build: Int = 0,
 ) : Comparable<ReleaseVersion> {
     override fun compareTo(other: ReleaseVersion): Int {
         major.compareTo(other.major).takeIf { it != 0 }?.let { return it }
@@ -26,7 +27,7 @@ data class ReleaseVersion(
                 }
             if (comparison != 0) return comparison
         }
-        return 0
+        return build.compareTo(other.build)
     }
 
     companion object {
@@ -34,16 +35,24 @@ data class ReleaseVersion(
 
         fun parse(value: String): ReleaseVersion? {
             val match = pattern.matchEntire(value) ?: return null
+            val suffix = match.groupValues[4]
+            val buildNumber = suffix.takeIf { it.isNotEmpty() && it.all { char -> char in '0'..'9' } }
+            val build = if (buildNumber == null) 0 else buildNumber.toIntOrNull() ?: return null
             return ReleaseVersion(
                 major = match.groupValues[1].toIntOrNull() ?: return null,
                 minor = match.groupValues[2].toIntOrNull() ?: return null,
                 patch = match.groupValues[3].toIntOrNull() ?: return null,
                 prerelease =
-                    match.groupValues[4]
-                        .takeIf(String::isNotEmpty)
-                        ?.replace(Regex("(?i)^(alpha|beta|rc)([0-9]+)(?=\\.|$)"), "$1.$2")
-                        ?.split('.')
-                        .orEmpty(),
+                    if (buildNumber == null) {
+                        suffix
+                            .takeIf(String::isNotEmpty)
+                            ?.replace(Regex("(?i)^(alpha|beta|rc)([0-9]+)(?=\\.|$)"), "$1.$2")
+                            ?.split('.')
+                            .orEmpty()
+                    } else {
+                        emptyList()
+                    },
+                build = build,
             )
         }
     }
