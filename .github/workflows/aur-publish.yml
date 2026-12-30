@@ -1,0 +1,420 @@
+name: Publish AUR package
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, render and verify the recipe without uploading the asset or pushing to AUR
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'desktopApp/**'
+      - 'shared/**'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'settings.gradle.kts'
+      - 'build.gradle.kts'
+      - 'gradlew'
+      - '.gitmodules'
+      - 'scripts/build_appimage.sh'
+      - 'scripts/linux-appimage-apprun.sh'
+      - 'scripts/gen_icons.py'
+      - 'scripts/ffmpeg/**'
+      - 'scripts/desktop-native-image/verify_linux_audio.py'
+      - 'flatpak/com.metrolist.desktop.metainfo.xml'
+      - 'listenTogetherProto/**'
+      - 'opusDecoder/**'
+      - 'metroproto/**'
+      - '.github/actions/desktop-ffmpeg/**'
+      - '.github/actions/generate-icons/**'
+      - '.github/actions/prepare-ci-gradle/**'
+      - '.github/actions/setup-jdk/**'
+      - 'aur/anticensor/PKGBUILD.in'
+      - '.github/workflows/aur-publish.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-metrolist-anticensor-bin
+  cancel-in-progress: false
+
+env:
+  AUR_PACKAGE: metrolist-anticensor-bin
+  AUR_RELEASE_TAG: aur
+
+jobs:
+  resolve:
+    name: Resolve AUR version and asset
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.state.outputs.version }}
+      pkgrel: ${{ steps.state.outputs.pkgrel }}
+      aur_pkgver: ${{ steps.state.outputs.aur_pkgver }}
+      aur_pkgrel: ${{ steps.state.outputs.aur_pkgrel }}
+      asset_name: ${{ steps.state.outputs.asset_name }}
+      release_tag: ${{ steps.state.outputs.release_tag }}
+    steps:
+      - name: Enforce publication guard
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" != "true" ]] &&
+             { [[ "$REPOSITORY" != "relaxxx89/Metrolist-Anticensor" ]] || [[ "$REF" != "refs/heads/main" ]]; }; then
+            echo "::error::Refusing to publish from ${REPOSITORY}@${REF}: AUR publication requires relaxxx89/Metrolist-Anticensor on refs/heads/main. Run workflow_dispatch with dry_run=true to test another ref or fork." >&2
+            exit 1
+          fi
+
+      - name: Check out version and AUR recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            gradle.properties
+            aur/anticensor
+
+      - name: Resolve version, pkgrel and asset name
+        id: state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected appVersion in gradle.properties: ${version:-<empty>}" >&2
+            exit 1
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          pkgbuild="$tmp/PKGBUILD"
+          if ! curl --fail --silent --show-error --location \
+            "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=${AUR_PACKAGE}" \
+            --output "$pkgbuild"; then
+            echo "::error::Could not fetch the current ${AUR_PACKAGE} PKGBUILD from AUR; refusing to guess pkgrel." >&2
+            exit 1
+          fi
+          aur_pkgver="$(sed -nE "s/^pkgver=['\"]?([^'\"]+)['\"]?$/\1/p" "$pkgbuild" | head -n 1)"
+          aur_pkgrel="$(sed -nE "s/^pkgrel=['\"]?([^'\"]+)['\"]?$/\1/p" "$pkgbuild" | head -n 1)"
+          if [[ ! "$aur_pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$aur_pkgrel" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Could not read pkgver/pkgrel from the AUR PKGBUILD (pkgver='${aur_pkgver}', pkgrel='${aur_pkgrel}')." >&2
+            exit 1
+          fi
+
+          if [[ "$aur_pkgver" == "$version" ]]; then
+            pkgrel=$((10#${aur_pkgrel} + 1))
+          else
+            pkgrel=1
+          fi
+
+          # The rolling release is append-only, so a pkgrel whose AppImage is
+          # already stored there must be skipped even when AUR never received it.
+          assets=""
+          if ! release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${AUR_RELEASE_TAG}" --jq .id 2>"$tmp/release-error")"; then
+            if grep -qE 'HTTP 404|Not Found' "$tmp/release-error"; then
+              release_id=""
+              assets=""
+            else
+              cat "$tmp/release-error" >&2
+              echo "::error::Could not inspect the ${AUR_RELEASE_TAG} release; refusing to guess available assets." >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${release_id:-}" ]]; then
+            if ! assets="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" --jq '.[].name' 2>"$tmp/assets-error")"; then
+              cat "$tmp/assets-error" >&2
+              echo "::error::Could not list the assets of the ${AUR_RELEASE_TAG} release; refusing to guess available assets." >&2
+              exit 1
+            fi
+          fi
+
+          attempts=0
+          while true; do
+            asset_name="Metrolist-Anticensor-linux-x64-${version}-${pkgrel}.AppImage"
+            if ! grep -Fxq "$asset_name" <<<"$assets"; then
+              break
+            fi
+            pkgrel=$((pkgrel + 1))
+            attempts=$((attempts + 1))
+            if (( attempts >= 20 )); then
+              echo "::error::No unused asset name after 20 pkgrel increments for version ${version}." >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "version=${version}"
+            echo "pkgrel=${pkgrel}"
+            echo "aur_pkgver=${aur_pkgver}"
+            echo "aur_pkgrel=${aur_pkgrel}"
+            echo "asset_name=${asset_name}"
+            echo "release_tag=${AUR_RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Linux AppImage
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      path: ${{ steps.package.outputs.path }}
+      checksum: ${{ steps.package.outputs.checksum }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    env:
+      APP_VERSION: ${{ needs.resolve.outputs.version }}
+      PKGREL: ${{ needs.resolve.outputs.pkgrel }}
+      ASSET_NAME: ${{ needs.resolve.outputs.asset_name }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+      JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+
+    steps:
+      - name: Check out the triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare desktop FFmpeg
+        uses: ./.github/actions/desktop-ffmpeg
+        with:
+          platform: linux-x86_64
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: anticensor-linux-x64
+          persist-configuration-cache: 'false'
+
+      - name: Generate installer icons
+        uses: ./.github/actions/generate-icons
+
+      - name: Build Linux AppImage
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false
+
+      - name: Collect and checksum AppImage
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="dist/Metrolist.AppImage"
+          test -x "$source" || { echo "Linux AppImage was not produced or is not executable" >&2; exit 1; }
+          output="dist/${ASSET_NAME}"
+          mv "$source" "$output"
+          digest="$(sha256sum "$output" | cut -d' ' -f1)"
+          (cd dist && sha256sum "$(basename "$output")" > "$(basename "$output").sha256")
+          echo "path=${output}" >> "$GITHUB_OUTPUT"
+          echo "checksum=${output}.sha256" >> "$GITHUB_OUTPUT"
+          echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize build
+        shell: bash
+        env:
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## AUR AppImage"
+            echo
+            echo "- Version: \`${APP_VERSION}-${PKGREL}\`"
+            echo "- Asset: \`${ASSET_NAME}\`"
+            echo "- SHA-256: \`${SHA256}\`"
+            echo "- Dry run: \`${DRY_RUN}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AppImage to the rolling release
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ASSET_PATH: ${{ steps.package.outputs.path }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" >/dev/null 2>"$tmp/release-error"; then
+            if grep -qE 'HTTP 404|Not Found' "$tmp/release-error"; then
+              gh release create "$RELEASE_TAG" \
+                --prerelease --latest=false \
+                --target "$GITHUB_SHA" \
+                --title "AUR rolling assets" \
+                --notes "Rolling storage for metrolist-anticensor-bin AppImage assets. Published assets are never overwritten or deleted."
+            else
+              cat "$tmp/release-error" >&2
+              echo "::error::Could not inspect the ${RELEASE_TAG} release." >&2
+              exit 1
+            fi
+          fi
+          gh release upload "$RELEASE_TAG" "$ASSET_PATH"
+
+  publish-aur:
+    name: Publish metrolist-anticensor-bin to AUR
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      PKGREL: ${{ needs.resolve.outputs.pkgrel }}
+      SHA256: ${{ needs.build.outputs.sha256 }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+      REPOSITORY: ${{ github.repository }}
+
+    steps:
+      - name: Install AUR tooling
+        shell: bash
+        run: pacman -Syu --needed --noconfirm git openssh
+
+      - name: Check out the AUR recipe template
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: aur/anticensor
+
+      - name: Render and verify the PKGBUILD
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$GITHUB_WORKSPACE/aur-build"
+          rm -rf "$work"
+          mkdir -p "$work"
+          sed \
+            -e "s|@VERSION@|$VERSION|g" \
+            -e "s|@PKGREL@|$PKGREL|g" \
+            -e "s|@REPOSITORY@|$REPOSITORY|g" \
+            -e "s|@SHA256@|$SHA256|g" \
+            -e "s|@RELEASE_TAG@|$RELEASE_TAG|g" \
+            aur/anticensor/PKGBUILD.in > "$work/PKGBUILD"
+          if grep -nE '@[A-Z0-9_]+@' "$work/PKGBUILD"; then
+            echo "::error::Unresolved placeholder in rendered PKGBUILD." >&2
+            exit 1
+          fi
+
+          useradd -m builder 2>/dev/null || true
+          chown -R builder:builder "$work"
+          runuser -u builder -- bash -euo pipefail -c "cd '$work' && makepkg --printsrcinfo > .SRCINFO"
+          if grep -nE '@[A-Z0-9_]+@' "$work/.SRCINFO"; then
+            echo "::error::Unresolved placeholder in .SRCINFO." >&2
+            exit 1
+          fi
+          grep -Fxq $'\tpkgver = '"$VERSION" "$work/.SRCINFO"
+          grep -Fxq $'\tpkgrel = '"$PKGREL" "$work/.SRCINFO"
+          grep -Fq "releases/download/${RELEASE_TAG}/" "$work/.SRCINFO"
+          grep -Fq "$SHA256" "$work/.SRCINFO"
+
+      - name: Publish recipe or show dry-run diff
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          work="$GITHUB_WORKSPACE/aur-build"
+          rm -rf aur-repo
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            git clone "https://aur.archlinux.org/${AUR_PACKAGE}.git" aur-repo
+            echo "Dry run: diff of the rendered recipe against the AUR repository."
+            for file in PKGBUILD .SRCINFO; do
+              if [[ ! -f "aur-repo/$file" ]]; then
+                echo "::error::The AUR repository does not contain $file." >&2
+                exit 1
+              fi
+              if [[ ! -f "$work/$file" ]]; then
+                echo "::error::The rendered recipe does not contain $file." >&2
+                exit 1
+              fi
+              rc=0
+              diff -u "aur-repo/$file" "$work/$file" || rc=$?
+              if (( rc > 1 )); then
+                echo "::error::diff failed for $file with exit status $rc." >&2
+                exit "$rc"
+              fi
+            done
+            exit 0
+          fi
+
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "::warning::AUR_SSH_PRIVATE_KEY not configured; skipping AUR publication."
+            exit 0
+          fi
+
+          umask 077
+          keys="$(mktemp -d)"
+          trap 'rm -rf -- "$keys"' EXIT
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$keys/id"
+          unset AUR_SSH_PRIVATE_KEY
+          # Ed25519 host key verified against the fingerprint at https://aur.archlinux.org/.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$keys/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $keys/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
+
+          git clone "ssh://aur@aur.archlinux.org/${AUR_PACKAGE}.git" aur-repo
+
+          for attempt in 1 2; do
+            if (( attempt == 2 )); then
+              git -C aur-repo fetch origin
+              git -C aur-repo reset --hard origin/master
+            fi
+
+            current_pkgver="$(sed -nE "s/^pkgver=['\"]?([^'\"]+)['\"]?$/\1/p" aur-repo/PKGBUILD | head -n 1)"
+            current_pkgrel="$(sed -nE "s/^pkgrel=['\"]?([^'\"]+)['\"]?$/\1/p" aur-repo/PKGBUILD | head -n 1)"
+            current_sha="$(sed -nE "s/^sha256sums_x86_64=\\(['\"]([0-9a-f]{64})['\"]\\)$/\\1/p" aur-repo/PKGBUILD | head -n 1)"
+            if [[ ! "$current_pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$current_pkgrel" =~ ^[1-9][0-9]*$ || ! "$current_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not read pkgver/pkgrel/sha256sums_x86_64 from the AUR PKGBUILD (pkgver='${current_pkgver}', pkgrel='${current_pkgrel}')." >&2
+              exit 1
+            fi
+
+            if [[ "$current_pkgver" == "$VERSION" && "$current_pkgrel" == "$PKGREL" && "$current_sha" == "$SHA256" ]]; then
+              echo "metrolist-anticensor-bin ${VERSION}-${PKGREL} with this AppImage checksum is already published."
+              exit 0
+            fi
+
+            comparison="$(vercmp "${VERSION}-${PKGREL}" "${current_pkgver}-${current_pkgrel}")"
+            if (( comparison <= 0 )); then
+              echo "::error::Refusing to publish ${VERSION}-${PKGREL} over AUR version ${current_pkgver}-${current_pkgrel}." >&2
+              exit 1
+            fi
+
+            install -m644 "$work/PKGBUILD" aur-repo/PKGBUILD
+            install -m644 "$work/.SRCINFO" aur-repo/.SRCINFO
+            git -C aur-repo add -- PKGBUILD .SRCINFO
+            if git -C aur-repo diff --cached --quiet; then
+              echo "AUR recipe already contains ${VERSION}-${PKGREL}; nothing to commit."
+              exit 0
+            fi
+            git -C aur-repo -c user.name=relaxxx89 -c user.email=67318528+relaxxx89@users.noreply.github.com \
+              commit -m "Update metrolist-anticensor-bin to ${VERSION}-${PKGREL}"
+
+            if push_output="$(git -C aur-repo push origin HEAD:master 2>&1)"; then
+              printf '%s\n' "$push_output"
+              exit 0
+            fi
+            printf '%s\n' "$push_output" >&2
+            if (( attempt == 2 )) ||
+               [[ "$push_output" != *"non-fast-forward"* && "$push_output" != *"fetch first"* && "$push_output" != *"rejected"* ]]; then
+              echo "::error::Failed to push the AUR recipe." >&2
+              exit 1
+            fi
+            echo "AUR push was rejected; fetching master and re-checking once." >&2
+          done
