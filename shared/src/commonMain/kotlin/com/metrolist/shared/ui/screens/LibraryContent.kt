@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -95,6 +96,7 @@ import com.metrolist.shared.generated.resources.try_again
 import com.metrolist.shared.generated.resources.you
 import com.metrolist.shared.model.AlbumItem
 import com.metrolist.shared.model.ArtistItem
+import com.metrolist.shared.model.BrowseItem
 import com.metrolist.shared.model.BuiltinPlaylist
 import com.metrolist.shared.model.EpisodeItem
 import com.metrolist.shared.model.PlaylistItem
@@ -136,6 +138,7 @@ import com.metrolist.shared.ui.components.ExpandableSearchBar
 import com.metrolist.shared.ui.components.ExpressiveFilterChip
 import com.metrolist.shared.ui.components.GridCard
 import com.metrolist.shared.ui.components.ListCard
+import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import com.metrolist.shared.ui.components.ReorderMenu
 import com.metrolist.shared.ui.components.SortSplitButton
 import com.metrolist.shared.ui.components.isAiLabeled
@@ -143,6 +146,7 @@ import com.metrolist.shared.ui.components.libraryArtwork
 import com.metrolist.shared.ui.components.libraryCover
 import com.metrolist.shared.ui.components.menuAnchorSemantics
 import com.metrolist.shared.ui.components.rememberItemPlayback
+import com.metrolist.shared.ui.components.rememberScrollGatedVisualWork
 import com.metrolist.shared.ui.haptics.HapticEvent
 import com.metrolist.shared.ui.haptics.rememberMetrolistHaptics
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -489,6 +493,24 @@ fun LibraryContent(
             remember(prepared, reorderEnabled, reorderOrder) {
                 if (reorderEnabled) orderLibraryItems(prepared, reorderOrder) else prepared
             }
+        val searchedItemKeys =
+            remember(searchedItems) {
+                val occurrences = mutableMapOf<String, Int>()
+                searchedItems.map { item ->
+                    val base = "${item.listContentTypeKey()}_${item.id}"
+                    val occurrence = occurrences[base] ?: 0
+                    occurrences[base] = occurrence + 1
+                    if (occurrence == 0) base else "$base@$occurrence"
+                }
+            }
+        val searchedItemContentTypes =
+            remember(searchedItems) {
+                searchedItems.map { it.listContentTypeKey() }
+            }
+        val searchedItemsByKey =
+            remember(searchedItems, searchedItemKeys) {
+                searchedItems.indices.associate { searchedItemKeys[it] to searchedItems[it] }
+            }
 
         val haptics = rememberMetrolistHaptics()
 
@@ -553,6 +575,7 @@ fun LibraryContent(
                         }
                     }
                 key(layout) {
+                    val visualWorkActive = rememberScrollGatedVisualWork { scrollState.isScrollInProgress }
                     val reorderState =
                         rememberReorderableLazyGridState(
                             scrollState,
@@ -560,8 +583,8 @@ fun LibraryContent(
                             scrollMoveMode = ScrollMoveMode.INSERT,
                         ) { from, to ->
                             if (reorderEnabled) {
-                                val fromItem = searchedItems.firstOrNull { it.libraryReorderKey == from.key }
-                                val toItem = searchedItems.firstOrNull { it.libraryReorderKey == to.key }
+                                val fromItem = searchedItemsByKey[from.key]
+                                val toItem = searchedItemsByKey[to.key]
                                 if (fromItem != null && toItem != null) moveItem(fromItem, toItem, persist = false)
                             }
                         }
@@ -700,11 +723,12 @@ fun LibraryContent(
                         } else {
                             items(
                                 count = searchedItems.size,
-                                key = { index -> searchedItems[index].libraryReorderKey },
-                                contentType = { index -> searchedItems[index]::class },
+                                key = { index -> searchedItemKeys[index] },
+                                contentType = { index -> searchedItemContentTypes[index] },
                                 span = { GridItemSpan(if (isGridView) 1 else maxLineSpan) },
                             ) { index ->
                                 val item = searchedItems[index]
+                                val itemKey = searchedItemKeys[index]
                                 val playback by rememberItemPlayback(item.id, currentSongIdState, isPlayingState)
 
                                 fun moveTo(targetIndex: Int): (() -> Unit)? =
@@ -712,7 +736,7 @@ fun LibraryContent(
                                         .getOrNull(targetIndex)
                                         ?.takeIf { targetIndex != index }
                                         ?.let { { moveItem(item, it) } }
-                                ReorderableItem(reorderState, key = item.libraryReorderKey, enabled = reorderEnabled) {
+                                ReorderableItem(reorderState, key = itemKey, enabled = reorderEnabled) {
                                     val dragHandleModifier =
                                         Modifier.draggableHandle(
                                             enabled = reorderEnabled,
@@ -728,30 +752,32 @@ fun LibraryContent(
                                             dispatchLibraryItemClick(searchedItems, index, onPlaySongs, onItemClick)
                                         },
                                     ) {
-                                        LibraryItem(
-                                            artistLabel = text.artist,
-                                            item = item,
-                                            isGridView = isGridView,
-                                            artworkModifier = sharedArtwork(item.libraryReorderKey),
-                                            isCurrent = item is SongItem && playback.isCurrent,
-                                            isPlaying = playback.isPlaying,
-                                            reorderHandle =
-                                                if (reorderEnabled && searchedItems.size > 1) {
-                                                    { modifier ->
-                                                        ReorderMenu(
-                                                            onMoveUp = moveTo(index - 1),
-                                                            onMoveDown = moveTo(index + 1),
-                                                            onMoveToTop = moveTo(0),
-                                                            onMoveToBottom = moveTo(searchedItems.lastIndex),
-                                                            modifier = modifier,
-                                                            dragHandleModifier = dragHandleModifier,
-                                                            onArtwork = true,
-                                                        )
-                                                    }
-                                                } else {
-                                                    null
-                                                },
-                                        )
+                                        CompositionLocalProvider(LocalVisualWorkActive provides visualWorkActive) {
+                                            LibraryItem(
+                                                artistLabel = text.artist,
+                                                item = item,
+                                                isGridView = isGridView,
+                                                artworkModifier = sharedArtwork(itemKey),
+                                                isCurrent = item is SongItem && playback.isCurrent,
+                                                isPlaying = playback.isPlaying,
+                                                reorderHandle =
+                                                    if (reorderEnabled && searchedItems.size > 1) {
+                                                        { modifier ->
+                                                            ReorderMenu(
+                                                                onMoveUp = moveTo(index - 1),
+                                                                onMoveDown = moveTo(index + 1),
+                                                                onMoveToTop = moveTo(0),
+                                                                onMoveToBottom = moveTo(searchedItems.lastIndex),
+                                                                modifier = modifier,
+                                                                dragHandleModifier = dragHandleModifier,
+                                                                onArtwork = true,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        null
+                                                    },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1189,8 +1215,16 @@ private data class LibraryLayout(
     val verticalGap: Dp,
 )
 
-private val YTItem.libraryReorderKey: String
-    get() = "${this::class.simpleName}_$id"
+internal fun YTItem.listContentTypeKey(): String =
+    when (this) {
+        is SongItem -> "song"
+        is AlbumItem -> "album"
+        is ArtistItem -> "artist"
+        is PlaylistItem -> "playlist"
+        is PodcastItem -> "podcast"
+        is EpisodeItem -> "episode"
+        is BrowseItem -> "browse"
+    }
 
 internal fun List<YTItem>.filterForLibrary(
     filter: LibraryFilter?,

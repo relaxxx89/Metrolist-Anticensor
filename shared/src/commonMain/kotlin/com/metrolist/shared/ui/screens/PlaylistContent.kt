@@ -667,10 +667,12 @@ fun PlaylistContent(
                                                     }
                                                 }
                                             }
-                                            LazyListScrollbar(
-                                                state = activeListState,
-                                                modifier = Modifier.align(Alignment.CenterEnd),
-                                            )
+                                            if (isDesktop) {
+                                                LazyListScrollbar(
+                                                    state = activeListState,
+                                                    modifier = Modifier.align(Alignment.CenterEnd),
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -879,10 +881,12 @@ fun PlaylistContent(
                                 Spacer(if (isSearchOpen) Modifier.fillParentMaxHeight() else Modifier.height(32.dp))
                             }
                         }
-                        LazyListScrollbar(
-                            state = activeListState,
-                            modifier = Modifier.align(Alignment.CenterEnd).padding(contentPadding),
-                        )
+                        if (isDesktop) {
+                            LazyListScrollbar(
+                                state = activeListState,
+                                modifier = Modifier.align(Alignment.CenterEnd).padding(contentPadding),
+                            )
+                        }
                     }
                 }
             }

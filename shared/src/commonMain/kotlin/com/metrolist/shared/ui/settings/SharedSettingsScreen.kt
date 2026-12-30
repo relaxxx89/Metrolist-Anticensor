@@ -179,6 +179,10 @@ fun rememberSettingsPageScrollBehavior(compactTopBar: Boolean = false): TopAppBa
         TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     }
 
+private class SettingsRegistryHolder {
+    var registry: SettingsUiRegistry? = null
+}
+
 @Composable
 internal fun SharedSettingsRegistryScreen(
     host: SharedSettingsHost,
@@ -190,7 +194,8 @@ internal fun SharedSettingsRegistryScreen(
         mutableStateOf(host.initialPage?.let { listOf(it.name) }.orEmpty())
     }
     var highlightedItemId by rememberSaveable { mutableStateOf<String?>(null) }
-    val registry = registryFactory(settingsRevision)
+    val registryHolder = remember(settingsRevision, host, registryFactory) { SettingsRegistryHolder() }
+    val registry = registryHolder.registry ?: registryFactory(settingsRevision).also { registryHolder.registry = it }
     LaunchedEffect(host.initialPage, registry) {
         val initialPage = host.initialPage
         if (initialPage != null && pageStack == listOf(initialPage.name)) {
@@ -738,12 +743,9 @@ private fun SettingsPageList(
         val previewHeight = minOf(300.dp, maxHeight * 0.4f)
         val listContent: LazyListScope.() -> Unit = {
             groups.forEachIndexed { groupIndex, group ->
+                val alwaysVisible = mainSwitch == null || groupIndex == 0
                 item("heading_${group.id}", contentType = "heading") {
-                    AnimatedVisibility(
-                        visible = mainSwitch?.checked != false || groupIndex == 0,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
-                    ) {
+                    val headingContent: @Composable () -> Unit = {
                         Box(
                             Modifier.padding(
                                 top =
@@ -759,6 +761,17 @@ private fun SettingsPageList(
                             SettingsItemGroup(group.copy(items = emptyList()), highlightedItemId, onSettingValueChanged, {})
                         }
                     }
+                    if (alwaysVisible) {
+                        headingContent()
+                    } else {
+                        AnimatedVisibility(
+                            visible = mainSwitch.checked != false,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut(),
+                        ) {
+                            headingContent()
+                        }
+                    }
                 }
                 items(
                     group.items.size,
@@ -766,11 +779,7 @@ private fun SettingsPageList(
                     contentType = { group.items[it].control },
                 ) { index ->
                     val item = group.items[index]
-                    AnimatedVisibility(
-                        visible = mainSwitch?.checked != false || groupIndex == 0,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
-                    ) {
+                    val itemContent: @Composable () -> Unit = {
                         Box(
                             Modifier
                                 .padding(horizontal = 16.dp)
@@ -821,6 +830,17 @@ private fun SettingsPageList(
                                     }
                                 },
                             )
+                        }
+                    }
+                    if (alwaysVisible) {
+                        itemContent()
+                    } else {
+                        AnimatedVisibility(
+                            visible = mainSwitch.checked != false,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut(),
+                        ) {
+                            itemContent()
                         }
                     }
                 }
@@ -1171,26 +1191,41 @@ private fun SettingsItemRow(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val shape = segmentedGroupShape(first, last, pressed)
-    val background by animateColorAsState(
-        targetValue =
-            if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.settingsRowContainerColor(pressed),
-        label = "settingsItemRow",
-    )
-    val titleColor by animateColorAsState(
-        if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-        label = "settingsItemTitle",
-    )
-    val descriptionColor by animateColorAsState(
-        if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-        label = "settingsItemDescription",
-    )
-    val valueColor by animateColorAsState(
-        if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
-        label = "settingsItemValue",
-    )
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    LaunchedEffect(highlighted) {
+    val choiceRow = item.control == SettingsControl.CHOICE
+    val animateColors = highlighted || choiceRow
+    val backgroundTarget =
         if (highlighted) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.settingsRowContainerColor(pressed)
+        }
+    val background =
+        animatedSettingsRowColor(
+            enabled = animateColors,
+            target = backgroundTarget,
+            label = "settingsItemRow",
+        )
+    val titleColor =
+        animatedSettingsRowColor(
+            enabled = animateColors,
+            target = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            label = "settingsItemTitle",
+        )
+    val descriptionColor =
+        animatedSettingsRowColor(
+            enabled = animateColors,
+            target = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            label = "settingsItemDescription",
+        )
+    val valueColor =
+        animatedSettingsRowColor(
+            enabled = animateColors,
+            target = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
+            label = "settingsItemValue",
+        )
+    val bringIntoViewRequester = if (highlighted) remember { BringIntoViewRequester() } else null
+    if (bringIntoViewRequester != null) {
+        LaunchedEffect(bringIntoViewRequester) {
             delay(50.milliseconds)
             bringIntoViewRequester.bringIntoView()
         }
@@ -1198,12 +1233,23 @@ private fun SettingsItemRow(
     val interactive = item.enabled && item.control != SettingsControl.CUSTOM
     var choiceMenuExpanded by remember(item.id) { mutableStateOf(false) }
     var choiceMenuOffset by remember(item.id) { mutableStateOf(IntOffset.Zero) }
-    Box(modifier = Modifier.fillMaxWidth().trackPressPosition { choiceMenuOffset = it.round() }) {
+    val pressPositionModifier =
+        if (choiceRow) {
+            Modifier.trackPressPosition { choiceMenuOffset = it.round() }
+        } else {
+            Modifier
+        }
+    Box(modifier = Modifier.fillMaxWidth().then(pressPositionModifier)) {
         Row(
             modifier =
                 Modifier
-                    .bringIntoViewRequester(bringIntoViewRequester)
-                    .fillMaxWidth()
+                    .then(
+                        if (bringIntoViewRequester != null) {
+                            Modifier.bringIntoViewRequester(bringIntoViewRequester)
+                        } else {
+                            Modifier
+                        },
+                    ).fillMaxWidth()
                     .heightIn(min = 72.dp)
                     .clip(shape)
                     .background(background)
@@ -1344,6 +1390,18 @@ private fun SettingsItemRow(
         }
     }
 }
+
+@Composable
+private fun animatedSettingsRowColor(
+    enabled: Boolean,
+    target: Color,
+    label: String,
+): Color =
+    if (enabled) {
+        animateColorAsState(targetValue = target, label = label).value
+    } else {
+        target
+    }
 
 @Composable
 private fun NavigationPaneItem(

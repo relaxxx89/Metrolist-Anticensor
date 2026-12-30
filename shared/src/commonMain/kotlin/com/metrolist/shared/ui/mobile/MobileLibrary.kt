@@ -791,41 +791,56 @@ internal fun MobileSongCollectionScreen(
 
             val metadataRevision by SongMetadataState.revision.collectAsState()
             val displayedSongs = remember(songs, selectionQuery, metadataRevision) { songs.filterForPlaylistSearch(selectionQuery) }
-
-            fun key(song: SongItem) =
-                if (isLikedCollection) {
-                    song.id
-                } else {
-                    song.playlistOccurrenceKey(
-                        songs
-                            .indexOfFirst {
-                                it === song
-                            }.coerceAtLeast(0),
-                    )
+            val entriesByMappingId =
+                remember(playlistEntries) {
+                    playlistEntries.associate { it.second.id to it.second }
                 }
             val displayedRows =
                 remember(songs, displayedSongs, isLikedCollection) {
-                    val visible = displayedSongs.toSet()
+                    var displayedIndex = 0
                     songs.mapIndexedNotNull { index, song ->
-                        if (song in visible) song to (if (isLikedCollection) song.id else song.playlistOccurrenceKey(index)) else null
+                        if (displayedIndex < displayedSongs.size && displayedSongs[displayedIndex] === song) {
+                            displayedIndex++
+                            song to if (isLikedCollection) song.id else song.playlistOccurrenceKey(index)
+                        } else {
+                            null
+                        }
                     }
                 }
-            val selectedSongs =
-                remember(displayedRows, selection.active, selection.selectedIds) {
-                    if (selection.active) displayedRows.filter { selection.isSelected(it.second) }.map { it.first } else emptyList()
+            val occurrenceKeyIndex = remember(displayedRows) { SongOccurrenceKeyIndex.of(displayedRows) }
+            val displayedKeyList = remember(displayedRows) { displayedRows.map { it.second } }
+            val displayedKeys = remember(displayedKeyList) { displayedKeyList.toSet() }
+            val selectedOccurrenceKeys =
+                remember(displayedKeys, selection.active, selection.selectedIds) {
+                    if (selection.active) selection.selectedIds.filterTo(mutableSetOf(), displayedKeys::contains) else emptySet()
                 }
-            val displayedKeys = remember(displayedRows) { displayedRows.mapTo(mutableSetOf()) { it.second } }
+            val selectedSongs =
+                remember(displayedRows, selectedOccurrenceKeys) {
+                    if (selectedOccurrenceKeys.isEmpty()) {
+                        emptyList()
+                    } else {
+                        displayedRows.mapNotNull { (song, key) -> song.takeIf { key in selectedOccurrenceKeys } }
+                    }
+                }
+
+            fun key(song: SongItem): String = occurrenceKeyIndex.keyOf(song, isLikedCollection)
 
             fun playSongs(
                 shuffle: Boolean,
                 selected: List<SongItem>? = null,
             ) {
                 order.whenReady { queue ->
+                    val selectedKeys =
+                        when {
+                            selected == null -> emptySet()
+                            selected === selectedSongs -> selectedOccurrenceKeys
+                            else -> selected.mapTo(mutableSetOf()) { occurrenceKeyIndex.keyOf(it, isLikedCollection) }
+                        }
                     val tracks =
                         when {
                             selected == null -> queue
                             queue === songs -> selected
-                            else -> queue.filter(selected.toSet()::contains)
+                            else -> queue.filter { occurrenceKeyIndex.keyOf(it, isLikedCollection) in selectedKeys }
                         }.fromPlaylist(localPlaylistId)
                     if (tracks.isNotEmpty()) {
                         if (shuffle) playbackController.shuffleQueue(tracks) else playbackController.play(tracks.first(), tracks)
@@ -834,7 +849,7 @@ internal fun MobileSongCollectionScreen(
             }
 
             fun openSongMenu(song: SongItem) {
-                val mapping = playlistEntries.firstOrNull { it.first === song }?.second
+                val mapping = song.playlistLocalMappingId?.let(entriesByMappingId::get)
                 onSongMenu(
                     song,
                     mapping?.let { selected ->
@@ -848,7 +863,7 @@ internal fun MobileSongCollectionScreen(
             PlaylistContent(
                 isTrackSelected = { selection.isSelected(key(it)) },
                 trackContainer = { song, isSuggestion, content ->
-                    val mapping = playlistEntries.firstOrNull { it.second.id == song.playlistLocalMappingId }?.second
+                    val mapping = song.playlistLocalMappingId?.let(entriesByMappingId::get)
                     SongSwipeActions(
                         song.fromPlaylist(localPlaylistId.takeUnless { isSuggestion }),
                         onSwipeFeedback,
@@ -895,7 +910,7 @@ internal fun MobileSongCollectionScreen(
                     }
                 },
                 onTrackLongClick = { song ->
-                    selection.selectRange(key(song), displayedRows.map { it.second })
+                    selection.selectRange(key(song), displayedKeyList)
                 },
                 selectionActive = selection.active,
                 selectionControls = {
@@ -919,8 +934,8 @@ internal fun MobileSongCollectionScreen(
 
                                 localPlaylistId != null -> {
                                     {
-                                        val keys = selectedSongs.mapTo(mutableSetOf(), ::key)
-                                        val mappings = playlistEntries.filter { key(it.first) in keys }.map { it.second }
+                                        val selectedMappingIds = selectedSongs.mapNotNullTo(mutableSetOf()) { it.playlistLocalMappingId }
+                                        val mappings = playlistEntries.filter { it.second.id in selectedMappingIds }.map { it.second }
                                         selection.exit()
                                         scope.launch {
                                             for (mapping in mappings) {
@@ -972,8 +987,8 @@ internal fun MobileSongCollectionScreen(
                     val to = displayedSongs.getOrNull(toIndex)
                     if (from != null && to != null) {
                         if (localPlaylistId != null) {
-                            val fromMappingId = playlistEntries.firstOrNull { it.first === from }?.second?.id
-                            val toMappingId = playlistEntries.firstOrNull { it.first === to }?.second?.id
+                            val fromMappingId = from.playlistLocalMappingId?.let(entriesByMappingId::get)?.id
+                            val toMappingId = to.playlistLocalMappingId?.let(entriesByMappingId::get)?.id
                             if (fromMappingId != null && toMappingId != null) {
                                 playlistReorder.move(
                                     fromMappingId,
@@ -1102,6 +1117,43 @@ internal fun MobileSongCollectionScreen(
                     },
                 )
             }
+        }
+    }
+}
+
+private class SongOccurrenceKeyIndex(
+    private val byMappingId: Map<Int, String>,
+    private val byOccurrenceId: Map<String, String>,
+    private val bySetVideoId: Map<String, String>,
+    private val byId: Map<String, String>,
+) {
+    fun keyOf(
+        song: SongItem,
+        isLikedCollection: Boolean,
+    ): String =
+        if (isLikedCollection) {
+            song.id
+        } else {
+            song.playlistOccurrenceId?.let(byOccurrenceId::get)
+                ?: song.playlistSetVideoId?.let(bySetVideoId::get)
+                ?: song.playlistLocalMappingId?.let(byMappingId::get)
+                ?: byId[song.id]
+                ?: song.playlistOccurrenceKey(0)
+        }
+
+    companion object {
+        fun of(rows: List<Pair<SongItem, String>>): SongOccurrenceKeyIndex {
+            val byMappingId = mutableMapOf<Int, String>()
+            val byOccurrenceId = mutableMapOf<String, String>()
+            val bySetVideoId = mutableMapOf<String, String>()
+            val byId = mutableMapOf<String, String>()
+            rows.forEach { (song, key) ->
+                song.playlistLocalMappingId?.let { if (it !in byMappingId) byMappingId[it] = key }
+                song.playlistOccurrenceId?.let { if (it !in byOccurrenceId) byOccurrenceId[it] = key }
+                song.playlistSetVideoId?.let { if (it !in bySetVideoId) bySetVideoId[it] = key }
+                if (song.id !in byId) byId[song.id] = key
+            }
+            return SongOccurrenceKeyIndex(byMappingId, byOccurrenceId, bySetVideoId, byId)
         }
     }
 }

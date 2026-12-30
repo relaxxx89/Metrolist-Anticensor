@@ -16,12 +16,16 @@ import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.MotionDurationScale
 import com.metrolist.shared.ui.navigation.LocalContentObscured
 import com.metrolist.shared.ui.navigation.LocalRootContentActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlin.time.Duration
 
 private val alwaysVisible: StateFlow<Boolean> = MutableStateFlow(true)
@@ -30,6 +34,18 @@ val LocalVisualWorkActive = compositionLocalOf { alwaysVisible }
 
 // Zero keeps the platform's existing display-rate animation outside desktop windows.
 val LocalDecorativeAnimationInterval = compositionLocalOf { Duration.ZERO }
+
+@Composable
+internal fun rememberScrollGatedVisualWork(isScrolling: () -> Boolean): StateFlow<Boolean> {
+    val base = LocalVisualWorkActive.current
+    val currentIsScrolling = rememberUpdatedState(isScrolling)
+    val active = remember(base) { MutableStateFlow(base.value && !currentIsScrolling.value()) }
+    LaunchedEffect(base) {
+        combine(base, snapshotFlow { !currentIsScrolling.value() }) { visible, idle -> visible && idle }
+            .collect { active.value = it }
+    }
+    return active
+}
 
 @Composable
 internal fun rememberDecorativeAnimationPhase(
