@@ -241,19 +241,11 @@ internal class CarBrowseScreen(
 
     // The root screen cannot be reopened, so a failed load (for example during app startup) offers a retry.
     private fun errorSection(): RowSection =
-        RowSection
-            .Builder()
-            .setTitle(carContext.getString(R.string.error_unknown))
-            .addItem(
-                Row
-                    .Builder()
-                    .setTitle(carContext.getString(R.string.retry))
-                    .setOnClickListener {
-                        sections = null
-                        invalidate()
-                        load()
-                    }.build(),
-            ).build()
+        carContext.errorSection {
+            sections = null
+            invalidate()
+            load()
+        }
 
     override fun onGetTemplate(): Template {
         val header =
@@ -317,7 +309,7 @@ internal class CarBrowseScreen(
                     RowSection
                         .Builder()
                         .setItems(rows)
-                        .setNoItemsMessage(carContext.getString(R.string.search_no_results))
+                        .setNoItemsMessage(carContext.getString(R.string.nothing_to_show))
                         .build(),
                 )
             }
@@ -353,6 +345,18 @@ internal class CarBrowseScreen(
 
 // Template rows reject items without a title.
 private fun List<MediaItem>.titled() = filterNot { it.mediaMetadata.title.isNullOrBlank() }
+
+private fun CarContext.errorSection(onRetry: () -> Unit): RowSection =
+    RowSection
+        .Builder()
+        .setTitle(getString(R.string.error_unknown))
+        .addItem(
+            Row
+                .Builder()
+                .setTitle(getString(R.string.retry))
+                .setOnClickListener { onRetry() }
+                .build(),
+        ).build()
 
 private fun title(item: MediaItem): CharSequence = requireNotNull(item.mediaMetadata.title)
 
@@ -396,13 +400,54 @@ private fun Screen.openMediaItem(
     lifecycleScope.launch {
         try {
             media.play(item)
+            screenManager.pushWithinLimit(CarNowPlayingScreen(carContext, media))
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             Timber.w(error, "Car templates could not play %s", item.mediaId)
+            screenManager.pushWithinLimit(CarPlaybackErrorScreen(carContext, media, item))
         }
     }
-    screenManager.pushWithinLimit(CarNowPlayingScreen(carContext, media))
+}
+
+internal class CarPlaybackErrorScreen(
+    carContext: CarContext,
+    private val media: CarMediaConnection,
+    private val item: MediaItem,
+) : Screen(carContext) {
+    private var loading = false
+
+    private fun retry() {
+        if (loading) return
+        loading = true
+        invalidate()
+        lifecycleScope.launch {
+            try {
+                media.play(item)
+                loading = false
+                if (screenManager.top === this@CarPlaybackErrorScreen) screenManager.pop()
+                screenManager.pushWithinLimit(CarNowPlayingScreen(carContext, media))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Timber.w(error, "Car templates could not play %s", item.mediaId)
+                loading = false
+                invalidate()
+            }
+        }
+    }
+
+    override fun onGetTemplate(): Template {
+        val header =
+            Header
+                .Builder()
+                .setStartHeaderAction(Action.BACK)
+                .setTitle(item.mediaMetadata.title?.takeIf { it.isNotBlank() } ?: carContext.getString(R.string.error_unknown))
+                .build()
+        val template = SectionedItemTemplate.Builder().setHeader(header)
+        if (loading) return template.setLoading(true).build()
+        return template.addSection(carContext.errorSection(::retry)).build()
+    }
 }
 
 internal class CarNowPlayingScreen(

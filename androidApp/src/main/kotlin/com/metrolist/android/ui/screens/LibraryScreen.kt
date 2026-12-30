@@ -273,7 +273,6 @@ fun LibraryScreen(
     BackHandler(enabled = rootActive && selectedFilter != null) {
         selectedFilter = null
         lastRegularLibraryFilter = null
-        Settings.shared.libraryFilter = LibraryFilterType.ALL
     }
     val regularGridFilter = lastRegularLibraryFilter?.let { LibraryFilterType.valueOf(it.name) } ?: LibraryFilterType.ALL
     val isGridView = Settings.shared.libraryGridView(regularGridFilter)

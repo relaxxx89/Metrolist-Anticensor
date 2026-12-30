@@ -5,6 +5,7 @@ package com.metrolist.shared.ui.components
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -82,10 +83,15 @@ fun PlayerConnectedButtonGroup(
     val actions =
         listOfNotNull(
             PlayerControlAction(
-                icon = MetrolistIcons.AutoMirrored.Rounded.QueueMusic,
+                icon =
+                    if (isQueueActive) {
+                        MetrolistIcons.AutoMirrored.Filled.QueueMusic
+                    } else {
+                        MetrolistIcons.AutoMirrored.Rounded.QueueMusic
+                    },
                 contentDescription = stringResource(Res.string.queue),
                 onClick = onQueueClick,
-                checked = isQueueActive,
+                checked = null,
             ),
             onSleepTimerClick?.let {
                 PlayerControlAction(
@@ -122,10 +128,10 @@ fun PlayerConnectedButtonGroup(
             },
             onCastClick?.takeIf { !LocalIsTv.current && Settings.shared.isPlayerCastButtonVisible }?.let {
                 PlayerControlAction(
-                    icon = MetrolistIcons.Outlined.Cast,
+                    icon = if (isCasting) MetrolistIcons.Filled.Cast else MetrolistIcons.Outlined.Cast,
                     contentDescription = stringResource(Res.string.cast),
                     onClick = it,
-                    checked = isCasting,
+                    checked = null,
                 )
             },
             onDeviceConnectClick?.let {
@@ -138,7 +144,7 @@ fun PlayerConnectedButtonGroup(
                         },
                     contentDescription = stringResource(Res.string.device_connect_title),
                     onClick = it,
-                    checked = isDeviceConnectActive,
+                    checked = null,
                 )
             },
             onVideoClick?.takeIf { Settings.shared.showPlayerVideoButton }?.let {
@@ -182,25 +188,18 @@ fun PlayerConnectedButtonGroup(
                 buttonGroupContent = {
                     val leading = index == 0
                     val trailing = index == actions.lastIndex
-                    PlayerGroupToggleButton(
-                        checked = action.checked == true,
-                        onCheckedChange = { action.onClick() },
-                        leading = leading,
-                        trailing = trailing,
-                        height = touchTarget,
-                        enabled = action.enabled,
-                        contentPadding =
-                            if (action.text != null) {
-                                PaddingValues(horizontal = 8.dp)
-                            } else {
-                                PaddingValues(0.dp)
-                            },
-                        modifier =
-                            Modifier
-                                .navigationPopupSource()
-                                .then(if (action.text != null) Modifier.widthIn(min = buttonWidth) else Modifier.width(buttonWidth))
-                                .tvFocusHighlight(playerGroupButtonShapes(leading, trailing).shape, bringIntoView = false),
-                    ) {
+                    val contentPadding =
+                        if (action.text != null) {
+                            PaddingValues(horizontal = 8.dp)
+                        } else {
+                            PaddingValues(0.dp)
+                        }
+                    val buttonModifier =
+                        Modifier
+                            .navigationPopupSource()
+                            .then(if (action.text != null) Modifier.widthIn(min = buttonWidth) else Modifier.width(buttonWidth))
+                            .tvFocusHighlight(playerGroupButtonShapes(leading, trailing).shape, bringIntoView = false)
+                    val content: @Composable RowScope.() -> Unit = {
                         if (action.text != null) {
                             Text(
                                 text = action.text,
@@ -215,6 +214,31 @@ fun PlayerConnectedButtonGroup(
                                 modifier = Modifier.size(iconSize),
                             )
                         }
+                    }
+                    val checked = action.checked
+                    if (checked == null) {
+                        PlayerGroupButton(
+                            onClick = action.onClick,
+                            leading = leading,
+                            trailing = trailing,
+                            height = touchTarget,
+                            enabled = action.enabled,
+                            contentPadding = contentPadding,
+                            modifier = buttonModifier,
+                            content = content,
+                        )
+                    } else {
+                        PlayerGroupToggleButton(
+                            checked = checked,
+                            onCheckedChange = { action.onClick() },
+                            leading = leading,
+                            trailing = trailing,
+                            height = touchTarget,
+                            enabled = action.enabled,
+                            contentPadding = contentPadding,
+                            modifier = buttonModifier,
+                            content = content,
+                        )
                     }
                 },
                 menuContent = {

@@ -71,6 +71,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -326,6 +327,8 @@ private const val ARTWORK_HANDOFF_SETTLE_FRAMES = 3
 
 /** Gap between adjacent artwork panes during a swipe. */
 private val ARTWORK_SWIPE_PANE_SPACING = 32.dp
+
+private val ARTWORK_SWIPE_SYSTEM_GESTURE_FALLBACK = 24.dp
 
 @Stable
 internal class FullscreenArtworkSwipeState {
@@ -903,7 +906,7 @@ internal fun ArtworkSwipeBox(
         }
         Box(
             contentAlignment = contentAlignment,
-            modifier = Modifier.graphicsLayer { translationX = displayedOffsetPx },
+            modifier = Modifier.graphicsLayer { translationX = displayedOffsetPx }.padding(horizontal = swipeEdgePadding),
             content = content,
         )
         // Fullscreen artwork is revealed by a separate layer, so only the song info is placed here.
@@ -1542,6 +1545,20 @@ fun PlayerScreen(
         ) {
             val screenWidth = this.maxWidth
             val maxHeight = this.maxHeight
+            val artworkSwipeEdgePadding =
+                if (usesFullscreenThumbnail || usesCanvasThumbnail) {
+                    0.dp
+                } else {
+                    val layoutDirection = LocalLayoutDirection.current
+                    with(LocalDensity.current) {
+                        val systemGestureEdge =
+                            maxOf(
+                                WindowInsets.systemGestures.getLeft(this, layoutDirection),
+                                WindowInsets.systemGestures.getRight(this, layoutDirection),
+                            )
+                        if (systemGestureEdge > 0) systemGestureEdge.toDp() else ARTWORK_SWIPE_SYSTEM_GESTURE_FALLBACK
+                    }
+                }
             val useLandscapeLayout =
                 if (isTv) {
                     (isLandscape || screenWidth > maxHeight) && screenWidth >= 600.dp && maxHeight >= 320.dp
@@ -2613,7 +2630,7 @@ fun PlayerScreen(
                                                             modifier =
                                                                 Modifier
                                                                     .align(Alignment.CenterStart)
-                                                                    .size(36.dp)
+                                                                    .size(48.dp)
                                                                     .then(
                                                                         if (useLightClassicActionColors) {
                                                                             Modifier
@@ -2663,7 +2680,7 @@ fun PlayerScreen(
                                                                     ),
                                                                 modifier =
                                                                     Modifier
-                                                                        .size(36.dp)
+                                                                        .size(48.dp)
                                                                         .then(
                                                                             if (useLightClassicActionColors) {
                                                                                 Modifier
@@ -2787,6 +2804,7 @@ fun PlayerScreen(
                                                     playbackTrackKey = viewModel::currentTrackKey,
                                                     onPrevious = viewModel::previousTrackFromSwipe,
                                                     onNext = viewModel::nextTrack,
+                                                    swipeEdgePadding = artworkSwipeEdgePadding,
                                                     fullscreenSwipeState = activeFullscreenSwipeState,
                                                     modifier =
                                                         Modifier
