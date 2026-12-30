@@ -11,7 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
-import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.network.desktopOkHttpClient
 import com.metrolist.shared.settings.FontOption
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.utils.XdgUtils
@@ -98,7 +98,7 @@ object DesktopFontManager {
     private val customImportLock = Mutex()
     private val specsByOption = specs.associateBy(FontSpec::option)
     private val client =
-        sharedOkHttpClient
+        desktopOkHttpClient
             .newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)

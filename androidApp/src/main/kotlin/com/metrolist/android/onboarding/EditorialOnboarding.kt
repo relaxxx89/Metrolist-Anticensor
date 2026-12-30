@@ -2,6 +2,10 @@
 
 package com.metrolist.android.onboarding
 
+import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,10 +23,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -33,6 +39,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -40,15 +47,23 @@ import coil3.compose.SubcomposeAsyncImage
 import com.metrolist.android.R
 import com.metrolist.android.ui.component.Material3SettingsGroup
 import com.metrolist.android.ui.component.Material3SettingsItem
+import com.metrolist.android.uncensor.AndroidLocalUncensor
 import com.metrolist.shared.api.lastfm.LastFM
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.action_login
+import com.metrolist.shared.generated.resources.local_uncensor_empty
+import com.metrolist.shared.generated.resources.local_uncensor_enable
+import com.metrolist.shared.generated.resources.local_uncensor_error
+import com.metrolist.shared.generated.resources.local_uncensor_folder
+import com.metrolist.shared.generated.resources.local_uncensor_folder_hint
 import com.metrolist.shared.generated.resources.migrated
 import com.metrolist.shared.generated.resources.onboarding_account_picture
 import com.metrolist.shared.generated.resources.onboarding_no_saved_accounts
 import com.metrolist.shared.generated.resources.onboarding_restore_backup
 import com.metrolist.shared.generated.resources.onboarding_settings_hint
 import com.metrolist.shared.generated.resources.ready_to_migrate
+import com.metrolist.shared.generated.resources.uncensor_android_setup_catalog_missing
+import com.metrolist.shared.generated.resources.uncensor_android_setup_catalog_ok
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.state.GlobalYouTubeRepository
@@ -124,6 +139,10 @@ private fun EditorialFeature(
             MigratedAccountsCard(accounts, migrated = page == OnboardingPage.MIGRATION_COMPLETE)
         }
 
+        OnboardingPage.UNCENSOR -> {
+            UncensorSetupCard()
+        }
+
         OnboardingPage.FINISH -> {
             FinishActions(onLogin, onRestore)
         }
@@ -135,6 +154,79 @@ private fun EditorialFeature(
         OnboardingPage.NOTIFICATIONS,
         -> {
         }
+    }
+}
+
+@Composable
+private fun UncensorSetupCard() {
+    val context = LocalContext.current
+    val settings = Settings.shared
+    val enabled = settings.localUncensorEnabled
+    val folder = settings.localUncensorFolder
+    val folderLabel = remember(folder, context) { AndroidLocalUncensor.folderLabel(context, folder) }
+    val library by AndroidLocalUncensor.library.collectAsState()
+    val catalog = settings.localUncensorCatalog
+    val catalogCount = remember(catalog) { catalog.lineSequence().count { it.isNotBlank() } }
+    val folderError = stringResource(Res.string.local_uncensor_error)
+    val folderPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }.onSuccess {
+                    settings.localUncensorFolder = uri.toString()
+                    AndroidLocalUncensor.requestRescan()
+                }.onFailure {
+                    Toast.makeText(context, folderError, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    val items =
+        buildList {
+            add(
+                Material3SettingsItem(
+                    icon = MetrolistIcons.Outlined.Tune,
+                    title = { Text(stringResource(Res.string.local_uncensor_enable)) },
+                    trailingContent = { Switch(checked = enabled, onCheckedChange = null) },
+                    checked = enabled,
+                    onClick = { settings.localUncensorEnabled = !enabled },
+                ),
+            )
+            if (enabled) {
+                add(
+                    Material3SettingsItem(
+                        icon = MetrolistIcons.Outlined.LibraryMusic,
+                        title = { Text(stringResource(Res.string.local_uncensor_folder)) },
+                        description = {
+                            Text(stringResource(Res.string.local_uncensor_folder_hint, folderLabel, library.count))
+                        },
+                        onClick = { folderPicker.launch(null) },
+                    ),
+                )
+            }
+            add(
+                Material3SettingsItem(
+                    icon = if (catalogCount > 0) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Info,
+                    title = {
+                        Text(
+                            if (catalogCount > 0) {
+                                stringResource(Res.string.uncensor_android_setup_catalog_ok, catalogCount)
+                            } else {
+                                stringResource(Res.string.uncensor_android_setup_catalog_missing)
+                            },
+                        )
+                    },
+                    description =
+                        if (catalogCount == 0) {
+                            { Text(stringResource(Res.string.local_uncensor_empty)) }
+                        } else {
+                            null
+                        },
+                ),
+            )
+        }
+    Box(Modifier.fillMaxWidth().padding(top = 32.dp)) {
+        Material3SettingsGroup(items = items, horizontalPadding = 0.dp)
     }
 }
 

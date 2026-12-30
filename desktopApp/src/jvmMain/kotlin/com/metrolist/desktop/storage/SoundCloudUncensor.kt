@@ -9,7 +9,7 @@ package com.metrolist.desktop.storage
 
 import com.metrolist.desktop.utils.AppLogger
 import com.metrolist.shared.model.SongItem
-import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.network.desktopOkHttpClient
 import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
@@ -751,7 +751,7 @@ internal object SoundCloudUncensor {
         mediaHeaders().forEach { (name, value) -> builder.header(name, value) }
         val request = builder.build()
         suspendCancellableCoroutine<Unit> { continuation ->
-            val call = sharedOkHttpClient.newCall(request)
+            val call = desktopOkHttpClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -829,7 +829,7 @@ internal object SoundCloudUncensor {
         maxBytes: Long,
     ): HttpResult =
         suspendCancellableCoroutine { continuation ->
-            val call = sharedOkHttpClient.newCall(request)
+            val call = desktopOkHttpClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -864,7 +864,7 @@ internal object SoundCloudUncensor {
 
     private suspend fun executeHeaders(request: Request): HttpResult =
         suspendCancellableCoroutine { continuation ->
-            val call = sharedOkHttpClient.newCall(request)
+            val call = desktopOkHttpClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {

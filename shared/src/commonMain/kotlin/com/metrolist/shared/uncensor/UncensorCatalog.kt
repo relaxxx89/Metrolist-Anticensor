@@ -31,6 +31,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -174,6 +176,7 @@ object UncensorCatalog {
         extra: Boolean,
         budget: RefreshBudget,
     ) = refreshLock.withLock {
+        loadEtags(settings)
         val result = mutableSetOf<String>()
         var lastError: Exception? = null
         for ((url, parser) in if (extra) extraSources else baseSources) {
@@ -181,7 +184,11 @@ object UncensorCatalog {
             if (!settings.localUncensorEnabled || (extra && !settings.localUncensorExtended)) return@withLock
             try {
                 if (budget.remainingBytes <= 0L) throw CatalogByteCapException("Catalog refresh byte cap exhausted")
-                val response = fetch(url, sourceEtags[url])
+                var response = fetch(url, sourceEtags[url])
+                // A persisted ETag from a previous process has no per-source rows yet; fetch the body instead.
+                if (response.notModified && sourceRows[url] == null) {
+                    response = fetch(url, null)
+                }
                 if (response.notModified) {
                     val cached = sourceRows[url] ?: error("Catalog not modified without cached rows: $url")
                     result.addAll(cached)
@@ -219,8 +226,21 @@ object UncensorCatalog {
             val text = result.sorted().joinToString("\n")
             if (extra) settings.localUncensorExtraCatalog = text else settings.localUncensorBaseCatalog = text
         }
+        saveEtags(settings)
         publishStatus(settings)
         lastError?.let { throw it }
+    }
+
+    private fun loadEtags(settings: Settings) {
+        sourceEtags.clear()
+        val stored = settings.localUncensorETag
+        if (stored.isBlank()) return
+        runCatching { json.decodeFromString<Map<String, String>>(stored) }.getOrNull()?.let(sourceEtags::putAll)
+    }
+
+    private fun saveEtags(settings: Settings) {
+        val encoded = json.encodeToString(sourceEtags.toMap())
+        if (settings.localUncensorETag != encoded) settings.localUncensorETag = encoded
     }
 
     private fun recordSourceSuccess(

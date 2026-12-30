@@ -10,10 +10,14 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import javax.net.ssl.X509TrustManager
 
-internal actual fun apiOkHttpClient(): OkHttpClient =
+internal actual fun apiOkHttpClient(): OkHttpClient = desktopOkHttpClient
+
+/** Proxy-aware client shared by desktop API, download, artwork and update requests. Proxy changes apply after restart. */
+val desktopOkHttpClient: OkHttpClient by lazy {
     (desktopProxyClient() ?: sharedOkHttpClient).let { client ->
         if (OsUtil.isWindows) client.withYouTubeTimeoutRecovery() else client
     }
+}
 
 private fun desktopProxyClient(): OkHttpClient? {
     val settings = Settings.shared

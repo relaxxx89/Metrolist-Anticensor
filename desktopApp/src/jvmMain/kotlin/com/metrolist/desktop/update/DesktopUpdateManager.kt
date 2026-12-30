@@ -8,7 +8,7 @@ package com.metrolist.desktop.update
 import com.metrolist.shared.BuildConfig
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.update_not_published_stable
-import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.network.desktopOkHttpClient
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.update.NIGHTLY_TAG
 import com.metrolist.shared.update.ReleaseVersion
@@ -44,7 +44,7 @@ object DesktopUpdateManager {
     private const val REGISTRY_PATH = "Software\\Metrolist\\Desktop"
     private const val MAX_MANAGER_BYTES = 128L * 1024 * 1024
 
-    private val client = sharedOkHttpClient
+    private val client = desktopOkHttpClient
     private val json = Json { ignoreUnknownKeys = true }
     private val mutableDownloadProgress = MutableStateFlow<Int?>(null)
     val downloadProgress = mutableDownloadProgress.asStateFlow()

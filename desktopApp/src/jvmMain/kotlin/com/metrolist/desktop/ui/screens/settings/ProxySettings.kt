@@ -2,12 +2,16 @@ package com.metrolist.desktop.ui.screens.settings
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.metrolist.shared.constants.DesktopProxyType
 import com.metrolist.shared.generated.resources.Res
@@ -41,6 +45,12 @@ private fun DesktopProxyType.label(): StringResource =
 internal fun DesktopProxySettings(busy: Boolean) {
     val settings = Settings.shared
     val enabled = settings.desktopProxyEnabled
+    val passwordState = rememberTextFieldState(initialText = settings.desktopProxyPassword)
+    LaunchedEffect(passwordState) {
+        snapshotFlow { passwordState.text.toString() }.collect { password ->
+            settings.desktopProxyPassword = password
+        }
+    }
     DesktopStorageSection(stringResource(Res.string.uncensor_desktop_proxy_title), listOf("proxy", "network", "http", "socks")) {
         StorageSettingRow(
             title = stringResource(Res.string.uncensor_desktop_proxy_enable),
@@ -94,13 +104,11 @@ internal fun DesktopProxySettings(busy: Boolean) {
             enabled = !busy,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         )
-        OutlinedTextField(
-            value = settings.desktopProxyPassword,
-            onValueChange = { settings.desktopProxyPassword = it },
+        OutlinedSecureTextField(
+            state = passwordState,
             label = { Text(stringResource(Res.string.uncensor_desktop_proxy_password)) },
-            singleLine = true,
             enabled = !busy,
-            visualTransformation = PasswordVisualTransformation(),
+            textObfuscationMode = TextObfuscationMode.Hidden,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         )
         StorageSettingRow(

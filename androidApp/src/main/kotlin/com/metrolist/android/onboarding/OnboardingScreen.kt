@@ -30,6 +30,8 @@ import com.metrolist.shared.generated.resources.brand_google
 import com.metrolist.shared.generated.resources.brand_lastfm
 import com.metrolist.shared.generated.resources.continue_action
 import com.metrolist.shared.generated.resources.finish
+import com.metrolist.shared.generated.resources.local_uncensor
+import com.metrolist.shared.generated.resources.local_uncensor_description
 import com.metrolist.shared.generated.resources.no
 import com.metrolist.shared.generated.resources.onboarding_begin_setup
 import com.metrolist.shared.generated.resources.onboarding_continue_without_migration
@@ -55,6 +57,7 @@ import com.metrolist.shared.generated.resources.onboarding_welcome_description
 import com.metrolist.shared.generated.resources.settings_localization
 import com.metrolist.shared.generated.resources.settings_playback
 import com.metrolist.shared.generated.resources.side_menu_welcome
+import com.metrolist.shared.generated.resources.skip
 import com.metrolist.shared.generated.resources.yes
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -92,6 +95,7 @@ internal fun OnboardingScreen(
                 add(OnboardingPage.NOTIFICATIONS)
                 add(OnboardingPage.LANGUAGE_LYRICS)
                 add(OnboardingPage.PLAYBACK)
+                add(OnboardingPage.UNCENSOR)
                 add(OnboardingPage.FINISH)
             }
         }
@@ -179,6 +183,7 @@ internal fun OnboardingScreen(
                     OnboardingPage.NOTIFICATIONS -> MetrolistIcons.Outlined.NotificationsNone
                     OnboardingPage.LANGUAGE_LYRICS -> MetrolistIcons.Outlined.Language
                     OnboardingPage.PLAYBACK -> MetrolistIcons.Outlined.PlayArrow
+                    OnboardingPage.UNCENSOR -> MetrolistIcons.Outlined.Tune
                     OnboardingPage.FINISH -> MetrolistIcons.Filled.Check
                 },
             step = index + 1,
@@ -205,7 +210,7 @@ internal fun OnboardingScreen(
                         stringResource(Res.string.yes)
                     }
 
-                    OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK -> {
+                    OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK, OnboardingPage.UNCENSOR -> {
                         stringResource(Res.string.continue_action)
                     }
 
@@ -237,6 +242,10 @@ internal fun OnboardingScreen(
 
                     OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK -> {
                         null
+                    }
+
+                    OnboardingPage.UNCENSOR -> {
+                        stringResource(Res.string.skip)
                     }
 
                     OnboardingPage.FINISH -> {
@@ -274,7 +283,7 @@ internal fun OnboardingScreen(
                         }
                     }
 
-                    OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK -> {
+                    OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK, OnboardingPage.UNCENSOR -> {
                         nextPage()
                     }
 
@@ -326,6 +335,10 @@ internal fun OnboardingScreen(
 
                     OnboardingPage.LANGUAGE_LYRICS, OnboardingPage.PLAYBACK -> {
                         null
+                    }
+
+                    OnboardingPage.UNCENSOR -> {
+                        { nextPage() }
                     }
 
                     OnboardingPage.FINISH -> {
@@ -392,6 +405,7 @@ private fun OnboardingPage.title(): String =
             OnboardingPage.NOTIFICATIONS -> Res.string.onboarding_notifications_title
             OnboardingPage.LANGUAGE_LYRICS -> Res.string.settings_localization
             OnboardingPage.PLAYBACK -> Res.string.settings_playback
+            OnboardingPage.UNCENSOR -> Res.string.local_uncensor
             OnboardingPage.FINISH -> Res.string.onboarding_finish_title
         },
     )
@@ -407,6 +421,7 @@ private fun OnboardingPage.description(): String =
             OnboardingPage.NOTIFICATIONS -> Res.string.onboarding_notifications_description
             OnboardingPage.LANGUAGE_LYRICS -> Res.string.onboarding_language_lyrics_description
             OnboardingPage.PLAYBACK -> Res.string.onboarding_playback_description
+            OnboardingPage.UNCENSOR -> Res.string.local_uncensor_description
             OnboardingPage.FINISH -> Res.string.onboarding_finish_description
         },
     )

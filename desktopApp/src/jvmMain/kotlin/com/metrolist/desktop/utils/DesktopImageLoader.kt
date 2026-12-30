@@ -12,7 +12,7 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
 import com.metrolist.shared.network.ArtworkResponseSizeLimitInterceptor
 import com.metrolist.shared.network.PublicArtworkDns
-import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.network.desktopOkHttpClient
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.storage.ResizableImageDiskCache
 import com.metrolist.shared.ui.utils.FilteredSkiaImageDecoder
@@ -62,7 +62,7 @@ object DesktopImageLoader {
                         OkHttpNetworkFetcherFactory(
                             concurrentRequestStrategy = { DeDupeConcurrentRequestStrategy() },
                             callFactory = {
-                                sharedOkHttpClient
+                                desktopOkHttpClient
                                     .newBuilder()
                                     .dns(PublicArtworkDns)
                                     .addNetworkInterceptor(ArtworkResponseSizeLimitInterceptor)
