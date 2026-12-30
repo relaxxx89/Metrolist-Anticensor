@@ -15,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.metrolist.shared.constants.DesktopProxyType
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.fix3_proxy_https_unsupported
+import com.metrolist.shared.generated.resources.fix3_proxy_socks_no_auth
 import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_enable
 import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_enable_desc
 import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_host
@@ -33,6 +35,8 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.settings.StorageSettingRow
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
+
+private val offeredProxyTypes = listOf(DesktopProxyType.HTTP, DesktopProxyType.SOCKS5)
 
 private fun DesktopProxyType.label(): StringResource =
     when (this) {
@@ -64,13 +68,25 @@ internal fun DesktopProxySettings(busy: Boolean) {
         )
         if (!enabled) return@DesktopStorageSection
         val type = settings.desktopProxyType
-        val nextType = DesktopProxyType.entries[(type.ordinal + 1) % DesktopProxyType.entries.size]
+        val currentIndex = offeredProxyTypes.indexOf(type)
+        val nextType =
+            if (currentIndex < 0) {
+                offeredProxyTypes.first()
+            } else {
+                offeredProxyTypes[(currentIndex + 1) % offeredProxyTypes.size]
+            }
         StorageSettingRow(
             title = stringResource(Res.string.uncensor_desktop_proxy_type),
             subtitle = stringResource(type.label()),
             enabled = !busy,
             onClick = { settings.desktopProxyType = nextType },
         )
+        if (type == DesktopProxyType.HTTPS) {
+            StorageSettingRow(
+                title = stringResource(Res.string.fix3_proxy_https_unsupported),
+                enabled = false,
+            )
+        }
         val host = settings.desktopProxyHost
         val portText = settings.desktopProxyPort
         val portValid = portText.trim().toIntOrNull()?.let { it in 1..65535 } == true
@@ -96,21 +112,28 @@ internal fun DesktopProxySettings(busy: Boolean) {
             enabled = !busy,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         )
-        OutlinedTextField(
-            value = settings.desktopProxyUsername,
-            onValueChange = { settings.desktopProxyUsername = it },
-            label = { Text(stringResource(Res.string.uncensor_desktop_proxy_username)) },
-            singleLine = true,
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        OutlinedSecureTextField(
-            state = passwordState,
-            label = { Text(stringResource(Res.string.uncensor_desktop_proxy_password)) },
-            enabled = !busy,
-            textObfuscationMode = TextObfuscationMode.Hidden,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+        if (type == DesktopProxyType.SOCKS5) {
+            StorageSettingRow(
+                title = stringResource(Res.string.fix3_proxy_socks_no_auth),
+                enabled = false,
+            )
+        } else {
+            OutlinedTextField(
+                value = settings.desktopProxyUsername,
+                onValueChange = { settings.desktopProxyUsername = it },
+                label = { Text(stringResource(Res.string.uncensor_desktop_proxy_username)) },
+                singleLine = true,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            OutlinedSecureTextField(
+                state = passwordState,
+                label = { Text(stringResource(Res.string.uncensor_desktop_proxy_password)) },
+                enabled = !busy,
+                textObfuscationMode = TextObfuscationMode.Hidden,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
         StorageSettingRow(
             title = stringResource(Res.string.uncensor_desktop_proxy_restart),
             subtitle = stringResource(Res.string.uncensor_desktop_proxy_restart_desc),

@@ -6436,4 +6436,10 @@
     <string name="uncensor_desktop_render_probe_failed">Could not read the audio sample rate or duration.</string>
     <string name="audit2_offline_skipped">Skipped: not available offline</string>
     <string name="audit2_offline_paused">Paused: not available offline</string>
+    <string name="fix3_proxy_https_unsupported">HTTPS proxy endpoints are not supported and are ignored. Choose HTTP or SOCKS5.</string>
+    <string name="fix3_proxy_socks_no_auth">Username and password are not used with SOCKS5 proxies.</string>
+    <string name="fix3_render_invalid_destination">Choose a destination file that is different from the source file.</string>
+    <string name="fix3_render_overwrite_title">Overwrite existing file?</string>
+    <string name="fix3_render_overwrite_message">A file already exists at %1$s. Replace it with the slowed + reverb render?</string>
+    <string name="fix3_render_overwrite_action">Replace</string>
 </resources>

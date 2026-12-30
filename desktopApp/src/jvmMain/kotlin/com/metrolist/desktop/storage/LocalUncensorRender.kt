@@ -36,6 +36,7 @@ internal object LocalUncensorRender {
     enum class Error {
         FFMPEG_MISSING,
         INVALID_SOURCE,
+        INVALID_DESTINATION,
         PROBE_FAILED,
         RENDER_FAILED,
     }
@@ -56,6 +57,22 @@ internal object LocalUncensorRender {
         if (_status.value?.running != true) _status.value = null
     }
 
+    internal fun normalizeDestination(chosen: File): File {
+        val absolute = chosen.absoluteFile
+        return if (absolute.name.endsWith(".m4a", ignoreCase = true)) {
+            absolute.normalize()
+        } else {
+            File(absolute.parentFile, "${absolute.nameWithoutExtension}.m4a").normalize()
+        }
+    }
+
+    internal fun isSameDestination(
+        source: File,
+        destination: File,
+    ): Boolean = canonical(source) == canonical(destination)
+
+    private fun canonical(file: File): File = runCatching { file.canonicalFile }.getOrElse { file.absoluteFile.normalize() }
+
     suspend fun render(
         source: File,
         destination: File,
@@ -66,9 +83,14 @@ internal object LocalUncensorRender {
             _status.value = Status(running = false, error = Error.INVALID_SOURCE)
             return
         }
+        val finalDestination = normalizeDestination(destination)
+        if (finalDestination.isDirectory || isSameDestination(source, finalDestination)) {
+            _status.value = Status(running = false, error = Error.INVALID_DESTINATION)
+            return
+        }
         withContext(Dispatchers.IO) {
-            val parent = destination.absoluteFile.parentFile ?: source.absoluteFile.parentFile ?: File(".")
-            val temp = File(parent, ".${destination.name}.${System.nanoTime()}.render.tmp.m4a")
+            val parent = finalDestination.parentFile ?: source.absoluteFile.parentFile ?: File(".")
+            val temp = File(parent, ".${finalDestination.name}.${System.nanoTime()}.render.tmp.m4a")
             var process: Process? = null
             try {
                 parent.mkdirs()
@@ -140,8 +162,8 @@ internal object LocalUncensorRender {
                     _status.value = Status(running = false, error = Error.RENDER_FAILED)
                     return@withContext
                 }
-                moveReplacing(temp.toPath(), destination.toPath())
-                _status.value = Status(running = false, output = destination)
+                moveReplacing(temp.toPath(), finalDestination.toPath())
+                _status.value = Status(running = false, output = finalDestination)
             } catch (error: CancellationException) {
                 process?.destroyForcibly()
                 temp.delete()
@@ -218,21 +240,41 @@ internal object LocalUncensorRender {
                 throw FfmpegUnavailableException()
             }
         val output = StringBuilder()
-        try {
-            process.inputStream.bufferedReader().use { reader ->
-                var count = 0
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    if (count++ < 80) output.append(line).append('\n')
+        val outputLock = Any()
+        val reader =
+            Thread {
+                try {
+                    process.inputStream.bufferedReader().use { stream ->
+                        var count = 0
+                        while (true) {
+                            val line = stream.readLine() ?: break
+                            if (count++ < 80) synchronized(outputLock) { output.append(line).append('\n') }
+                        }
+                    }
+                } catch (_: IOException) {
                 }
+            }.apply {
+                isDaemon = true
+                name = "ffmpeg-probe-output"
+                start()
             }
-            if (!process.waitFor(10, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
+        val finished =
+            try {
+                process.waitFor(10, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
             }
-        } catch (_: IOException) {
+        if (!finished) {
             process.destroyForcibly()
+            runCatching { process.inputStream.close() }
         }
-        val text = output.toString()
+        try {
+            reader.join(2_000)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        val text = synchronized(outputLock) { output.toString() }
         val sampleRate =
             (sampleRatePattern.find(text) ?: anySampleRatePattern.find(text))
                 ?.groupValues

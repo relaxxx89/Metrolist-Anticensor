@@ -2,6 +2,7 @@ package com.metrolist.shared.network
 
 import com.metrolist.shared.constants.DesktopProxyType
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.utils.OsUtil
 import okhttp3.Authenticator
 import okhttp3.Credentials
@@ -31,8 +32,19 @@ private fun desktopProxyClient(): OkHttpClient? {
     if (host.isEmpty()) return null
     val type =
         when (settings.desktopProxyType) {
-            DesktopProxyType.SOCKS5 -> Proxy.Type.SOCKS
-            DesktopProxyType.HTTP, DesktopProxyType.HTTPS -> Proxy.Type.HTTP
+            DesktopProxyType.HTTPS -> {
+                // OkHttp's HTTP proxy transport is plaintext; never downgrade an HTTPS proxy silently.
+                Logger.w("HttpClientProvider", "Ignoring unsupported desktop HTTPS proxy at $host:$port")
+                return null
+            }
+
+            DesktopProxyType.SOCKS5 -> {
+                Proxy.Type.SOCKS
+            }
+
+            DesktopProxyType.HTTP -> {
+                Proxy.Type.HTTP
+            }
         }
     val proxy = Proxy(type, InetSocketAddress.createUnresolved(host, port))
     val username = settings.desktopProxyUsername

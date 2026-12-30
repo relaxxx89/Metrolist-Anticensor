@@ -5,6 +5,7 @@
 
 package com.metrolist.shared.network
 
+import com.metrolist.shared.utils.Logger
 import okhttp3.Authenticator
 import okhttp3.Credentials
 import okhttp3.Request
@@ -60,7 +61,7 @@ internal data class ProxyEndpoint(
     }
 }
 
-/** Parses http(s):// and socks(5|5h):// proxy values; blank, unsupported or malformed values yield null. */
+/** Parses http:// and socks(5|5h):// proxy values; blank, unsupported or malformed values yield null. */
 internal fun parseProxyEndpoint(value: String?): ProxyEndpoint? {
     val text = value?.trim().orEmpty()
     if (text.isEmpty()) return null
@@ -71,19 +72,24 @@ internal fun parseProxyEndpoint(value: String?): ProxyEndpoint? {
             return null
         }
     val rawScheme = uri.scheme?.lowercase() ?: return null
+    if (rawScheme == "https") {
+        // Plain HTTP proxy clients cannot speak TLS to an HTTPS proxy; never downgrade it to plaintext.
+        val host = uri.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() }
+        val port = if (uri.port != -1) uri.port else 443
+        Logger.w(
+            "EnvProxy",
+            "Ignoring unsupported https:// proxy" + (host?.let { " at $it:$port" } ?: ""),
+        )
+        return null
+    }
     val scheme =
         when (rawScheme) {
-            "http", "https" -> rawScheme
+            "http" -> "http"
             "socks", "socks5", "socks5h" -> "socks5"
             else -> return null
         }
     val host = uri.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() } ?: return null
-    val defaultPort =
-        when (scheme) {
-            "https" -> 443
-            "http" -> 80
-            else -> 1080
-        }
+    val defaultPort = if (scheme == "http") 80 else 1080
     val port = if (uri.port != -1) uri.port else defaultPort
     if (port !in 1..65535) return null
     val rawUserInfo = uri.rawUserInfo?.takeIf { it.isNotEmpty() }
@@ -115,7 +121,7 @@ private fun firstEndpoint(
 internal fun envProxyEndpoints(env: Map<String, String> = System.getenv().orEmpty()): List<ProxyEndpoint> =
     listOf("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy")
         .mapNotNull { key -> env[key]?.let(::parseProxyEndpoint) }
-        .distinctBy { "${it.proxy.type()}:${it.host.lowercase()}:${it.port}" }
+        .distinct()
 
 /**
  * Selects proxies from HTTP(S)_PROXY, ALL_PROXY and NO_PROXY environment variables, which the JVM's
@@ -137,7 +143,21 @@ internal class EnvProxySelector(
             .filter { it.isNotEmpty() }
 
     val endpoints: List<ProxyEndpoint> =
-        listOfNotNull(httpsEndpoint, httpEndpoint).distinctBy { "${it.proxy.type()}:${it.host.lowercase()}:${it.port}" }
+        listOfNotNull(httpsEndpoint, httpEndpoint).distinct()
+
+    private data class CredentialKey(
+        val host: String,
+        val port: Int,
+        val scheme: String,
+    )
+
+    // Credentials stay keyed by destination protocol so shared proxy host:port values with different
+    // HTTPS_PROXY/HTTP_PROXY credentials do not overwrite each other during deduplication.
+    private val credentialEndpoints: Map<CredentialKey, ProxyEndpoint> =
+        buildMap {
+            httpsEndpoint?.let { put(CredentialKey(it.host.lowercase(), it.port, "https"), it) }
+            httpEndpoint?.let { put(CredentialKey(it.host.lowercase(), it.port, "http"), it) }
+        }
 
     override fun select(uri: URI?): List<Proxy> {
         val endpoint =
@@ -160,7 +180,18 @@ internal class EnvProxySelector(
     }
 
     /** Basic authorization header for a selected proxy when the environment proxy URL carried userinfo. */
-    fun proxyAuthorization(proxy: Proxy): String? = endpoints.firstOrNull { it.matches(proxy) }?.basicAuthorization
+    fun proxyAuthorization(
+        proxy: Proxy,
+        requestScheme: String? = null,
+    ): String? {
+        val address = proxy.address() as? InetSocketAddress ?: return null
+        val host = address.hostString.lowercase()
+        val port = address.port
+        val endpoint =
+            requestScheme?.lowercase()?.let { credentialEndpoints[CredentialKey(host, port, it)] }
+                ?: credentialEndpoints[CredentialKey(host, port, "http")]
+        return endpoint?.takeIf { it.matches(proxy) }?.basicAuthorization
+    }
 
     /** Resolved proxy URL for [targetUrl], or null when direct or bypassed; with userinfo for CLI clients. */
     fun proxyUrlFor(targetUrl: String): String? = endpointForUrl(targetUrl)?.url(includeCredentials = true)
@@ -249,7 +280,8 @@ internal class EnvProxyAuthenticator(
         response: Response,
     ): Request? {
         if (response.code == 407) {
-            val authorization = route?.proxy?.let { selector?.proxyAuthorization(it) }
+            val authorization =
+                route?.proxy?.let { selector?.proxyAuthorization(it, response.request.url.scheme) }
             if (authorization != null) {
                 if (response.request.header(PROXY_AUTHORIZATION) != null) return null
                 return response.request

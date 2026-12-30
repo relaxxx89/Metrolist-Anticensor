@@ -33,14 +33,15 @@ class EnvProxySelectorTest {
     }
 
     @Test
-    fun parseProxyUrlReadsHttpHttpsAndSocksValues() {
+    fun parseProxyUrlReadsHttpAndSocksValuesAndRejectsHttpsProxies() {
         assertProxy(parseProxyUrl("http://127.0.0.1:2080"), Proxy.Type.HTTP, "127.0.0.1", 2080)
         assertProxy(parseProxyUrl("http://proxy.example"), Proxy.Type.HTTP, "proxy.example", 80)
-        assertProxy(parseProxyUrl("https://user:pass@proxy.example"), Proxy.Type.HTTP, "proxy.example", 443)
-        assertProxy(parseProxyUrl("https://proxy.example:8443"), Proxy.Type.HTTP, "proxy.example", 8443)
         assertProxy(parseProxyUrl("socks5://127.0.0.1:1080"), Proxy.Type.SOCKS, "127.0.0.1", 1080)
         assertProxy(parseProxyUrl("socks5h://127.0.0.1:1080"), Proxy.Type.SOCKS, "127.0.0.1", 1080)
         assertProxy(parseProxyUrl("socks://proxy.example"), Proxy.Type.SOCKS, "proxy.example", 1080)
+        assertNull(parseProxyUrl("https://user:pass@proxy.example"))
+        assertNull(parseProxyUrl("https://proxy.example:8443"))
+        assertNull(parseProxyEndpoint("https://user:pass@proxy.example:8443"))
     }
 
     @Test
@@ -81,6 +82,28 @@ class EnvProxySelectorTest {
         assertEquals(1, proxies.size)
         assertProxy(proxies.single(), Proxy.Type.HTTP, "https-proxy.example", 8443)
         assertTrue(delegate.selected.isEmpty())
+    }
+
+    @Test
+    fun httpsProxyEndpointIsIgnoredInsteadOfDowngradedToPlainHttp() {
+        val uri = URI("https://example.com/")
+        val onlyHttps = EnvProxySelector(mapOf("HTTPS_PROXY" to "https://user:pass@proxy.example:8443"), null)
+        assertEquals(listOf(Proxy.NO_PROXY), onlyHttps.select(uri))
+        val env = mapOf("HTTPS_PROXY" to "https://user:pass@proxy.example:8443")
+        assertTrue(envProxyEndpoints(env).isEmpty())
+        val options = mutableMapOf<String, String>()
+        applyEnvProxyOptions(options, "https://example.com/stream", env)
+        assertTrue(options.isEmpty())
+
+        val fallback =
+            EnvProxySelector(
+                mapOf(
+                    "HTTPS_PROXY" to "https://user:pass@bad.example:8443",
+                    "HTTP_PROXY" to "http://ok.example:8080",
+                ),
+                null,
+            )
+        assertProxy(fallback.select(uri).single(), Proxy.Type.HTTP, "ok.example", 8080)
     }
 
     @Test
@@ -179,7 +202,7 @@ class EnvProxySelectorTest {
             )
         val proxy = selector.select(URI("https://example.com/")).single()
         assertProxy(proxy, Proxy.Type.HTTP, "other.example", 8443)
-        assertNull(selector.proxyAuthorization(proxy))
+        assertNull(selector.proxyAuthorization(proxy, "https"))
 
         val fallback =
             EnvProxySelector(
@@ -188,7 +211,28 @@ class EnvProxySelectorTest {
             )
         val fallbackProxy = fallback.select(URI("https://example.com/")).single()
         assertProxy(fallbackProxy, Proxy.Type.HTTP, "proxy.example", 2080)
-        assertEquals(Credentials.basic("user", "pass"), fallback.proxyAuthorization(fallbackProxy))
+        assertEquals(Credentials.basic("user", "pass"), fallback.proxyAuthorization(fallbackProxy, "https"))
+        assertEquals(Credentials.basic("user", "pass"), fallback.proxyAuthorization(fallbackProxy, "http"))
+    }
+
+    @Test
+    fun credentialsStaySeparatePerDestinationSchemeForSharedProxyHostPort() {
+        val selector =
+            EnvProxySelector(
+                mapOf(
+                    "HTTPS_PROXY" to "http://https-user:https-pass@proxy.example:8080",
+                    "HTTP_PROXY" to "http://http-user:http-pass@proxy.example:8080",
+                ),
+                null,
+            )
+        val proxy = selector.select(URI("https://example.com/")).single()
+        assertProxy(proxy, Proxy.Type.HTTP, "proxy.example", 8080)
+        assertEquals(2, selector.endpoints.size)
+        assertEquals(Credentials.basic("https-user", "https-pass"), selector.proxyAuthorization(proxy, "https"))
+        assertEquals(Credentials.basic("http-user", "http-pass"), selector.proxyAuthorization(proxy, "http"))
+        // Unknown or absent request schemes use the HTTP entry.
+        assertEquals(Credentials.basic("http-user", "http-pass"), selector.proxyAuthorization(proxy, "ftp"))
+        assertEquals(Credentials.basic("http-user", "http-pass"), selector.proxyAuthorization(proxy))
     }
 
     @Test

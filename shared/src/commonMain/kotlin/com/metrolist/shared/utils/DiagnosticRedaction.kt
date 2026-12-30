@@ -136,8 +136,8 @@ private fun isIpv6ScopeCharacter(char: Char): Boolean = char.isLetterOrDigit() |
 
 private fun isIpv6TokenCharacter(char: Char): Boolean = isIpv6LiteralCharacter(char) || isIpv6ScopeCharacter(char) || char == '%'
 
-private val URL_PATTERN = Regex("(?i)\\b(?:https?|wss?)://[^\\s\"'<>]+")
-private val URL_PARTS_PATTERN = Regex("(?i)(https?|wss?)://(?:[^@/?#]*@)?([^/?#]+)([^?#]*)(\\?[^#]*)?(?:#.*)?")
+private val URL_PATTERN = Regex("(?i)\\b(?:https?|wss?|socks(?:5h?)?)://[^\\s\"'<>]+")
+private val URL_PARTS_PATTERN = Regex("(?i)(https?|wss?|socks(?:5h?)?)://(?:[^@/?#]*@)?([^/?#]+)([^?#]*)(\\?[^#]*)?(?:#.*)?")
 private val AUTH_SCHEME_PATTERN = Regex("(?i)\\b(Bearer|Basic|SAPISIDHASH|SAPISID1PHASH|SAPISID3PHASH)\\s+[^\\s,;\"']+")
 private val SECRET_PATTERN =
     Regex(

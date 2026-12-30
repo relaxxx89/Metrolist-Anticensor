@@ -74,6 +74,10 @@ import com.metrolist.shared.generated.resources.edit_lyrics
 import com.metrolist.shared.generated.resources.edit_song_description
 import com.metrolist.shared.generated.resources.equalizer
 import com.metrolist.shared.generated.resources.exit_fullscreen
+import com.metrolist.shared.generated.resources.fix3_render_invalid_destination
+import com.metrolist.shared.generated.resources.fix3_render_overwrite_action
+import com.metrolist.shared.generated.resources.fix3_render_overwrite_message
+import com.metrolist.shared.generated.resources.fix3_render_overwrite_title
 import com.metrolist.shared.generated.resources.follow_agent_positioning_hints
 import com.metrolist.shared.generated.resources.fullscreen
 import com.metrolist.shared.generated.resources.hide_lyrics
@@ -156,6 +160,11 @@ import org.jetbrains.compose.resources.stringResource
 import org.koin.core.context.GlobalContext
 import java.io.File
 import kotlin.math.roundToInt
+
+private data class PendingRender(
+    val source: File,
+    val destination: File,
+)
 
 @Composable
 fun LyricsActionsMenuCard(
@@ -577,6 +586,7 @@ fun PlayerMenuPanel(
             (isInListenTogetherRoom && listenTogetherRole == ListenTogetherRoomRole.GUEST)
     var showTempoPitch by remember { mutableStateOf(false) }
     var showEqualizer by remember { mutableStateOf(false) }
+    var pendingRender by remember { mutableStateOf<PendingRender?>(null) }
     if (showEqualizer) {
         EqualizerDialog(
             onDismiss = { showEqualizer = false },
@@ -618,13 +628,14 @@ fun PlayerMenuPanel(
                     val title = getString(Res.string.uncensor_desktop_render_dialog_title)
                     val suggested = "${source.nameWithoutExtension} (slowed + reverb)"
                     val chosen = saveDesktopFile(title, suggested, "m4a") ?: return@launch
-                    val destination =
-                        if (chosen.extension.equals("m4a", ignoreCase = true)) {
-                            chosen
-                        } else {
-                            File(chosen.absoluteFile.parentFile, "${chosen.nameWithoutExtension}.m4a")
-                        }
-                    LocalUncensorRender.render(source, destination)
+                    val destination = LocalUncensorRender.normalizeDestination(chosen)
+                    if (LocalUncensorRender.isSameDestination(source, destination) || destination.isDirectory) {
+                        LocalUncensorRender.render(source, destination)
+                    } else if (destination.exists()) {
+                        pendingRender = PendingRender(source, destination)
+                    } else {
+                        LocalUncensorRender.render(source, destination)
+                    }
                 }
             }
         }
@@ -664,6 +675,7 @@ fun PlayerMenuPanel(
                                     when (currentRenderStatus.error) {
                                         LocalUncensorRender.Error.FFMPEG_MISSING -> Res.string.uncensor_desktop_render_ffmpeg_missing
                                         LocalUncensorRender.Error.INVALID_SOURCE -> Res.string.uncensor_desktop_render_invalid_source
+                                        LocalUncensorRender.Error.INVALID_DESTINATION -> Res.string.fix3_render_invalid_destination
                                         LocalUncensorRender.Error.PROBE_FAILED -> Res.string.uncensor_desktop_render_probe_failed
                                         LocalUncensorRender.Error.RENDER_FAILED, null -> Res.string.uncensor_desktop_render_failed
                                     }
@@ -676,6 +688,35 @@ fun PlayerMenuPanel(
                     if (!currentRenderStatus.running) {
                         TextButton(onClick = { LocalUncensorRender.dismiss() }) { Text(stringResource(Res.string.close)) }
                     }
+                },
+            )
+        }
+    }
+    pendingRender?.let { request ->
+        PopupVisibility(visible = true) {
+            AlertDialog(
+                onDismissRequest = { pendingRender = null },
+                title = { Text(stringResource(Res.string.fix3_render_overwrite_title)) },
+                text = {
+                    Text(
+                        stringResource(
+                            Res.string.fix3_render_overwrite_message,
+                            request.destination.absolutePath,
+                        ),
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingRender = null
+                            AppState.scope.launch {
+                                LocalUncensorRender.render(request.source, request.destination)
+                            }
+                        },
+                    ) { Text(stringResource(Res.string.fix3_render_overwrite_action)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRender = null }) { Text(stringResource(Res.string.cancel)) }
                 },
             )
         }
