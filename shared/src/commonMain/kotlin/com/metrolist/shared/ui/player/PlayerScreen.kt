@@ -1106,6 +1106,8 @@ fun PlayerScreen(
     onNavigateToArtist: (String) -> Unit = {},
     onNavigateToListenTogether: () -> Unit = {},
     onNavigateToIntegrations: () -> Unit = {},
+    onBrowse: (() -> Unit)? = null,
+    onSearch: (() -> Unit)? = null,
     onOpenLyricsSettings: (SettingsPageId) -> Unit = {},
     modifier: Modifier = Modifier,
     requestPlayPauseFocus: Boolean = false,
@@ -2143,6 +2145,8 @@ fun PlayerScreen(
                                 uiState = uiState,
                                 showVideoSurface = shouldPresentMusicVideo,
                                 onNavigateToArtist = onNavigateToArtist,
+                                onBrowse = onBrowse,
+                                onSearch = onSearch,
                                 onToggleLike = toggleDisplayedLike,
                                 onShareSong = shareDisplayedSong,
                                 onAltShareSong = copyDisplayedSongLink,
@@ -3520,6 +3524,8 @@ fun PlayerScreen(
                                                         QueueScreen(
                                                             session = queueSession,
                                                             viewModel = viewModel,
+                                                            onBrowse = onBrowse,
+                                                            onSearch = onSearch,
                                                             onClose = { queueSheetState.collapseSoft() },
                                                             onShowSleepTimer = { showSleepTimerDialog = true },
                                                             onNavigateToAlbum = { albumId ->
@@ -3618,6 +3624,8 @@ fun PlayerScreen(
                                                 QueueScreen(
                                                     session = queueSession,
                                                     viewModel = viewModel,
+                                                    onBrowse = onBrowse,
+                                                    onSearch = onSearch,
                                                     onClose = { queueSheetState.collapseSoft() },
                                                     onShowSleepTimer = { showSleepTimerDialog = true },
                                                     onNavigateToAlbum = { albumId ->

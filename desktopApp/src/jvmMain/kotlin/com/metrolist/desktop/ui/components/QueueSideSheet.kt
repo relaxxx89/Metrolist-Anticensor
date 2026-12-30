@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.metrolist.desktop.state.app.AppState
+import com.metrolist.desktop.state.app.DesktopNavigation
 import com.metrolist.desktop.state.playback.ListenTogetherState
 import com.metrolist.desktop.state.playback.PlayerState
 import com.metrolist.desktop.state.playback.SuggestedSongKeys
@@ -45,6 +46,7 @@ import com.metrolist.shared.settings.displayNames
 import com.metrolist.shared.state.SongLikeState
 import com.metrolist.shared.state.SongMetadataState
 import com.metrolist.shared.ui.components.PopupVisibility
+import com.metrolist.shared.ui.navigation.Screen
 import com.metrolist.shared.ui.player.PlaylistInfo
 import com.metrolist.shared.ui.player.QueueEvent
 import com.metrolist.shared.ui.player.QueueScreen
@@ -229,6 +231,14 @@ internal fun DesktopQueueContent(
                     ),
                 isListenTogetherGuest = isListenTogetherGuest,
                 isDesktopPanel = true,
+                onBrowse = {
+                    onDismiss()
+                    DesktopNavigation.navigate(Screen.Home)
+                },
+                onSearch = {
+                    onDismiss()
+                    DesktopNavigation.navigate(Screen.Search)
+                },
                 onDismiss = onDismiss,
                 backHandlerEnabled = false,
                 reorderEnabled = !isQueueLocked,

@@ -41,6 +41,7 @@ import com.metrolist.desktop.state.playback.PlayerState
 import com.metrolist.shared.constants.ThumbnailCornerRadius
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.PurpleDuotoneFilter
+import com.metrolist.shared.ui.components.isPurpleGradeActive
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import com.metrolist.shared.ui.theme.ThemeColorExtractor
 import com.metrolist.shared.ui.utils.ArtworkBlurStyle
@@ -111,9 +112,9 @@ internal fun UpdateArtworkTheme() {
     }
 }
 
-/** Reads chopped & screwed mode in composition so player surfaces recompose when it toggles. */
+/** Reads the purple grade state in composition so player surfaces recompose when it toggles. */
 @Composable
-internal fun rememberPurpleDuotone(): Boolean = Settings.shared.playbackEffectConfig.isChoppedScrewed
+internal fun rememberPurpleDuotone(): Boolean = isPurpleGradeActive()
 
 @Composable
 internal fun AsyncImage(

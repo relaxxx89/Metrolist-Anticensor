@@ -30,6 +30,25 @@ class UncensorLoudnessStoreTest {
     }
 
     @Test
+    fun treatsZeroStampsAsExactOnDesktop() {
+        val file = createStoreFile()
+        try {
+            val store = UncensorLoudnessStore(file)
+            store.put("file:/music/track.flac", 4096L, 0L, -18.0)
+            assertNull(store.get("file:/music/track.flac", 4096L, 123L))
+            assertNull(store.get("file:/music/track.flac", 4097L, 0L))
+            assertEquals(-18.0, store.get("file:/music/track.flac", 4096L, 0L))
+
+            store.put("sc:song:180", 0L, 0L, -9.25)
+            assertNull(store.get("sc:song:180", 999L, 42L))
+            assertNull(store.get("sc:song:180", 0L, 42L))
+            assertEquals(-9.25, store.get("sc:song:180", 0L, 0L))
+        } finally {
+            Files.deleteIfExists(file.toPath())
+        }
+    }
+
+    @Test
     fun ignoresInvalidLoudnessValues() {
         val file = createStoreFile()
         try {

@@ -115,7 +115,7 @@ private fun LocalUncensorVirtualLibrary(busy: Boolean) {
             catalog,
             settings.localUncensorRules,
             settings.localUncensorFolder,
-            library.count,
+            library,
             revision,
         ) {
             value = withContext(Dispatchers.IO) { LocalUncensor.libraryReport() }
