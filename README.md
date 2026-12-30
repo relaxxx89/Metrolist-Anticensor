@@ -78,7 +78,7 @@ This fork keeps the upstream Metrolist client and adds uncensored playback and a
 
 - **Android:** APK
 - **Linux:** AppImage and AUR `metrolist-anticensor-bin` ([package notes](aur/anticensor/README.md))
-- **Windows:** portable ZIP
+- **Windows:** installer and portable ZIP
 - **iOS:** IPA (sideload or re-sign)
 - This fork does not publish macOS builds; use upstream Metrolist for macOS.
 
@@ -176,10 +176,12 @@ This fork keeps the upstream Metrolist client and adds uncensored playback and a
 <p><sub><b>AltStore / SideStore auto-update:</b> add the source URL <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json">https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json</a>, install Metrolist Anticensor from that source, and tap Update when a new release is offered. Neither tool installs new versions silently; they refresh the app's signing automatically (7-day certificates: AltStore Classic uses Background Refresh with AltServer on the same Wi-Fi, SideStore uses its on-device daemon). Keep the same Apple ID and bundle ID to update.</sub></p>
 
 <h3>Windows</h3>
-<p><sub>Windows 10+ · portable x64 ZIP · <code>Metrolist-Anticensor-windows-x64-&lt;version&gt;-&lt;build&gt;.zip</code></sub></p>
+<p><sub>Windows 10+ · installer <code>metrolist-installer-windows-x64-&lt;version&gt;-&lt;build&gt;.exe</code> · or portable x64 ZIP <code>Metrolist-Anticensor-windows-x64-&lt;version&gt;-&lt;build&gt;.zip</code></sub></p>
 <p>
+  <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the Windows x64 installer" src="assets/badges/platform/windows-installer.svg"></a>
   <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the portable Windows x64 ZIP" src="assets/badges/platform/windows-portable.svg"></a>
 </p>
+<p><sub>The installer is per-user, adds a Start menu shortcut and uninstaller, and supports in-app updates. It is unsigned, so Windows SmartScreen may warn on first launch; the portable ZIP remains available as an alternative.</sub></p>
 
 <h3>macOS</h3>
 <p><sub>This fork does not publish macOS builds; use the upstream <a href="https://github.com/MetrolistGroup/Metrolist">Metrolist</a> project (<a href="docs/install/macos.md">macOS install guide</a>).</sub></p>

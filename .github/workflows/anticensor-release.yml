@@ -111,6 +111,7 @@ jobs:
               for required in \
                 "Metrolist-Anticensor-linux-x64-${version}-${numbered_previous}.AppImage" \
                 "Metrolist-Anticensor-windows-x64-${version}-${numbered_previous}.zip" \
+                "metrolist-installer-windows-x64-${version}-${numbered_previous}.exe" \
                 "Metrolist-Anticensor-ios-${version}-${numbered_previous}.ipa" \
                 "metrolist-anticensor-altstore.json" \
                 "metrolist-anticensor-bin-${version}-${numbered_previous}-x86_64.pkg.tar.zst"; do
@@ -310,6 +311,107 @@ jobs:
           path: |
             dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.zip
             dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-manager:
+    name: Build Windows installer
+    needs: [sync, windows]
+    if: needs.sync.outputs.should_build == 'true'
+    # reusable-windows-manager.yml defaults x64 to a Blacksmith runner and only selects windows-2025 for test-signing,
+    # which this fork's unsigned stable release must not enable. Keep the manager build and verification in sync with it.
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.sync.outputs.version }}
+      BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      INSTALLER: metrolist-installer-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.exe
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+
+    steps:
+      - name: Check out synced fork commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          persist-credentials: false
+
+      - name: Check out pinned MetrolistManager
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: MetrolistGroup/MetrolistManager
+          ref: aa7e43b2123dc151ce1f5b17fd2f162c4c6f0cca
+          path: manager-source
+          persist-credentials: false
+
+      - name: Download Windows portable ZIP
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: anticensor-windows-x64
+          path: release-input
+
+      - name: Locate portable payload
+        shell: pwsh
+        run: |
+          # JVM and native packages name their ZIPs differently.
+          $zips = @(Get-ChildItem release-input -Filter *.zip)
+          if ($zips.Count -ne 1) { throw "Expected one portable ZIP, found $($zips.Count)" }
+          "PORTABLE_PAYLOAD=$($zips[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: manager-source/global.json
+
+      - name: Validate portable payload
+        shell: pwsh
+        run: dotnet run --project manager-source/tools/ValidatePayload -- "$env:PORTABLE_PAYLOAD" "$env:APP_VERSION" x64
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $icon = (Resolve-Path desktopApp/src/desktopMain/resources/logo.ico).Path
+          dotnet publish manager-source/src/MetrolistManager -c Release -r win-x64 -o publish `
+            "-p:MetrolistVersion=$env:APP_VERSION" "-p:MetrolistIcon=$icon"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+          $files = @(Get-ChildItem publish -File)
+          if ($files.Count -ne 1 -or $files[0].Name -ne 'MetrolistManager.exe') {
+            throw "Expected only MetrolistManager.exe, found: $($files.Name -join ', ')"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Move-Item publish/MetrolistManager.exe "dist/$env:INSTALLER"
+          $file = Get-Item "dist/$env:INSTALLER"
+          $bytes = [IO.File]::ReadAllBytes($file.FullName)
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4).ToString('X4')
+          if ($machine -ne '8664') { throw "$env:INSTALLER targets PE machine $machine, expected 8664" }
+          $info = $file.VersionInfo
+          if ($info.ProductName -cne 'Metrolist' -or $info.ProductVersion -cne $env:APP_VERSION) {
+            throw "Unexpected product metadata: $($info.ProductName) $($info.ProductVersion)"
+          }
+          $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText((Join-Path $PWD "dist/$($env:INSTALLER).sha256"), "$hash  $($env:INSTALLER)`n")
+          "${env:INSTALLER}: $([math]::Round($file.Length / 1MB, 1)) MB" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Test manager, then install, repair and uninstall end to end
+        shell: pwsh
+        run: |
+          $env:METROLIST_MANAGER_E2E_BINARY = (Resolve-Path "dist/$env:INSTALLER").Path
+          $env:METROLIST_MANAGER_E2E_PAYLOAD = $env:PORTABLE_PAYLOAD
+          $env:METROLIST_MANAGER_E2E_VERSION = $env:APP_VERSION
+          # dotnet test reads global.json, which selects Microsoft.Testing.Platform, from the working directory.
+          Set-Location manager-source
+          dotnet test --project tests/MetrolistManager.Tests
+          if ($LASTEXITCODE -ne 0) { throw "dotnet test failed with exit code $LASTEXITCODE" }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: anticensor-windows-installer
+          path: |
+            dist/metrolist-installer-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.exe
+            dist/metrolist-installer-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.exe.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -581,7 +683,7 @@ jobs:
 
   publish:
     name: Publish fork release
-    needs: [sync, build, windows, android, ios, arch]
+    needs: [sync, build, windows, windows-manager, android, ios, arch]
     if: needs.sync.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -648,7 +750,7 @@ jobs:
             echo "- Fork commit: \`${BUILD_COMMIT}\`"
             echo "- Linux: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage\`"
             echo "- Arch Linux: \`metrolist-anticensor-bin-${APP_VERSION}-${PKGREL}-x86_64.pkg.tar.zst\`"
-            echo "- Windows: \`Metrolist-Anticensor-windows-x64-${APP_VERSION}-${PKGREL}.zip\`"
+            echo "- Windows: \`metrolist-installer-windows-x64-${APP_VERSION}-${PKGREL}.exe\` (per-user install, Start menu shortcut and uninstaller, in-app updates) or portable ZIP \`Metrolist-Anticensor-windows-x64-${APP_VERSION}-${PKGREL}.zip\`"
             echo "- Android: APK and SHA-256 checksum next to it"
             echo "- iOS: \`Metrolist-Anticensor-ios-${APP_VERSION}-${PKGREL}.ipa\` (ad-hoc signed with app-group entitlements; sideload or re-sign with AltStore, SideStore or Sideloadly before installation)"
             echo "- AltStore/SideStore source: https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json"
@@ -663,6 +765,7 @@ jobs:
           assets=(release-assets/*)
           test "${#assets[@]}" -gt 0 || { echo "No release assets were downloaded" >&2; exit 1; }
           test -f release-assets/metrolist-anticensor-altstore.json || { echo "AltStore source was not generated" >&2; exit 1; }
+          test -f "release-assets/metrolist-installer-windows-x64-${APP_VERSION}-${PKGREL}.exe" || { echo "Windows installer was not produced" >&2; exit 1; }
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
