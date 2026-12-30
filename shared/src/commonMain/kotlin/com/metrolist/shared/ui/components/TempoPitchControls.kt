@@ -99,7 +99,7 @@ import kotlin.math.ln
 import kotlin.math.roundToInt
 
 private const val SLOWED_REVERB_SPEED = 0.85f
-private const val CHOPPED_SCREWED_SPEED = 0.70f
+private const val CHOPPED_SCREWED_SPEED = 0.78f
 private const val REVERB_WET_MAX_PERCENT = 60f
 private const val DARKNESS_MAX_HZ = 16000f
 private const val DARKNESS_MIN_HZ = 800f
@@ -113,15 +113,12 @@ private val slowedReverbEffects =
     )
 private val choppedScrewedEffects =
     PlaybackEffectConfig(
-        reverbWet = 0.14f,
+        reverbWet = 0.04f,
         reverbRoom = 0.6f,
-        lowpassHz = 2600f,
         chopEnabled = true,
-        chopIntervalMs = 3500,
-        chopSliceMs = 160,
-        chopRepeatCount = 2,
+        chopIntervalMs = 8000,
+        chopRepeatCount = 1,
         chopSmart = true,
-        makeupGainDb = 1f,
     )
 
 private fun darknessToLowpassHz(percent: Float): Float {

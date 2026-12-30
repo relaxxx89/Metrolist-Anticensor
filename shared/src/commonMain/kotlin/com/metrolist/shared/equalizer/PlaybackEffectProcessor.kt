@@ -63,6 +63,7 @@ class PlaybackEffectProcessor(
     private val reverb = Reverb(sampleRate, channelCount)
 
     private val hopFrames = (sampleRate.toLong() * SMART_HOP_MS / 1000L).toInt().coerceAtLeast(1)
+    private val beatChopGrid = BeatChopGrid(hopFrames, smartChopFadeFrames)
     private val hopHistorySize = ((sampleRate.toLong() + hopFrames - 1L) / hopFrames).toInt().coerceAtLeast(1)
     private val smartMinSliceFrames = (sampleRate.toLong() * SMART_MIN_SLICE_MS / 1000L).toInt().coerceAtLeast(1)
     private val smartMaxSliceFrames = (sampleRate.toLong() * SMART_MAX_SLICE_MS / 1000L).toInt().coerceAtLeast(1)
@@ -190,6 +191,7 @@ class PlaybackEffectProcessor(
                 previous.chopIntervalMs != normalized.chopIntervalMs ||
                 previous.chopSliceMs != normalized.chopSliceMs ||
                 previous.chopSmart != normalized.chopSmart ||
+                (normalized.chopSmart && previous.chopRepeatCount != normalized.chopRepeatCount) ||
                 (!previous.chopEnabled && normalized.chopEnabled)
         if (!chopEnabled) {
             chopRemaining = 0
@@ -226,16 +228,17 @@ class PlaybackEffectProcessor(
         slice: Int,
         endPos: Int = ringWritePos,
     ) {
+        val wrapped = (slice - endPos).coerceAtLeast(0)
         for (channel in 0 until channelCount) {
-            for (i in 0 until slice) {
-                var index = endPos - slice + i
-                if (index < 0) index += chopCapacity
-                chopSnapshot[channel][i] = chopRing[channel][index]
-            }
+            val ring = chopRing[channel]
+            val snapshot = chopSnapshot[channel]
+            if (wrapped > 0) ring.copyInto(snapshot, 0, chopCapacity - wrapped, chopCapacity)
+            ring.copyInto(snapshot, wrapped, endPos - slice + wrapped, endPos)
         }
     }
 
     private fun clearSmartState() {
+        beatChopGrid.reset()
         lowBandLp = 0f
         highBandLp = 0f
         hopSamples = 0
@@ -335,7 +338,9 @@ class PlaybackEffectProcessor(
                     0f
                 }
             val sliceFrames = chopActiveSliceFrames
-            val wrapHalf = (chopFade / 2).coerceAtLeast(1).coerceAtMost((sliceFrames / 2).coerceAtLeast(1))
+            // A single deck cut never wraps. Blending its tail into the attack would smear it.
+            val wrapHalf =
+                if (chopSmart && chopTotalFrames == sliceFrames) 0 else (chopFade / 2).coerceIn(1, (sliceFrames / 2).coerceAtLeast(1))
             val currentOffset: Int
             val otherOffset: Int
             val wrapWeight: Float
@@ -404,7 +409,7 @@ class PlaybackEffectProcessor(
                 chopPlayedFrames++
                 if (chopPlayedFrames >= chopActiveSliceFrames) chopPlayedFrames = 0
                 chopRemaining--
-                if (chopRemaining == 0) {
+                if (chopRemaining == 0 && !(chopSmart && chopRepeatCount == 1)) {
                     nextChopAt =
                         inputFramesProcessed +
                         if (chopSmart) smartChopSpacingFrames() else chopIntervalFrames
@@ -433,9 +438,7 @@ class PlaybackEffectProcessor(
         val lowMean = hopLowSum * invHop
         val highMean = hopHighSum * invHop
         val fullMean = hopFullSum * invHop
-        val lowDb = 10f * log10(lowMean + ENERGY_EPS)
         val highDb = 10f * log10(highMean + ENERGY_EPS)
-        val fullDb = 10f * log10(fullMean + ENERGY_EPS)
         hopLowSum = 0f
         hopHighSum = 0f
         hopFullSum = 0f
@@ -448,6 +451,18 @@ class PlaybackEffectProcessor(
         if (hopWritePos >= hopHistorySize) hopWritePos = 0
         if (hopFilled < hopHistorySize) hopFilled++
 
+        // One repeat is a deck double. Multi-repeat presets retain the onset-driven stutter
+        // pattern, including their half-beat fills and timer fallback.
+        if (chopRepeatCount == 1) {
+            val beat = beatChopGrid.advance(inputFramesProcessed, highDb, lowMean, chopIntervalFrames)
+            if (beat > 0 && chopRemaining == 0 && ringFilled >= beat && passesSliceGate(sliceRmsDb(beat))) {
+                captureChopSlice(beat)
+                startSmartChop(beat, plays = 1, sourceEndFrame = inputFramesProcessed)
+            }
+            return
+        }
+        val lowDb = 10f * log10(lowMean + ENERGY_EPS)
+        val fullDb = 10f * log10(fullMean + ENERGY_EPS)
         val flux =
             if (!hopPrimed) {
                 hopPrimed = true
@@ -547,6 +562,18 @@ class PlaybackEffectProcessor(
         // processSmartHop runs after the frame that completed the hop, so inputFramesProcessed is
         // already the index of the first substituted frame; the onset slice ends one hop earlier.
         val sourceEndFrame = inputFramesProcessed - if (fromOnset) hopFrames else 0
+        startSmartChop(slice, plays, sourceEndFrame)
+        if (fromOnset) smartOnsetChopCount++
+        pendingChop = false
+        chopSkipCount = 0
+        return true
+    }
+
+    private fun startSmartChop(
+        slice: Int,
+        plays: Int,
+        sourceEndFrame: Long,
+    ) {
         val event =
             ChopEvent(
                 triggerFrame = inputFramesProcessed,
@@ -560,11 +587,7 @@ class PlaybackEffectProcessor(
         chopTotalFrames = event.totalFrames
         chopRemaining = event.totalFrames
         chopEventIndex++
-        if (fromOnset) smartOnsetChopCount++
         emitChop(event)
-        pendingChop = false
-        chopSkipCount = 0
-        return true
     }
 
     /**
