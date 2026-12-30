@@ -1,0 +1,162 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    # Check for a new upstream Metrolist release every six hours.
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag to sync (defaults to the latest upstream release)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: MetrolistGroup/Metrolist
+
+jobs:
+  sync:
+    name: Prepare upstream sync branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Resolve authentication token
+        id: auth
+        shell: bash
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          DEFAULT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${SYNC_TOKEN:-}" ]]; then
+            echo "Using SYNC_TOKEN secret for checkout and pull requests."
+            echo "has_sync_token=true" >> "$GITHUB_OUTPUT"
+            echo "token=${SYNC_TOKEN}" >> "$GITHUB_OUTPUT"
+          else
+            echo "SYNC_TOKEN secret is not set; using GITHUB_TOKEN."
+            echo "has_sync_token=false" >> "$GITHUB_OUTPUT"
+            echo "token=${DEFAULT_TOKEN}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out fork main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.auth.outputs.token }}
+
+      - name: Merge upstream release into a sync branch
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.auth.outputs.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${REQUESTED_TAG:-}" ]]; then
+            upstream_tag="$REQUESTED_TAG"
+          else
+            upstream_tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq .tag_name)"
+          fi
+          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream release tag: ${upstream_tag}"
+            exit 1
+          fi
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream "refs/tags/${upstream_tag}:refs/tags/upstream-${upstream_tag}"
+          upstream_commit="$(git rev-parse "refs/tags/upstream-${upstream_tag}")"
+
+          if git merge-base --is-ancestor "$upstream_commit" HEAD; then
+            {
+              echo "## Upstream already synced"
+              echo ""
+              echo "Upstream release \`${upstream_tag}\` is already an ancestor of \`main\`. Nothing to do."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="chore/sync-upstream-${upstream_tag}"
+          echo "upstream_tag=${upstream_tag}" >> "$GITHUB_OUTPUT"
+          echo "branch=${branch}" >> "$GITHUB_OUTPUT"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch" origin/main
+
+          if ! git merge --no-edit -m "chore(sync): merge upstream ${upstream_tag}" "$upstream_commit"; then
+            conflict_list="$(git merge-tree --write-tree --name-only HEAD "$upstream_commit" 2>/dev/null | tail -n +2)" || true
+            git merge --abort || true
+
+            {
+              echo "## Upstream sync conflict for \`${upstream_tag}\`"
+              echo ""
+              echo "Merging upstream \`${upstream_tag}\` into \`main\` failed. \`main\` was not modified."
+              echo ""
+              if [[ -n "${conflict_list:-}" ]]; then
+                echo "Conflicted files:"
+                echo ""
+                while IFS= read -r file; do
+                  if [[ -n "$file" ]]; then
+                    echo "- \`${file}\`"
+                  fi
+                done <<< "$conflict_list"
+              else
+                echo "No conflicted paths were reported; inspect the failed merge step log."
+              fi
+              echo ""
+              echo "Follow the resolution playbook: [docs/upstream-sync.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/upstream-sync.md)"
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            echo "::error::Upstream ${upstream_tag} conflicts with main. Resolve it following docs/upstream-sync.md."
+            exit 1
+          fi
+
+          git push origin "$branch"
+
+      - name: Open pull request
+        if: steps.sync.outputs.branch != '' && steps.auth.outputs.has_sync_token == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.auth.outputs.token }}
+          UPSTREAM_TAG: ${{ steps.sync.outputs.upstream_tag }}
+          BRANCH: ${{ steps.sync.outputs.branch }}
+        run: |
+          set -euo pipefail
+          body="$(printf 'Sync upstream release %s into fork main.\n\nAI usage: No AI was used.' "${UPSTREAM_TAG}")"
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(sync): merge upstream ${UPSTREAM_TAG}" \
+            --body "$body"
+
+      - name: Report manual pull request steps
+        if: steps.sync.outputs.branch != '' && steps.auth.outputs.has_sync_token != 'true'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.sync.outputs.upstream_tag }}
+          BRANCH: ${{ steps.sync.outputs.branch }}
+        run: |
+          {
+            echo "## Sync branch pushed without a pull request"
+            echo ""
+            echo "Branch \`${BRANCH}\` contains upstream \`${UPSTREAM_TAG}\`, but \`SYNC_TOKEN\` is not configured, so the workflow did not open a pull request."
+            echo ""
+            echo "Open one manually:"
+            echo ""
+            echo "- [Create pull request](https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1)"
+            echo "- Or run: \`gh pr create --base main --head ${BRANCH} --title \"chore(sync): merge upstream ${UPSTREAM_TAG}\" --body \"AI usage: No AI was used.\"\`"
+            echo ""
+            echo "To enable automatic pull requests, configure a \`SYNC_TOKEN\` repository secret with a fine-grained PAT that has Contents and Pull requests write access. See [docs/upstream-sync.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/upstream-sync.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
