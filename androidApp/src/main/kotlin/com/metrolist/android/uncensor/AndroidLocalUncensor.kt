@@ -51,6 +51,9 @@ internal object AndroidLocalUncensor {
     private val started = AtomicBoolean(false)
 
     @Volatile private var appContext: Context? = null
+
+    @Volatile private var loudnessStore: UncensorLoudnessStore? = null
+    private val loudnessStoreLock = Any()
     private val rescanSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     data class Library(
@@ -296,30 +299,54 @@ internal object AndroidLocalUncensor {
         }
     }
 
+    private data class DocumentMeta(
+        val name: String?,
+        val size: Long?,
+        val mime: String?,
+        val modified: Long,
+    )
+
     private fun queryDocumentMeta(
         context: Context,
         uri: Uri,
-    ): Triple<String?, Long?, String?> {
+    ): DocumentMeta {
         var name: String? = null
         var size: Long? = null
         var mime: String? = null
+        var modified = 0L
         runCatching {
             context.contentResolver
                 .query(
                     uri,
-                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_MIME_TYPE),
+                    arrayOf(
+                        OpenableColumns.DISPLAY_NAME,
+                        OpenableColumns.SIZE,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    ),
                     null,
                     null,
                     null,
                 )?.use { cursor ->
+                    val nameCol = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val modifiedCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                     if (cursor.moveToFirst()) {
-                        name = cursor.getString(0)?.takeIf(String::isNotBlank)
-                        if (!cursor.isNull(1)) size = cursor.getLong(1)
-                        mime = cursor.getString(2)?.takeIf(String::isNotBlank)
+                        if (nameCol >= 0 && !cursor.isNull(nameCol)) name = cursor.getString(nameCol)?.takeIf(String::isNotBlank)
+                        if (sizeCol >= 0 && !cursor.isNull(sizeCol)) size = cursor.getLong(sizeCol)
+                        if (mimeCol >= 0 && !cursor.isNull(mimeCol)) mime = cursor.getString(mimeCol)?.takeIf(String::isNotBlank)
+                        if (modifiedCol >= 0 && !cursor.isNull(modifiedCol)) modified = cursor.getLong(modifiedCol)
                     }
                 }
         }
-        return Triple(name, size, mime)
+        if (uri.scheme == "file") {
+            val file = File(uri.path.orEmpty())
+            if (name == null) name = file.name.takeIf(String::isNotBlank)
+            if (size == null) size = file.length().takeIf { it > 0 }
+            if (modified == 0L) modified = file.lastModified().takeIf { it > 0 } ?: 0L
+        }
+        return DocumentMeta(name, size, mime, modified)
     }
 
     fun displayName(
@@ -329,7 +356,7 @@ internal object AndroidLocalUncensor {
         if (uriString.isBlank()) return ""
         if (!uriString.startsWith("content://")) return File(uriString).name
         val uri = uriString.toUri()
-        return queryDocumentMeta(context, uri).first ?: uri.lastPathSegment ?: uriString
+        return queryDocumentMeta(context, uri).name ?: uri.lastPathSegment ?: uriString
     }
 
     private fun isAudioUri(
@@ -337,7 +364,7 @@ internal object AndroidLocalUncensor {
         uri: Uri,
         name: String? = null,
     ): Boolean {
-        val resolvedName = name ?: queryDocumentMeta(context, uri).first ?: uri.lastPathSegment ?: return false
+        val resolvedName = name ?: queryDocumentMeta(context, uri).name ?: uri.lastPathSegment ?: return false
         val ext = resolvedName.substringAfterLast('.', "").lowercase()
         if (ext !in extensionSet) return false
         if (uri.scheme == "file") {
@@ -345,7 +372,7 @@ internal object AndroidLocalUncensor {
             return file.isFile && file.length() >= 1024 && file.canRead()
         }
         val meta = queryDocumentMeta(context, uri)
-        val size = meta.second
+        val size = meta.size
         if (size != null && size < 1024) return false
         return runCatching {
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { descriptor ->
@@ -455,7 +482,7 @@ internal object AndroidLocalUncensor {
         if (song.id in overrides) {
             val raw = overrides[song.id] ?: return null
             val uri = raw.toUri()
-            val name = queryDocumentMeta(context, uri).first ?: uri.lastPathSegment ?: return null
+            val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment ?: return null
             if (!isAudioUri(context, uri, name)) return null
             return Match(uri, name, null)
         }
@@ -502,6 +529,56 @@ internal object AndroidLocalUncensor {
         return runCatching { matchFor(context, song, rules())?.name }.getOrNull()
     }
 
+    private fun storeOrNull(): UncensorLoudnessStore? {
+        val context = appContext ?: return null
+        loudnessStore?.let { return it }
+        return synchronized(loudnessStoreLock) {
+            loudnessStore ?: UncensorLoudnessStore(File(context.filesDir, "uncensor-loudness.json"))
+                .also { loudnessStore = it }
+        }
+    }
+
+    /** Stores the live integrated loudness for a replacement resource on the calling thread. */
+    fun recordMeasuredLoudness(
+        resource: PlaybackResource,
+        lufs: Double,
+    ) {
+        val store = storeOrNull() ?: return
+        when (resource.profileId) {
+            PROFILE_ID -> {
+                val (stampSize, stampModified) = parseLocalLoudnessIdentity(resource.loudnessIdentity) ?: return
+                val context = appContext ?: return
+                val meta = queryDocumentMeta(context, resource.url.toUri())
+                val size = meta.size ?: return
+                val modified = meta.modified
+                if (modified <= 0L || size != stampSize || modified != stampModified) return
+                store.put("file:${resource.url}", size, modified, lufs)
+            }
+
+            SoundCloudUncensor.PROFILE_ID -> {
+                val trackId = parseSoundCloudLoudnessIdentity(resource.loudnessIdentity) ?: return
+                store.put("sc:$trackId", 0L, 0L, lufs)
+            }
+        }
+    }
+
+    private fun parseLocalLoudnessIdentity(identity: String?): Pair<Long, Long>? {
+        val raw = identity ?: return null
+        val separator = raw.indexOf(':')
+        if (separator <= 0) return null
+        val size = raw.substring(0, separator).toLongOrNull() ?: return null
+        val modified = raw.substring(separator + 1).toLongOrNull() ?: return null
+        return size to modified
+    }
+
+    private fun parseSoundCloudLoudnessIdentity(identity: String?): Long? =
+        identity
+            ?.takeIf { it.startsWith("track:") }
+            ?.removePrefix("track:")
+            ?.toLongOrNull()
+
+    internal fun streamLoudness(trackId: Long): Double? = storeOrNull()?.get("sc:$trackId", 0L, 0L)
+
     private fun localResource(
         context: Context,
         song: SongItem,
@@ -510,17 +587,22 @@ internal object AndroidLocalUncensor {
         val meta = queryDocumentMeta(context, match.uri)
         val mime =
             context.contentResolver.getType(match.uri)?.takeIf(String::isNotBlank)
-                ?: meta.third
+                ?: meta.mime
                 ?: mimeTypeFromName(match.name)
         val size =
-            meta.second
+            meta.size
                 ?: if (match.uri.scheme == "file") File(match.uri.path.orEmpty()).length().takeIf { it > 0 } else null
+        val loudness = storeOrNull()?.get("file:${match.uri}", size ?: 0L, meta.modified)
+        val loudnessIdentity =
+            if (size != null && meta.modified > 0L) "$size:${meta.modified}" else null
         return PlaybackResource(
             videoId = song.id,
             url = match.uri.toString(),
             headers = emptyMap(),
             loudnessDb = null,
             expiresAt = null,
+            perceptualLoudnessDb = loudness,
+            loudnessIdentity = loudnessIdentity,
             contentLengthBytes = size,
             mimeType = mime,
             durationSeconds = match.seconds ?: song.duration,

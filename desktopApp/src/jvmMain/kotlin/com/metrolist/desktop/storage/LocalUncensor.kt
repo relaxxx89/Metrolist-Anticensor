@@ -17,10 +17,14 @@ import com.metrolist.shared.playback.ffmpeg.measureLocalLoudnessDb
 import com.metrolist.shared.playback.ffmpeg.readLocalAudioTags
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
+import com.metrolist.shared.utils.XdgUtils
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -31,9 +35,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
+import java.net.URI
 import java.nio.file.ClosedWatchServiceException
 import java.nio.file.FileSystems
 import java.nio.file.FileVisitResult
@@ -56,6 +62,7 @@ internal object LocalUncensor {
     private const val MAX_LOUDNESS_ENTRIES = 128
     private const val MAX_PENDING_MEASUREMENTS = 16
     private const val MAX_MEASURED_SECONDS = 3L * 60 * 60
+    private const val MEASURE_AWAIT_MS = 2500L
     private val WATCH_DEBOUNCE = 2.seconds
     private val WATCH_FALLBACK = 30.seconds
     private val defaultFolder by lazy {
@@ -93,11 +100,20 @@ internal object LocalUncensor {
 
     private val loudnessLock = Any()
     private val loudnessCache = LinkedHashMap<String, LoudnessEntry>(16, 0.75f, true)
-    private val pendingLoudness = mutableSetOf<String>()
+    private val inFlightMeasurements = mutableMapOf<String, Deferred<Double?>>()
+    private val loudnessStore by lazy {
+        val stateDir = File(XdgUtils.getXdgStateHome(), "metrolist")
+        val _ = runCatching { stateDir.mkdirs() }
+        UncensorLoudnessStore(File(stateDir, "uncensor-loudness.json"))
+    }
+
+    private fun fileLoudnessKey(file: File): String = "file:${file.absolutePath}"
+
+    private fun streamLoudnessKey(trackId: Long): String = "sc:$trackId"
 
     // Measurements run in the application scope handed to start(), never an orphan scope.
     // The mutex (held across the suspending ffmpeg call) allows one active child process;
-    // pendingLoudness bounds queued work. A limitedParallelism(1) dispatcher would not:
+    // inFlightMeasurements bounds deduplicated work. A limitedParallelism(1) dispatcher would not:
     // the measurement suspends while its child runs, freeing the lane for the next file.
     private val measureMutex = Mutex()
 
@@ -329,6 +345,9 @@ internal object LocalUncensor {
     ) {
         val existing = getLoudnessEntry(file, stamp)
         val seconds = tags?.seconds ?: existing?.seconds
+        tags?.perceptualLoudnessDb?.let { lufs ->
+            loudnessStore.put(fileLoudnessKey(file), stamp.size, stamp.modified, lufs, authoritative = true)
+        }
         putLoudness(
             file.absolutePath,
             LoudnessEntry(
@@ -336,9 +355,9 @@ internal object LocalUncensor {
                 // A previously measured loudness wins over a tag-less re-read of the same file.
                 tags?.perceptualLoudnessDb ?: existing?.loudnessDb,
                 tags != null || existing?.hasTags == true,
-                // Files over the measurement cap are marked done so neither a
+                // Tagged loudness and files over the measurement cap are complete so neither a
                 // scan nor playback ever queues them for measurement.
-                existing?.measured == true || (seconds ?: 0L) > MAX_MEASURED_SECONDS,
+                existing?.measured == true || tags?.perceptualLoudnessDb != null || (seconds ?: 0L) > MAX_MEASURED_SECONDS,
                 seconds,
             ),
         )
@@ -532,102 +551,222 @@ internal object LocalUncensor {
         }
     }
 
+    private fun measurementKey(
+        file: File,
+        stamp: FileStamp,
+    ): String = "${fileLoudnessKey(file)}\n${stamp.size}:${stamp.modified}"
+
+    /**
+     * One shared measurement per file and stamp, so a foreground await and a background upgrade
+     * never run the same work twice. The job owns persisting and seeding its result; callers only
+     * read its return value.
+     */
+    private fun measurementJob(
+        file: File,
+        stamp: FileStamp,
+    ): Deferred<Double?>? {
+        val scope = loudnessScope ?: return null
+        val key = measurementKey(file, stamp)
+        var created: Deferred<Double?>? = null
+        val job =
+            synchronized(loudnessLock) {
+                inFlightMeasurements[key]
+                    ?: run {
+                        if (inFlightMeasurements.size >= MAX_PENDING_MEASUREMENTS) return null
+                        val createdJob = scope.async(Dispatchers.IO, CoroutineStart.LAZY) { measureAndPersistLoudness(file, stamp) }
+                        inFlightMeasurements[key] = createdJob
+                        createdJob.invokeOnCompletion {
+                            synchronized(loudnessLock) {
+                                if (inFlightMeasurements[key] === createdJob) inFlightMeasurements.remove(key)
+                            }
+                        }
+                        created = createdJob
+                        createdJob
+                    }
+            }
+        created?.start()
+        return job
+    }
+
+    private suspend fun measureAndPersistLoudness(
+        file: File,
+        stamp: FileStamp,
+    ): Double? {
+        var entry = getLoudnessEntry(file, stamp)
+        if (entry == null || !entry.hasTags) {
+            // Tag probing happens here, in the background, never on playback.
+            val tags =
+                try {
+                    readLocalAudioTags(file)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    null
+                }
+            if (tags != null) recordTags(file, stamp, tags)
+            entry = getLoudnessEntry(file, stamp)
+        }
+        if (entry?.measured == true) return entry.loudnessDb
+        if ((entry?.seconds ?: 0L) > MAX_MEASURED_SECONDS) return entry?.loudnessDb
+        val measuredDb =
+            try {
+                measureMutex.withLock {
+                    // One active ffmpeg child at a time, held across the suspension.
+                    measureLocalLoudnessDb(file)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Leave the entry unmeasured so a later play can retry the measurement.
+                null
+            }
+        if (measuredDb == null || stampOf(file) != stamp) return null
+        val current = getLoudnessEntry(file, stamp)
+        val storedLoudness = current?.loudnessDb?.takeIf { current.measured } ?: measuredDb
+        putLoudness(
+            file.absolutePath,
+            LoudnessEntry(
+                stamp,
+                storedLoudness,
+                current?.hasTags ?: false,
+                measured = true,
+                current?.seconds,
+            ),
+        )
+        loudnessStore.put(fileLoudnessKey(file), stamp.size, stamp.modified, storedLoudness, authoritative = true)
+        return storedLoudness
+    }
+
     private fun enqueueMeasurement(
         file: File,
         stamp: FileStamp,
     ) {
         if (!Settings.shared.audioNormalization) return
         val existing = getLoudnessEntry(file, stamp)
-        if (existing?.loudnessDb != null || existing?.measured == true) return
+        if (existing?.measured == true) return
         if ((existing?.seconds ?: 0L) > MAX_MEASURED_SECONDS) return
-        val key = file.absolutePath
-        synchronized(loudnessLock) {
-            if (key in pendingLoudness || pendingLoudness.size >= MAX_PENDING_MEASUREMENTS) return
-            pendingLoudness.add(key)
+        // The shared job persists and seeds its result when it finishes, even after a foreground timeout.
+        measurementJob(file, stamp)
+    }
+
+    private fun seedLoudness(
+        file: File,
+        stamp: FileStamp,
+        lufs: Double,
+        measured: Boolean,
+    ) {
+        val existing = getLoudnessEntry(file, stamp)
+        putLoudness(
+            file.absolutePath,
+            LoudnessEntry(
+                stamp,
+                lufs,
+                existing?.hasTags ?: false,
+                measured = measured,
+                existing?.seconds,
+            ),
+        )
+    }
+
+    /**
+     * Loudness for a replacement file. Authoritative persisted measurements and tag values seed the
+     * bounded cache immediately. A non-authoritative live estimate is used for this play and upgraded
+     * in the background. On a miss the play waits briefly for the shared measurement job; if that
+     * does not finish, the play proceeds unnormalized while the job finishes in the background.
+     */
+    private suspend fun loudnessFor(
+        file: File,
+        stamp: FileStamp,
+    ): Double? {
+        loudnessStore.getEntry(fileLoudnessKey(file), stamp.size, stamp.modified)?.let { stored ->
+            seedLoudness(file, stamp, stored.lufs, measured = stored.authoritative)
+            if (!stored.authoritative) enqueueMeasurement(file, stamp)
+            return stored.lufs
         }
-        val scope = loudnessScope
-        if (scope == null) {
-            synchronized(loudnessLock) { pendingLoudness.remove(key) }
-            return
+        val existing = getLoudnessEntry(file, stamp)
+        if (existing?.measured == true) return existing.loudnessDb
+        if ((existing?.seconds ?: 0L) > MAX_MEASURED_SECONDS) return existing?.loudnessDb
+        if (existing?.loudnessDb != null) {
+            enqueueMeasurement(file, stamp)
+            return existing.loudnessDb
         }
-        scope.launch(Dispatchers.IO) {
-            try {
-                var entry = getLoudnessEntry(file, stamp)
-                if (entry == null || !entry.hasTags) {
-                    // Tag probing happens here, in the background, never on playback.
-                    val tags =
-                        try {
-                            readLocalAudioTags(file)
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (_: Exception) {
-                            null
-                        }
-                    if (tags != null) recordTags(file, stamp, tags)
-                    entry = getLoudnessEntry(file, stamp)
-                    if (entry?.loudnessDb != null || entry?.measured == true) return@launch
-                }
-                if ((entry?.seconds ?: 0L) > MAX_MEASURED_SECONDS) return@launch
-                val measuredDb =
-                    measureMutex.withLock {
-                        // One active ffmpeg child at a time, held across the suspension.
-                        measureLocalLoudnessDb(file)
+        if (Settings.shared.audioNormalization) {
+            val measured =
+                measurementJob(file, stamp)?.let { job ->
+                    try {
+                        withTimeoutOrNull(MEASURE_AWAIT_MS) { job.await() }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        // A failed measurement falls through to the enqueue-and-return-null path below.
+                        null
                     }
-                if (stampOf(file) == stamp) {
-                    val current = getLoudnessEntry(file, stamp)
-                    putLoudness(
-                        key,
-                        LoudnessEntry(
-                            stamp,
-                            current?.loudnessDb ?: measuredDb,
-                            current?.hasTags ?: false,
-                            measured = true,
-                            current?.seconds,
-                        ),
-                    )
                 }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                // Leave the entry unmeasured so a later play can retry the measurement.
-            } finally {
-                synchronized(loudnessLock) { pendingLoudness.remove(key) }
+            if (measured != null && stampOf(file) == stamp) return measured
+        }
+        enqueueMeasurement(file, stamp)
+        return null
+    }
+
+    private fun loudnessFile(url: String): File? =
+        runCatching {
+            if (url.startsWith("file:", ignoreCase = true)) {
+                val uri = URI(url)
+                if (!uri.scheme.equals("file", ignoreCase = true) || !uri.authority.isNullOrEmpty()) {
+                    null
+                } else {
+                    File(uri)
+                }
+            } else {
+                File(url)
+            }
+        }.getOrNull()?.takeIf { it.isAbsolute }
+
+    /** Persists a live-measured loudness for the replacement resources that lack metadata. */
+    fun recordMeasuredLoudness(
+        resource: PlaybackResource,
+        lufs: Double,
+    ) {
+        when (resource.profileId) {
+            PROFILE_ID -> {
+                val file = loudnessFile(resource.url) ?: return
+                val identity = resource.loudnessIdentity ?: return
+                val separator = identity.indexOf(':')
+                if (separator <= 0) return
+                val size = identity.substring(0, separator).toLongOrNull() ?: return
+                val modified = identity.substring(separator + 1).toLongOrNull() ?: return
+                val stamp = stampOf(file) ?: return
+                if (stamp.size != size || stamp.modified != modified) return
+                loudnessStore.put(fileLoudnessKey(file), stamp.size, stamp.modified, lufs)
+            }
+
+            SoundCloudUncensor.PROFILE_ID -> {
+                val identity = resource.loudnessIdentity ?: return
+                if (!identity.startsWith("track:")) return
+                val trackId = identity.removePrefix("track:").toLongOrNull() ?: return
+                loudnessStore.put(streamLoudnessKey(trackId), 0L, 0L, lufs)
             }
         }
     }
 
-    /**
-     * Loudness for a replacement file without blocking playback: tag values and completed
-     * measurements come from the bounded cache. On a miss (or an unmeasured hit) the current
-     * play proceeds unnormalized and tag reading plus measurement run in the background.
-     */
-    private suspend fun loudnessFor(file: File): Double? {
-        val stamp = stampOf(file) ?: return null
-        val existing = getLoudnessEntry(file, stamp)
-        if (existing == null ||
-            (
-                existing.loudnessDb == null &&
-                    !existing.measured &&
-                    (existing.seconds ?: 0L) <= MAX_MEASURED_SECONDS
-            )
-        ) {
-            enqueueMeasurement(file, stamp)
-        }
-        return existing?.loudnessDb
-    }
+    fun streamLoudness(trackId: Long): Double? = loudnessStore.get(streamLoudnessKey(trackId), 0L, 0L)
 
     private suspend fun localResource(
         song: SongItem,
         file: File,
-    ): PlaybackResource =
-        localPlaybackResource(
-            songId = song.id,
-            path = file.absolutePath,
-            song = song,
-            profileId = PROFILE_ID,
-            loudnessDb = null,
-            perceptualLoudnessDb = loudnessFor(file),
-        )
+    ): PlaybackResource {
+        val stamp = stampOf(file)
+        val resource =
+            localPlaybackResource(
+                songId = song.id,
+                path = file.absolutePath,
+                song = song,
+                profileId = PROFILE_ID,
+                loudnessDb = null,
+                perceptualLoudnessDb = stamp?.let { loudnessFor(file, it) },
+            )
+        return if (stamp != null) resource.copy(loudnessIdentity = "${stamp.size}:${stamp.modified}") else resource
+    }
 
     fun isReplacement(resource: PlaybackResource): Boolean =
         resource.profileId == PROFILE_ID || resource.profileId == SoundCloudUncensor.PROFILE_ID

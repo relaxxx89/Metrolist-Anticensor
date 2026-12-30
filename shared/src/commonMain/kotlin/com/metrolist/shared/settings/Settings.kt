@@ -200,7 +200,9 @@ import com.metrolist.shared.constants.PlaybackEffectChopEnabledKey
 import com.metrolist.shared.constants.PlaybackEffectChopIntervalMsKey
 import com.metrolist.shared.constants.PlaybackEffectChopRepeatCountKey
 import com.metrolist.shared.constants.PlaybackEffectChopSliceMsKey
+import com.metrolist.shared.constants.PlaybackEffectChopSmartKey
 import com.metrolist.shared.constants.PlaybackEffectLowpassHzKey
+import com.metrolist.shared.constants.PlaybackEffectMakeupGainDbKey
 import com.metrolist.shared.constants.PlaybackEffectReverbRoomKey
 import com.metrolist.shared.constants.PlaybackEffectReverbWetKey
 import com.metrolist.shared.constants.PlaybackPitchKey
@@ -515,6 +517,8 @@ class Settings(
     var playbackEffectChopIntervalMs by preference(PlaybackEffectChopIntervalMsKey, 4000)
     var playbackEffectChopSliceMs by preference(PlaybackEffectChopSliceMsKey, 120)
     var playbackEffectChopRepeatCount by preference(PlaybackEffectChopRepeatCountKey, 2)
+    var playbackEffectChopSmart by preference(PlaybackEffectChopSmartKey, false)
+    var playbackEffectMakeupGainDb by preference(PlaybackEffectMakeupGainDbKey, 0f)
 
     val playbackEffectConfig: PlaybackEffectConfig by derivedStateOf {
         normalizePlaybackEffectConfig(
@@ -526,6 +530,8 @@ class Settings(
                 chopIntervalMs = playbackEffectChopIntervalMs,
                 chopSliceMs = playbackEffectChopSliceMs,
                 chopRepeatCount = playbackEffectChopRepeatCount,
+                chopSmart = playbackEffectChopSmart,
+                makeupGainDb = playbackEffectMakeupGainDb,
             ),
         )
     }
@@ -539,6 +545,8 @@ class Settings(
             chopIntervalMs = config.chopIntervalMs.coerceIn(1000, 12000),
             chopSliceMs = config.chopSliceMs.coerceIn(40, 300),
             chopRepeatCount = config.chopRepeatCount.coerceIn(1, 4),
+            chopSmart = config.chopSmart,
+            makeupGainDb = config.makeupGainDb.coerceIn(-6f, 9f),
         )
 
     fun applyPlaybackEffectConfig(config: PlaybackEffectConfig) {
@@ -550,6 +558,8 @@ class Settings(
         playbackEffectChopIntervalMs = normalized.chopIntervalMs
         playbackEffectChopSliceMs = normalized.chopSliceMs
         playbackEffectChopRepeatCount = normalized.chopRepeatCount
+        playbackEffectChopSmart = normalized.chopSmart
+        playbackEffectMakeupGainDb = normalized.makeupGainDb
     }
 
     private var tempoPitchPresetsJson by preference(TempoPitchPresetsJsonKey, "[]")
@@ -576,6 +586,8 @@ class Settings(
                 chopIntervalMs = normalizedEffects.chopIntervalMs,
                 chopSliceMs = normalizedEffects.chopSliceMs,
                 chopRepeatCount = normalizedEffects.chopRepeatCount,
+                chopSmart = normalizedEffects.chopSmart,
+                makeupGainDb = normalizedEffects.makeupGainDb,
             )
         if (!preset.isValid) return
         tempoPitchPresetsJson = Json.encodeToString(tempoPitchPresets + preset)
@@ -623,7 +635,7 @@ class Settings(
         get() = isCanvasEnabled || enableAnimatedCovers
 
     var audioQuality by preference("AUTO")
-    var audioNormalization by preference(false)
+    var audioNormalization by preference(true)
     var loudnessLevel by preference(LoudnessLevelKey, LoudnessLevel.BALANCED)
     var volume by preference(0.7f)
 

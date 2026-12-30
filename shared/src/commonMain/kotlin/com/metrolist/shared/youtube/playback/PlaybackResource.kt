@@ -16,6 +16,8 @@ data class PlaybackResource(
     val loudnessDb: Double?,
     val expiresAt: Instant?,
     val perceptualLoudnessDb: Double? = null,
+    /** Opaque identity/stamp of the exact recording this resource carries, for validating persisted loudness measurements. Local files: "<size>:<modifiedMs>"; SoundCloud streams: "track:<trackId>"; null when unknown. */
+    val loudnessIdentity: String? = null,
     val contentLengthBytes: Long? = null,
     val itag: Int? = null,
     val mimeType: String? = null,

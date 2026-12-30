@@ -205,13 +205,16 @@ internal object SoundCloudUncensor {
             } ?: return null
         val resolved = cached.resolved
         val hls = isHls(resolved)
+        val durationSeconds = song.duration ?: resolved.track.durationMs?.div(1000)
+        val trackId = resolved.track.id
         return PlaybackResource(
             videoId = song.id,
             url = resolved.streamUrl,
             headers = mediaHeaders(),
             loudnessDb = null,
             expiresAt = Clock.System.now() + 4.minutes,
-            perceptualLoudnessDb = null,
+            perceptualLoudnessDb = trackId?.let { AndroidLocalUncensor.streamLoudness(it) },
+            loudnessIdentity = trackId?.let { "track:$it" },
             contentLengthBytes = cached.contentLengthBytes,
             mimeType =
                 if (hls) {
@@ -223,7 +226,7 @@ internal object SoundCloudUncensor {
                         ?.trim()
                         ?.takeIf(String::isNotBlank)
                 },
-            durationSeconds = song.duration ?: resolved.track.durationMs?.div(1000),
+            durationSeconds = durationSeconds,
             clientName = "soundcloud",
             profileId = PROFILE_ID,
             requireBoundedRange = !hls,

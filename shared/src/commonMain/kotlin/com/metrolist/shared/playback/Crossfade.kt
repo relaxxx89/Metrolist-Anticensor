@@ -146,6 +146,14 @@ fun playbackCrossfadeGains(progress: Float): Pair<Float, Float> {
     return cos(angle).coerceIn(0f, 1f) to sin(angle).coerceIn(0f, 1f.nextDown())
 }
 
+/** Measured LUFS from metadata: the perceptual estimate when present, otherwise the raw loudness shifted by the aggressive target. */
+fun measuredLoudnessLufs(
+    loudnessDb: Double?,
+    perceptualLoudnessDb: Double?,
+): Double? =
+    perceptualLoudnessDb?.takeIf { it.isFinite() }
+        ?: loudnessDb?.takeIf { it.isFinite() }?.let { it + LoudnessLevel.AGGRESSIVE.targetLufs }
+
 fun playbackNormalizationGain(
     loudnessDb: Double?,
     enabled: Boolean,
@@ -153,11 +161,9 @@ fun playbackNormalizationGain(
     perceptualLoudnessDb: Double? = null,
 ): Float {
     if (!enabled) return 1f
-    val measuredLufs =
-        perceptualLoudnessDb?.takeIf { it.isFinite() }
-            ?: loudnessDb?.takeIf { it.isFinite() }?.let { it + LoudnessLevel.AGGRESSIVE.targetLufs }
-            ?: return 1f
-    val gainMb = ((level.targetLufs - measuredLufs) * 100.0).toInt().coerceIn(-1500, 300)
+    val measuredLufs = measuredLoudnessLufs(loudnessDb, perceptualLoudnessDb) ?: return 1f
+    // Boost caps at +900 centi-dB (+9 dB); attenuation stays at -1500 centi-dB (-15 dB).
+    val gainMb = ((level.targetLufs - measuredLufs) * 100.0).toInt().coerceIn(-1500, 900)
     return 10.0.pow(gainMb / 2000.0).toFloat()
 }
 
@@ -179,3 +185,18 @@ fun PlaybackResource?.normalizationGain(): Float =
         level = Settings.shared.loudnessLevel,
         perceptualLoudnessDb = this?.perceptualLoudnessDb,
     )
+
+/**
+ * Gain from known loudness metadata, or null when normalization is enabled and the resource has no usable
+ * loudness yet. Callers can then fall back to [LiveLoudnessNormalizer] while metadata is missing.
+ */
+fun PlaybackResource?.knownNormalizationGain(): Float? {
+    if (!Settings.shared.audioNormalization) return 1f
+    if (measuredLoudnessLufs(this?.loudnessDb, this?.perceptualLoudnessDb) == null) return null
+    return playbackNormalizationGain(
+        loudnessDb = this?.loudnessDb,
+        enabled = true,
+        level = Settings.shared.loudnessLevel,
+        perceptualLoudnessDb = this?.perceptualLoudnessDb,
+    )
+}

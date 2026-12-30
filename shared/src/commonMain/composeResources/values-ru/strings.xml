@@ -2859,6 +2859,8 @@
     <string name="tempo_pitch_save_preset">Сохранить пресет</string>
     <string name="tempo_pitch_preset_name">Название пресета</string>
     <string name="tempo_pitch_delete_preset">Удалить пресет «%1$s»?</string>
+    <string name="playback_effect_smart_chop">Умные чопы</string>
+    <string name="playback_effect_smart_chop_hint">Выравнивает повторы по обнаруженным битам и атакам вместо фиксированного таймера.</string>
     <string name="back_again_to_exit">Нажмите «Назад» ещё раз, чтобы выйти</string>
     <string name="system_equalizer_unavailable">Системный эквалайзер недоступен. Запустите локальное воспроизведение и убедитесь, что на устройстве установлен эквалайзер.</string>
     <string name="download_filter_in_playlist">В плейлисте</string>

@@ -5860,6 +5860,10 @@
     <string name="playback_effect_darkness_value">%1$d%2$s</string>
     <string name="playback_effect_chopped_repeat">Chopped repeat</string>
     <string name="playback_effect_chopped_repeat_hint">Repeat short slices at intervals</string>
+    <!-- Translators: Label for beat-aware chopped repeats in the playback effects. -->
+    <string name="playback_effect_smart_chop">Smart chops</string>
+    <!-- Translators: Hint for beat-aware chopped repeats in the playback effects. -->
+    <string name="playback_effect_smart_chop_hint">Aligns repeats to detected beats and onsets instead of a fixed timer.</string>
     <!-- Translators: Label for the number of times a chopped slice repeats in the playback effects. -->
     <string name="playback_effect_chop_repeats">Chop repeats</string>
     <!-- Translators: Repeat count value for the playback effect chops. %1$d is the repeat count. -->

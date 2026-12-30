@@ -868,7 +868,11 @@ object PlayerState {
         MusicPlayer(
             playbackCacheCapture = SongCacheManager::capturePlayback,
             playbackCompleteStream = SongCacheManager::openCapturedPlayback,
-        )
+        ).also {
+            it.liveLoudnessMeasuredListener = { resource, lufs ->
+                LocalUncensor.recordMeasuredLoudness(resource, lufs)
+            }
+        }
     val queue = MusicQueue()
     internal val playbackConnected = MutableStateFlow(true)
     internal val desiredPlayback = MutableStateFlow(false)

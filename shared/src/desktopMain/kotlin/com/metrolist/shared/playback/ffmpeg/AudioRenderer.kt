@@ -8,6 +8,7 @@ import com.metrolist.shared.equalizer.MAX_AUDIO_BOOST_DB
 import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
 import com.metrolist.shared.equalizer.PlaybackEffectProcessor
+import com.metrolist.shared.playback.LiveLoudnessNormalizer
 import com.metrolist.shared.playback.automix.AUTOMIX_HANDOFF_TOLERANCE_MS
 import com.metrolist.shared.playback.automix.AutomixSplicer
 import com.metrolist.shared.playback.automix.AutomixTransition
@@ -93,6 +94,27 @@ class AudioRenderer internal constructor(
 
     @Volatile
     var normalizationGain = 1f
+
+    @Volatile
+    private var liveNormalizationEnabled = false
+
+    @Volatile
+    private var liveNormalizationSuspended = false
+
+    @Volatile
+    private var liveTargetLufs = -14f
+
+    // Replayed PCM was already fed to the live estimator when it was first written.
+    @Volatile
+    private var suppressLiveFeed = false
+
+    @Volatile
+    var onLiveLoudnessMeasured: ((Double) -> Unit)? = null
+
+    private val liveLock = Any()
+    private var liveNormalizer: LiveLoudnessNormalizer? = null
+    private var liveFramesSinceReport = 0L
+    private var liveSamples = ShortArray(0)
 
     @Volatile
     private var isPlaying = false
@@ -382,7 +404,7 @@ class AudioRenderer internal constructor(
                             }
                             // Scale only the span the line accepts now; waits and partial writes must not rescale the chunk.
                             val boost = normalizationGain
-                            val scaled = appliedVolume != 1f || volume != 1f || boost > 1f
+                            val scaled = appliedVolume != 1f || volume != 1f || boost > 1f || liveNormalizationEnabled
                             val outputData = if (scaled) applyVolume(data, offset, writableBytes, boost) else data
                             try {
                                 activeLine.write(outputData, if (scaled) 0 else offset, writableBytes)
@@ -428,7 +450,7 @@ class AudioRenderer internal constructor(
                         waitMs = (bufferedFrames * 500L / sampleRate).coerceIn(1L, 20L)
                     } else {
                         val boost = normalizationGain
-                        val scaled = appliedVolume != 1f || volume != 1f || boost > 1f
+                        val scaled = appliedVolume != 1f || volume != 1f || boost > 1f || liveNormalizationEnabled
                         val outputData = if (scaled) applyVolume(data, offset, writableBytes, boost) else data
                         writtenBytes =
                             try {
@@ -644,12 +666,60 @@ class AudioRenderer internal constructor(
         generation: Long,
         isCurrent: () -> Boolean,
     ): Int {
-        if (activeLine is PipeWireAudioSink) {
-            return synchronized(safeLock) {
+        // Replayed PCM was already fed to the estimator when it was first written; feeding it again would double count.
+        suppressLiveFeed = true
+        try {
+            if (activeLine is PipeWireAudioSink) {
+                return synchronized(safeLock) {
+                    if (closed || generation != outputGeneration || !isCurrent() || line !== activeLine || !activeLine.isOpen) return 0
+                    val chunk = replayOutputChunks.getOrNull(replayOutputChunkIndex) ?: return 0
+                    val chunkOffset = replayOutputChunkOffset
+                    val baseFrame = replayOutputFrame
+                    val availableBytes =
+                        try {
+                            activeLine.available()
+                        } catch (error: Exception) {
+                            if (!activeLine.isOpen) return 0
+                            throw error
+                        }
+                    val writableBytes =
+                        minOf(chunk.size - chunkOffset, availableBytes) / audioFormat.frameSize * audioFormat.frameSize
+                    if (writableBytes <= 0) return 0
+                    val boost = normalizationGain
+                    val scaled = appliedVolume != 1f || volume != 1f || boost > 1f || liveNormalizationEnabled
+                    val outputData = if (scaled) applyVolume(chunk, chunkOffset, writableBytes, boost, baseFrame) else chunk
+                    val writtenBytes =
+                        try {
+                            activeLine.write(outputData, if (scaled) 0 else chunkOffset, writableBytes)
+                        } catch (error: Exception) {
+                            if (!activeLine.isOpen) return 0
+                            throw error
+                        }
+                    if (writtenBytes > 0) {
+                        replayOutputFrame += writtenBytes / audioFormat.frameSize
+                        replayOutputChunkOffset += writtenBytes
+                        if (replayOutputChunkOffset >= chunk.size) {
+                            replayOutputChunkIndex++
+                            replayOutputChunkOffset = 0
+                        }
+                        discardPlayedOutputLocked(activeLine.longFramePosition)
+                        expectingOutput = replayOutputChunkIndex < replayOutputChunks.size || pendingOutputChunks.isNotEmpty()
+                        lastWriteAtNs = System.nanoTime()
+                        publishClockSnapshotLocked(positionClock.position(lastValidOutputFrame))
+                    }
+                    writtenBytes
+                }
+            }
+            val (chunk, chunkOffset, baseFrame) =
+                synchronized(safeLock) {
+                    if (closed || generation != outputGeneration || !isCurrent() || line !== activeLine) return 0
+                    val next = replayOutputChunks.getOrNull(replayOutputChunkIndex) ?: return 0
+                    Triple(next, replayOutputChunkOffset, replayOutputFrame)
+                }
+            var writtenBytes = 0
+            var hwFrame: Long? = null
+            synchronized(lineControlLock) {
                 if (closed || generation != outputGeneration || !isCurrent() || line !== activeLine || !activeLine.isOpen) return 0
-                val chunk = replayOutputChunks.getOrNull(replayOutputChunkIndex) ?: return 0
-                val chunkOffset = replayOutputChunkOffset
-                val baseFrame = replayOutputFrame
                 val availableBytes =
                     try {
                         activeLine.available()
@@ -660,80 +730,39 @@ class AudioRenderer internal constructor(
                 val writableBytes = minOf(chunk.size - chunkOffset, availableBytes) / audioFormat.frameSize * audioFormat.frameSize
                 if (writableBytes <= 0) return 0
                 val boost = normalizationGain
-                val scaled = appliedVolume != 1f || volume != 1f || boost > 1f
+                val scaled = appliedVolume != 1f || volume != 1f || boost > 1f || liveNormalizationEnabled
                 val outputData = if (scaled) applyVolume(chunk, chunkOffset, writableBytes, boost, baseFrame) else chunk
-                val writtenBytes =
+                writtenBytes =
                     try {
                         activeLine.write(outputData, if (scaled) 0 else chunkOffset, writableBytes)
                     } catch (error: Exception) {
                         if (!activeLine.isOpen) return 0
                         throw error
                     }
-                if (writtenBytes > 0) {
-                    replayOutputFrame += writtenBytes / audioFormat.frameSize
-                    replayOutputChunkOffset += writtenBytes
-                    if (replayOutputChunkOffset >= chunk.size) {
-                        replayOutputChunkIndex++
-                        replayOutputChunkOffset = 0
+                if (writtenBytes > 0 && activeLine.isOpen) {
+                    hwFrame = runCatching { activeLine.longFramePosition }.getOrNull()
+                }
+            }
+            if (writtenBytes > 0) {
+                synchronized(safeLock) {
+                    if (!closed && generation == outputGeneration && line === activeLine) {
+                        replayOutputFrame += writtenBytes / audioFormat.frameSize
+                        replayOutputChunkOffset += writtenBytes
+                        if (replayOutputChunkOffset >= chunk.size) {
+                            replayOutputChunkIndex++
+                            replayOutputChunkOffset = 0
+                        }
+                        discardPlayedOutputLocked(hwFrame)
+                        expectingOutput = replayOutputChunkIndex < replayOutputChunks.size || pendingOutputChunks.isNotEmpty()
+                        lastWriteAtNs = System.nanoTime()
+                        publishClockSnapshotLocked(positionClock.position(lastValidOutputFrame))
                     }
-                    discardPlayedOutputLocked(activeLine.longFramePosition)
-                    expectingOutput = replayOutputChunkIndex < replayOutputChunks.size || pendingOutputChunks.isNotEmpty()
-                    lastWriteAtNs = System.nanoTime()
-                    publishClockSnapshotLocked(positionClock.position(lastValidOutputFrame))
                 }
-                writtenBytes
             }
+            return writtenBytes
+        } finally {
+            suppressLiveFeed = false
         }
-        val (chunk, chunkOffset, baseFrame) =
-            synchronized(safeLock) {
-                if (closed || generation != outputGeneration || !isCurrent() || line !== activeLine) return 0
-                val next = replayOutputChunks.getOrNull(replayOutputChunkIndex) ?: return 0
-                Triple(next, replayOutputChunkOffset, replayOutputFrame)
-            }
-        var writtenBytes = 0
-        var hwFrame: Long? = null
-        synchronized(lineControlLock) {
-            if (closed || generation != outputGeneration || !isCurrent() || line !== activeLine || !activeLine.isOpen) return 0
-            val availableBytes =
-                try {
-                    activeLine.available()
-                } catch (error: Exception) {
-                    if (!activeLine.isOpen) return 0
-                    throw error
-                }
-            val writableBytes = minOf(chunk.size - chunkOffset, availableBytes) / audioFormat.frameSize * audioFormat.frameSize
-            if (writableBytes <= 0) return 0
-            val boost = normalizationGain
-            val scaled = appliedVolume != 1f || volume != 1f || boost > 1f
-            val outputData = if (scaled) applyVolume(chunk, chunkOffset, writableBytes, boost, baseFrame) else chunk
-            writtenBytes =
-                try {
-                    activeLine.write(outputData, if (scaled) 0 else chunkOffset, writableBytes)
-                } catch (error: Exception) {
-                    if (!activeLine.isOpen) return 0
-                    throw error
-                }
-            if (writtenBytes > 0 && activeLine.isOpen) {
-                hwFrame = runCatching { activeLine.longFramePosition }.getOrNull()
-            }
-        }
-        if (writtenBytes > 0) {
-            synchronized(safeLock) {
-                if (!closed && generation == outputGeneration && line === activeLine) {
-                    replayOutputFrame += writtenBytes / audioFormat.frameSize
-                    replayOutputChunkOffset += writtenBytes
-                    if (replayOutputChunkOffset >= chunk.size) {
-                        replayOutputChunkIndex++
-                        replayOutputChunkOffset = 0
-                    }
-                    discardPlayedOutputLocked(hwFrame)
-                    expectingOutput = replayOutputChunkIndex < replayOutputChunks.size || pendingOutputChunks.isNotEmpty()
-                    lastWriteAtNs = System.nanoTime()
-                    publishClockSnapshotLocked(positionClock.position(lastValidOutputFrame))
-                }
-            }
-        }
-        return writtenBytes
     }
 
     private fun updateOutputFrameLocked(hwFrame: Long?): Long {
@@ -906,6 +935,42 @@ class AudioRenderer internal constructor(
         return output
     }
 
+    // Feeds exactly the span handed to the output write. Sinks must accept the full span or advance the
+    // replay offset disjointly (PipeWire writes min(length, room), SourceDataLine blocks until written);
+    // re-feeding a partially written span would count the same samples twice.
+    private fun liveNormalizationBoost(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        feed: Boolean,
+    ): Float =
+        synchronized(liveLock) {
+            if (!liveNormalizationEnabled) return@synchronized 1f
+            val estimator = liveNormalizer ?: return@synchronized 1f
+            if (!feed) return@synchronized estimator.gain
+            val count = length / 2
+            if (count <= 0) return@synchronized estimator.gain
+            if (liveSamples.size < count) liveSamples = ShortArray(count)
+            var sampleIndex = 0
+            var byteIndex = offset
+            val end = offset + count * 2
+            while (byteIndex < end) {
+                liveSamples[sampleIndex++] =
+                    ((data[byteIndex].toInt() and 0xFF) or (data[byteIndex + 1].toInt() shl 8)).toShort()
+                byteIndex += 2
+            }
+            estimator.processPcm16(liveSamples, count)
+            liveFramesSinceReport += count / channelCount
+            val integrated = estimator.integratedLoudnessLufs
+            if (estimator.gatedSeconds >= 20.0 && integrated != null && liveFramesSinceReport >= 15L * sampleRate) {
+                liveFramesSinceReport = 0L
+                onLiveLoudnessMeasured?.let { listener ->
+                    val _ = runCatching { listener(integrated) }
+                }
+            }
+            estimator.gain
+        }
+
     private var volumeBuffer = ByteArray(0)
 
     /** Scales [length] bytes of [data] from [offset] into a reused buffer that starts at index 0. */
@@ -922,11 +987,16 @@ class AudioRenderer internal constructor(
         val result = volumeBuffer
         // The splice already includes the track gain. Keep only user volume and its ramp.
         val normalized = firstFrame in normalizedFrom..<normalizedUntil
-        val outputBoost = if (normalized) 1f else boost
+        val liveActive = liveNormalizationEnabled && !liveNormalizationSuspended && !normalized
+        val feedLive = liveActive && !suppressLiveFeed
+        val effectiveBoost = if (liveActive) liveNormalizationBoost(data, offset, length, feedLive) else 1f
+        // Live normalization carries its own gain in PCM, so the ramp only tracks user volume.
+        val trackBoost = if (liveActive) 1f else boost
+        val outputBoost = if (normalized) 1f else trackBoost
         val requested = volume
-        val target = if (normalized && boost < 1f) requested / boost else requested
+        val target = if (normalized && trackBoost < 1f) requested / trackBoost else requested
         val frameSize = audioFormat.frameSize
-        var gain = if (normalized && boost < 1f) appliedVolume / boost else appliedVolume
+        var gain = if (normalized && trackBoost < 1f) appliedVolume / trackBoost else appliedVolume
         var firstSilentByte = 0
         var byteIdx = 0
         val len = length - 1
@@ -941,20 +1011,24 @@ class AudioRenderer internal constructor(
             val low = data[offset + byteIdx].toInt() and 0xFF
             val high = data[offset + byteIdx + 1].toInt()
             val sample = (high shl 8) or low
-            val scaled =
-                (
-                    normalizationBoostPcm16(
-                        sample.toShort(),
-                        outputBoost,
-                    ) * gain
-                ).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val boosted =
+                if (liveActive) {
+                    if (effectiveBoost > 1f) {
+                        normalizationBoostPcm16(sample.toShort(), effectiveBoost).toInt()
+                    } else {
+                        (sample * effectiveBoost).toInt()
+                    }
+                } else {
+                    normalizationBoostPcm16(sample.toShort(), outputBoost).toInt()
+                }
+            val scaled = (boosted * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
             result[byteIdx] = (scaled and 0xFF).toByte()
             result[byteIdx + 1] = ((scaled shr 8) and 0xFF).toByte()
             byteIdx += 2
         }
         // The ramp can still produce audible frames after the target reaches zero.
         if (endingFade && gain == 0f) fadeEndFrame = minOf(fadeEndFrame, firstFrame + firstSilentByte / frameSize)
-        appliedVolume = if (normalized && boost < 1f) (if (gain == target) requested else gain * boost) else gain
+        appliedVolume = if (normalized && trackBoost < 1f) (if (gain == target) requested else gain * trackBoost) else gain
         return result
     }
 
@@ -1291,6 +1365,42 @@ class AudioRenderer internal constructor(
     }
 
     fun getVolume(): Float = this.volume
+
+    fun setLiveSuspended(suspended: Boolean) {
+        liveNormalizationSuspended = suspended
+    }
+
+    fun setLiveNormalization(
+        enabled: Boolean,
+        targetLufs: Float,
+    ) {
+        synchronized(liveLock) {
+            val wasEnabled = liveNormalizationEnabled
+            liveNormalizationEnabled = enabled
+            liveTargetLufs = targetLufs
+            if (!enabled) return
+            val estimator = liveNormalizer
+            if (wasEnabled && estimator != null) {
+                // Retargeting keeps the loudness already accumulated for this stream.
+                estimator.targetLufs = targetLufs
+                return
+            }
+            if (estimator == null) {
+                liveNormalizer = LiveLoudnessNormalizer(sampleRate, channelCount, targetLufs)
+            } else {
+                estimator.targetLufs = targetLufs
+                estimator.reset()
+            }
+            liveFramesSinceReport = 0L
+        }
+    }
+
+    fun resetLiveEstimator() {
+        synchronized(liveLock) {
+            liveNormalizer?.reset()
+            liveFramesSinceReport = 0L
+        }
+    }
 
     /** Audio already accepted by the output but not yet played, which still carries the gain it was written with. */
     fun queuedOutputMs(): Long {

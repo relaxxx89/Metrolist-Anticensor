@@ -5,6 +5,7 @@ import com.metrolist.innertubex.sabr.ExperimentalSabrApi
 import com.metrolist.innertubex.sabr.findSabrProtocolException
 import com.metrolist.shared.deviceconnect.DcLocalPlaybackState
 import com.metrolist.shared.deviceconnect.DeviceConnectControllerClock
+import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.model.MUSIC_VIDEO_TYPE_LIVE
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
@@ -115,6 +116,10 @@ class MusicPlayer(
     @Volatile
     var directStreamRenewal: (suspend (PlaybackResource, SongItem, PlaybackRecoveryAction, () -> Unit) -> PlaybackResource?)? = null
 
+    /** Receives integrated loudness measured by [AudioRenderer] live normalization while metadata is missing. */
+    @Volatile
+    var liveLoudnessMeasuredListener: ((PlaybackResource, Double) -> Unit)? = null
+
     // Keep renewed resources for recovery and promotion of prepared players. Guarded by playerLock.
     private val renewedResources = WeakHashMap<AudioPlayer, PlaybackResource>()
 
@@ -178,6 +183,11 @@ class MusicPlayer(
     private var automixToken: PlaybackPreloadToken? = null
     private var automixGains: Pair<Float, Float>? = null
     private var nextPlayer: AudioPlayer? = null
+
+    // Each AudioPlayer keeps one live loudness estimator across slot moves; reset it only when its recording changes.
+    // Keyed by (videoId, loudnessIdentity), not resource instance: direct stream renewal and recovery re-wrap the
+    // same recording in a new PlaybackResource and must not reset the estimator.
+    private val livePlayerResources = WeakHashMap<AudioPlayer, Pair<String, String?>?>()
 
     // The previous main player while it fades out under the promoted incoming track.
     private class FadingOutPlayer(
@@ -1009,7 +1019,7 @@ class MusicPlayer(
         val candidate =
             createAudioPlayer().also {
                 it.setVolume(0f)
-                it.setNormalizationGain(preparedResource.normalizationGain())
+                it.setNormalizationGain(preparedResource.metadataGainOrUnity())
                 it.videoEnabled = videoEnabled
                 it.videoFrameListener = audioPlayer.videoFrameListener
             }
@@ -1608,8 +1618,10 @@ class MusicPlayer(
     val outputVolume: Float
         get() =
             synchronized(playerLock) {
-                outputGain(automixGains?.first ?: _currentPlaybackResource.value.normalizationGain(), transitionGain)
+                outputGain(automixGains?.first ?: _currentPlaybackResource.value.metadataGainOrUnity(), transitionGain)
             }
+
+    private fun PlaybackResource?.metadataGainOrUnity(): Float = knownNormalizationGain() ?: 1f
 
     private fun outputGain(
         normalization: Float,
@@ -1622,9 +1634,59 @@ class MusicPlayer(
             normalization.coerceAtMost(1f),
         )
 
+    private fun applyLiveNormalization(
+        player: AudioPlayer,
+        resource: PlaybackResource?,
+        knownGain: Float?,
+    ) {
+        val targetLufs = Settings.shared.loudnessLevel.targetLufs
+        if (resource == null || knownGain != null) {
+            player.setLiveNormalization(false, targetLufs)
+            return
+        }
+        player.setLiveNormalization(true, targetLufs) { lufs ->
+            // Live gain applies regardless; only a clean processing chain persists the estimate.
+            val persistable =
+                EqualizerProfiles.configuration.isIdentity &&
+                    !Settings.shared.playbackEffectConfig.isActive &&
+                    Settings.shared.audioBoostDb == 0f &&
+                    Settings.shared.playbackSpeed == 1f &&
+                    Settings.shared.playbackPitch == 1f
+            if (persistable) {
+                scope.launch(Dispatchers.IO) {
+                    liveLoudnessMeasuredListener?.invoke(resource, lufs)
+                }
+            }
+        }
+    }
+
+    private fun loudnessIdentityKey(resource: PlaybackResource?): Pair<String, String?>? =
+        resource?.let { it.videoId to it.loudnessIdentity }
+
+    private fun checkLiveIdentity(
+        player: AudioPlayer,
+        resource: PlaybackResource?,
+    ) {
+        val key = loudnessIdentityKey(resource)
+        synchronized(playerLock) {
+            if (player !in livePlayerResources || livePlayerResources[player] != key) {
+                livePlayerResources[player] = key
+                player.resetLiveNormalization()
+            }
+        }
+    }
+
     private fun applyPlaybackGains() {
-        var currentGain = _currentPlaybackResource.value.normalizationGain()
-        val nextGain = nextPlaybackResource?.normalizationGain() ?: 1f
+        val currentResource = _currentPlaybackResource.value
+        val nextResource = nextPlaybackResource
+        val fading = fadingOut
+        checkLiveIdentity(audioPlayer, currentResource)
+        nextPlayer?.let { checkLiveIdentity(it, nextResource) }
+        fading?.let { checkLiveIdentity(it.player, it.resource) }
+        val knownCurrent = currentResource.knownNormalizationGain()
+        var currentGain = knownCurrent ?: 1f
+        val knownNext = nextResource.knownNormalizationGain()
+        val nextGain = knownNext ?: 1f
         automixGains?.let { (outgoing, incoming) ->
             // The splice contains this ratio. Hold the outgoing gain until replacement or handoff if it changed.
             if (nextGain / currentGain != incoming / outgoing) {
@@ -1635,11 +1697,20 @@ class MusicPlayer(
         }
         audioPlayer.setNormalizationGain(currentGain)
         nextPlayer?.setNormalizationGain(nextGain)
+        applyLiveNormalization(audioPlayer, currentResource, knownCurrent)
+        nextPlayer?.let { applyLiveNormalization(it, nextResource, knownNext) }
+        // Live measurement is suspended during an automix splice so its gain cannot compound the fixed mix ratio.
+        val liveSuspended = automixGains != null
+        audioPlayer.setLiveSuspended(liveSuspended)
+        nextPlayer?.setLiveSuspended(liveSuspended)
+        fading?.player?.setLiveSuspended(liveSuspended)
         audioPlayer.setVolume(outputGain(currentGain, transitionGain))
         nextPlayer?.setVolume(outputGain(nextGain, nextTransitionGain))
-        fadingOut?.let { tail ->
-            val gain = tail.resource.normalizationGain()
+        fading?.let { tail ->
+            val knownTail = tail.resource.knownNormalizationGain()
+            val gain = knownTail ?: 1f
             tail.player.setNormalizationGain(gain)
+            applyLiveNormalization(tail.player, tail.resource, knownTail)
             tail.player.setVolume(outputGain(gain, tail.gain), endOfFade = tail.gain == 0f)
         }
     }
@@ -1947,8 +2018,8 @@ class MusicPlayer(
         incomingGain: Float,
     ): Boolean =
         synchronized(playerLock) {
-            val outgoing = _currentPlaybackResource.value.normalizationGain()
-            val incoming = nextPlaybackResource.normalizationGain()
+            val outgoing = _currentPlaybackResource.value.metadataGainOrUnity()
+            val incoming = nextPlaybackResource.metadataGainOrUnity()
             if (incoming / outgoing != incomingGain) return false
             // A splice armed late would jump into the middle of the mix.
             val armed =
@@ -1968,6 +2039,7 @@ class MusicPlayer(
             automixToken = null
             automixGains = null
             audioPlayer.disarmAutomix()
+            applyPlaybackGains()
         }
     }
 
@@ -2524,6 +2596,7 @@ class MusicPlayer(
             rendererFactory = rendererFactory,
             gaplessSuccessor = { ending ->
                 synchronized(playerLock) {
+                    val nextResource = nextPlaybackResource
                     nextPlayer
                         ?.takeIf {
                             nextContinuous && ending === audioPlayer && !isCrossfading && controllerClock == null &&
@@ -2533,6 +2606,9 @@ class MusicPlayer(
                             // Gain applies as PCM is queued, so the next song's first sample needs its full gain.
                             nextTransitionGain = 1f
                             applyPlaybackGains()
+                            // The adopted renderer is reconfigured for the successor in AudioPlayer.adoptOutput, after
+                            // finishStream has written the outgoing tail with this player's settings.
+                            livePlayerResources[ending] = loudnessIdentityKey(nextResource)
                         }
                 }
             },
