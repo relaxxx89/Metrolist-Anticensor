@@ -15,6 +15,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.TextureView
+import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,14 +32,15 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.StuckPlayerException
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
@@ -68,6 +70,7 @@ import com.metrolist.shared.equalizer.EqualizerProfiles
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.model.isPodcast
+import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.playback.MusicQueue
 import com.metrolist.shared.playback.MusicQueueSnapshot
 import com.metrolist.shared.playback.PlaybackFailure
@@ -4743,6 +4746,7 @@ internal fun buildStreamingMediaSource(
     return factory.createMediaSource(item)
 }
 
+@OptIn(UnstableApi::class)
 private fun buildDirectDataSourceFactory(
     context: Context,
     resource: PlaybackResource,
@@ -4789,7 +4793,7 @@ private fun buildDirectDataSourceFactory(
     return DefaultDataSource.Factory(
         context,
         StatusReportingHttpDataSourceFactory(
-            DefaultHttpDataSource.Factory().setDefaultRequestProperties(resource.headers),
+            OkHttpDataSource.Factory(sharedOkHttpClient).setDefaultRequestProperties(resource.headers),
             onResponseStatus,
         ),
     )

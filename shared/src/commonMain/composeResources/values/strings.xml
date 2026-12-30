@@ -6301,4 +6301,39 @@
     <string name="remote_api_revoke">Revoke</string>
     <!-- Translators: %1$s is the name of a client. -->
     <string name="remote_api_revoke_message">%1$s is disconnected and can no longer connect. This cannot be undone.</string>
+    <!-- Android uncensor settings, history, diagnostics, virtual list, rules transfer and session A/B actions. -->
+    <string name="uncensor_android_setup_title">Setup checklist</string>
+    <string name="uncensor_android_setup_folder_ok">Music folder: %1$s</string>
+    <string name="uncensor_android_setup_folder_missing">Choose a music folder</string>
+    <string name="uncensor_android_setup_catalog_ok">Catalog: %1$d entries</string>
+    <string name="uncensor_android_setup_catalog_missing">Catalog not loaded yet</string>
+    <string name="uncensor_android_setup_indexed_ok">Indexed recordings: %1$d</string>
+    <string name="uncensor_android_setup_indexed_missing">No recordings indexed yet</string>
+    <string name="uncensor_android_diag_title">Diagnostics</string>
+    <string name="uncensor_android_diag_catalog">Catalog entries: %1$d</string>
+    <string name="uncensor_android_diag_indexed">Indexed recordings: %1$d in %2$d titles</string>
+    <string name="uncensor_android_diag_coverage">Library catalog songs: %1$d · without local match: %2$d</string>
+    <string name="uncensor_android_diag_coverage_pending">Calculating library coverage…</string>
+    <string name="uncensor_android_diag_coverage_unavailable">Library coverage is unavailable.</string>
+    <string name="uncensor_android_virtual_title">Virtual censored list</string>
+    <string name="uncensor_android_virtual_count">Catalog songs in your library without a local match: %1$d</string>
+    <string name="uncensor_android_virtual_empty">No catalog songs in your library are missing a local match.</string>
+    <string name="uncensor_android_virtual_download_all">Download all from SoundCloud</string>
+    <string name="uncensor_android_virtual_progress">Downloading %1$d of %2$d: %3$s</string>
+    <string name="uncensor_android_virtual_done">Downloaded %1$d of %2$d songs.</string>
+    <string name="uncensor_android_history_title">Replacement history</string>
+    <string name="uncensor_android_history_empty">No replacements yet.</string>
+    <string name="uncensor_android_history_local">Local file</string>
+    <string name="uncensor_android_history_stream">SoundCloud stream</string>
+    <string name="uncensor_android_rules_export">Export rules as JSON</string>
+    <string name="uncensor_android_rules_import">Import rules from JSON</string>
+    <string name="uncensor_android_rules_exported">Rules exported.</string>
+    <string name="uncensor_android_rules_imported">Imported rules: %1$d</string>
+    <string name="uncensor_android_rules_export_error">Could not export rules.</string>
+    <string name="uncensor_android_rules_import_error">Could not import rules.</string>
+    <string name="uncensor_android_rules_filename">metrolist-uncensor-rules.json</string>
+    <string name="uncensor_android_play_original">Play original</string>
+    <string name="uncensor_android_play_uncensored">Play uncensored</string>
+    <string name="uncensor_android_session_only">This session only</string>
+    <string name="uncensor_android_next_play">Applies on the next play. Switching now is unavailable.</string>
 </resources>

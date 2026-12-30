@@ -524,7 +524,9 @@ internal class AndroidQueueTransitions(
         val preloadAudioQuality = Settings.shared.audioQuality
         val attemptUncensor =
             !wantNextVideo &&
-                AndroidLocalUncensor.shouldAttemptReplacement(sourceSong, PlaybackNetworkStateStore.current.connected)
+                withContext(Dispatchers.IO) {
+                    AndroidLocalUncensor.shouldAttemptReplacement(sourceSong, PlaybackNetworkStateStore.current.connected)
+                }
         val cachedAudio =
             if (!wantNextVideo && sourceSong.canSwitchToAudioTrack && !attemptUncensor) {
                 audioCacheManager.getCachedPlaybackResource(sourceSong)

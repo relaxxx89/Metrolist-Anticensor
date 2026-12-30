@@ -39,10 +39,10 @@ import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
-import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 internal object SoundCloudUncensor {
     const val PROFILE_ID = "soundcloud-uncensor"
@@ -55,7 +55,6 @@ internal object SoundCloudUncensor {
     private const val MIN_AUDIO_BYTES = 1024L
     private val sessionTtlMs = 6.hours.inWholeMilliseconds
     private val failureCooldownMs = 15.minutes.inWholeMilliseconds
-    private val resolveTtlMs = 4.minutes.inWholeMilliseconds
     private val downloadTimeout = 90.seconds
     private val streamTimeout = 20.seconds
     private val json = Json { ignoreUnknownKeys = true }
@@ -141,6 +140,12 @@ internal object SoundCloudUncensor {
         val bytes: ByteArray,
         val contentRange: String? = null,
         val contentLength: Long? = null,
+        val contentType: String? = null,
+    )
+
+    private data class DownloadChunk(
+        val bytes: Long,
+        val expectedBytes: Long?,
     )
 
     private data class CachedResolve(
@@ -212,7 +217,7 @@ internal object SoundCloudUncensor {
             url = resolved.streamUrl,
             headers = mediaHeaders(),
             loudnessDb = null,
-            expiresAt = Clock.System.now() + 4.minutes,
+            expiresAt = Instant.fromEpochMilliseconds(SoundCloudValidation.resolveExpiryEpochMs(cached.fetchedAtMs)),
             perceptualLoudnessDb = trackId?.let { AndroidLocalUncensor.streamLoudness(it) },
             loudnessIdentity = trackId?.let { "track:$it" },
             contentLengthBytes = cached.contentLengthBytes,
@@ -237,7 +242,9 @@ internal object SoundCloudUncensor {
         val key = "${song.id}\n${song.duration}"
         synchronized(locksLock) {
             val cached = resolveCache[key]
-            if (cached != null && System.currentTimeMillis() - cached.fetchedAtMs < resolveTtlMs) return cached
+            if (cached != null && SoundCloudValidation.isResolveCacheFresh(cached.fetchedAtMs, System.currentTimeMillis())) {
+                return cached
+            }
         }
         val resolved = resolve(song) ?: return null
         val contentLength =
@@ -336,18 +343,23 @@ internal object SoundCloudUncensor {
         outputDir: File,
     ): File? =
         withContext(Dispatchers.IO) {
-            val resolved = resolve(song) ?: return@withContext null
+            val cached = resolveCached(song) ?: return@withContext null
+            val resolved = cached.resolved
             outputDir.mkdirs()
             val stem = fileStem(song)
-            val extension = extensionFor(resolved)
             val source = File(outputDir, ".$stem.${System.nanoTime()}.part")
             try {
-                downloadMedia(resolved, source)
+                downloadMedia(resolved, source, cached.contentLengthBytes)
+                val extension = validateDownloadedFile(source, cached.contentLengthBytes)
                 val destination = File(outputDir, "$stem.$extension")
-                if (destination.exists()) destination.delete()
                 if (!source.renameTo(destination)) {
-                    source.copyTo(destination, overwrite = true)
-                    source.delete()
+                    if (destination.exists() && !destination.delete()) {
+                        throw IOException("Could not replace existing SoundCloud audio file")
+                    }
+                    if (!source.renameTo(destination)) {
+                        source.copyTo(destination, overwrite = true)
+                        if (!source.delete()) Timber.tag("SoundCloudUncensor").w("Could not remove temporary download %s", source.name)
+                    }
                 }
                 destination
             } finally {
@@ -355,22 +367,23 @@ internal object SoundCloudUncensor {
             }
         }
 
-    private fun extensionFor(resolved: ResolvedTrack): String {
-        val format = resolved.transcoding.format
-        val mime = format?.mime_type.orEmpty().lowercase()
-        val preset =
-            resolved.transcoding.preset
-                .orEmpty()
-                .lowercase()
-        return when {
-            mime.contains("mpeg") || preset.contains("mp3") -> "mp3"
-            mime.contains("flac") -> "flac"
-            mime.contains("ogg") || mime.contains("opus") -> "opus"
-            mime.contains("webm") -> "webm"
-            mime.contains("mp4") || mime.contains("aac") || mime.contains("m4a") -> "m4a"
-            mime.contains("mpegurl") -> "m4a"
-            else -> "mp3"
+    private fun validateDownloadedFile(
+        file: File,
+        expectedLength: Long?,
+    ): String {
+        val length = file.length()
+        if (!file.isFile || length < MIN_AUDIO_BYTES) throw IOException("SoundCloud returned too little audio")
+        if (length > MAX_AUDIO_BYTES) throw IOException("SoundCloud audio is too large")
+        if (expectedLength != null && length != expectedLength) {
+            throw IOException("SoundCloud audio length mismatch: expected $expectedLength, got $length")
         }
+        val header = ByteArray(16)
+        val read = runCatching { file.inputStream().use { it.read(header) } }.getOrDefault(-1)
+        if (read <= 0) throw IOException("SoundCloud returned empty audio")
+        val container =
+            SoundCloudValidation.sniffAudioContainer(header.copyOf(read))
+                ?: throw IOException("SoundCloud download is not MP3 or MP4 audio")
+        return container.extension
     }
 
     private suspend fun resolve(song: SongItem): ResolvedTrack? {
@@ -444,6 +457,7 @@ internal object SoundCloudUncensor {
         val result = execute(request, MAX_JSON_BYTES)
         if (result.code == 401 || result.code == 403) throw AuthException("SoundCloud search returned ${result.code}")
         if (result.code !in 200..299) throw IOException("SoundCloud search returned ${result.code}")
+        rejectHtmlResult(result, "SoundCloud search")
         return json.decodeFromString<ScSearchResponse>(result.bytes.decodeToString()).collection
     }
 
@@ -496,6 +510,7 @@ internal object SoundCloudUncensor {
         val result = execute(request, MAX_JSON_BYTES)
         if (result.code == 401 || result.code == 403) throw AuthException("SoundCloud transcoding returned ${result.code}")
         if (result.code !in 200..299) throw IOException("SoundCloud transcoding returned ${result.code}")
+        rejectHtmlResult(result, "SoundCloud transcoding")
         return json.decodeFromString<ScStreamResponse>(result.bytes.decodeToString()).url.trim()
     }
 
@@ -595,6 +610,7 @@ internal object SoundCloudUncensor {
     private suspend fun downloadMedia(
         resolved: ResolvedTrack,
         destination: File,
+        expectedLength: Long?,
     ) {
         destination.parentFile?.mkdirs()
         if (isHls(resolved)) {
@@ -603,6 +619,9 @@ internal object SoundCloudUncensor {
             downloadToFile(resolved.streamUrl, destination, append = false, totalBytes = longArrayOf(0))
         }
         if (!destination.isFile || destination.length() < MIN_AUDIO_BYTES) throw IOException("SoundCloud returned too little audio")
+        if (expectedLength != null && destination.length() != expectedLength) {
+            throw IOException("SoundCloud audio length mismatch: expected $expectedLength, got ${destination.length()}")
+        }
     }
 
     private fun isHls(resolved: ResolvedTrack): Boolean {
@@ -618,11 +637,14 @@ internal object SoundCloudUncensor {
         manifestUrl: String,
         destination: File,
     ) {
-        val first = fetchText(manifestUrl, mediaHeaders())
+        val first = fetchText(manifestUrl, mediaHeaders(), rejectHtml = true)
+        validateHlsPlaylist(first)
         val (effectiveUrl, manifest) =
             if (!first.contains("#EXTINF:") && first.contains("#EXT-X-STREAM-INF")) {
                 val variant = firstVariantUrl(first, manifestUrl) ?: manifestUrl
-                variant to if (variant == manifestUrl) first else fetchText(variant, mediaHeaders())
+                val child = if (variant == manifestUrl) first else fetchText(variant, mediaHeaders(), rejectHtml = true)
+                if (variant != manifestUrl) validateHlsPlaylist(child)
+                variant to child
             } else {
                 manifestUrl to first
             }
@@ -631,22 +653,41 @@ internal object SoundCloudUncensor {
         for (rawLine in manifest.lineSequence()) {
             val line = rawLine.trim()
             if (line.startsWith("#EXT-X-MAP:")) {
-                initUrl = extractUriAttribute(line) ?: initUrl
+                if (initUrl != null) throw IOException("SoundCloud HLS playlist has multiple init segments")
+                initUrl =
+                    extractUriAttribute(line)
+                        ?: throw IOException("SoundCloud HLS init segment has no URI")
             } else if (line.isNotEmpty() && !line.startsWith("#")) {
                 segments += resolveUrl(effectiveUrl, line)
             }
         }
         if (segments.isEmpty()) throw IOException("SoundCloud HLS playlist has no segments")
+        if (SoundCloudValidation.exceedsHlsSegmentLimit(segments.size)) {
+            throw IOException("SoundCloud HLS playlist has too many segments: ${segments.size}")
+        }
         val totalBytes = longArrayOf(0)
         var append = false
+        var expectedTotal: Long? = 0L
+
+        fun addExpected(chunk: DownloadChunk) {
+            val expected = chunk.expectedBytes
+            expectedTotal = if (expected != null) expectedTotal?.plus(expected) else null
+        }
         initUrl?.let { init ->
-            downloadToFile(resolveUrl(effectiveUrl, init), destination, append = false, totalBytes = totalBytes)
+            val chunk = downloadToFile(resolveUrl(effectiveUrl, init), destination, append = false, totalBytes = totalBytes)
+            addExpected(chunk)
             append = true
         }
-        for (segment in segments.asSequence().take(2_000)) {
+        for (segment in segments) {
             currentCoroutineContext().ensureActive()
-            downloadToFile(segment, destination, append = append, totalBytes = totalBytes)
+            val chunk = downloadToFile(segment, destination, append = append, totalBytes = totalBytes)
+            addExpected(chunk)
             append = true
+        }
+        expectedTotal?.let { expected ->
+            if (destination.length() != expected) {
+                throw IOException("SoundCloud HLS length mismatch: expected $expected, got ${destination.length()}")
+            }
         }
     }
 
@@ -684,16 +725,39 @@ internal object SoundCloudUncensor {
             "Referer" to "$SITE_URL/",
         )
 
+    private fun validateHlsPlaylist(manifest: String) {
+        if (!SoundCloudValidation.looksLikeHlsPlaylist(manifest)) {
+            throw IOException("SoundCloud HLS manifest does not start with #EXTM3U")
+        }
+        if (SoundCloudValidation.isEncryptedHlsPlaylist(manifest)) {
+            throw IOException("SoundCloud HLS playlist is encrypted")
+        }
+        if (SoundCloudValidation.hasHlsByteRanges(manifest)) {
+            throw IOException("SoundCloud HLS playlist uses byte ranges")
+        }
+    }
+
+    private fun rejectHtmlResult(
+        result: HttpResult,
+        source: String,
+    ) {
+        if (SoundCloudValidation.isHtmlContentType(result.contentType) ||
+            SoundCloudValidation.looksLikeHtml(result.bytes.decodeToString())
+        ) {
+            throw IOException("$source returned HTML")
+        }
+    }
+
     private suspend fun downloadToFile(
         url: String,
         destination: File,
         append: Boolean,
         totalBytes: LongArray,
-    ) {
-        val builder = Request.Builder().url(url)
-        mediaHeaders().forEach { (name, value) -> builder.header(name, value) }
-        val request = builder.build()
-        suspendCancellableCoroutine<Unit> { continuation ->
+    ): DownloadChunk =
+        suspendCancellableCoroutine { continuation ->
+            val builder = Request.Builder().url(url)
+            mediaHeaders().forEach { (name, value) -> builder.header(name, value) }
+            val request = builder.build()
             val call = sharedOkHttpClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
@@ -712,6 +776,16 @@ internal object SoundCloudUncensor {
                         response.use {
                             try {
                                 if (!response.isSuccessful) throw IOException("SoundCloud media returned ${response.code}")
+                                if (SoundCloudValidation.isHtmlContentType(response.header("Content-Type"))) {
+                                    throw IOException("SoundCloud media returned HTML")
+                                }
+                                val expectedLength =
+                                    response
+                                        .header("Content-Length")
+                                        ?.toLongOrNull()
+                                        ?.takeIf { it >= 0L }
+                                        ?.also { if (it > MAX_AUDIO_BYTES) throw IOException("SoundCloud audio is too large") }
+                                var written = 0L
                                 val body = response.body
                                 destination.parentFile?.mkdirs()
                                 body.byteStream().buffered().use { input ->
@@ -721,13 +795,17 @@ internal object SoundCloudUncensor {
                                             if (call.isCanceled()) throw IOException("SoundCloud download cancelled")
                                             val read = input.read(buffer)
                                             if (read < 0) break
+                                            written += read
                                             totalBytes[0] += read
                                             if (totalBytes[0] > MAX_AUDIO_BYTES) throw IOException("SoundCloud audio is too large")
                                             output.write(buffer, 0, read)
                                         }
                                     }
                                 }
-                                if (continuation.isActive) continuation.resume(Unit)
+                                if (expectedLength != null && written != expectedLength) {
+                                    throw IOException("SoundCloud media length mismatch: expected $expectedLength, got $written")
+                                }
+                                if (continuation.isActive) continuation.resume(DownloadChunk(written, expectedLength))
                             } catch (error: Throwable) {
                                 if (continuation.isActive) continuation.resumeWithException(error)
                             }
@@ -736,17 +814,21 @@ internal object SoundCloudUncensor {
                 },
             )
         }
-    }
 
     private suspend fun fetchText(
         url: String,
         headers: Map<String, String> = emptyMap(),
+        rejectHtml: Boolean = false,
     ): String {
         val builder = Request.Builder().url(url)
         headers.forEach { (name, value) -> builder.header(name, value) }
         val result = execute(builder.build(), MAX_JSON_BYTES)
         if (result.code !in 200..299) throw IOException("SoundCloud request returned ${result.code}")
-        return result.bytes.decodeToString()
+        val text = result.bytes.decodeToString()
+        if (rejectHtml && (SoundCloudValidation.isHtmlContentType(result.contentType) || SoundCloudValidation.looksLikeHtml(text))) {
+            throw IOException("SoundCloud returned HTML instead of a media playlist")
+        }
+        return text
     }
 
     private suspend fun execute(
@@ -776,7 +858,9 @@ internal object SoundCloudUncensor {
                                 val bytes = response.body.byteStream().readNBytes((maxBytes + 1).toInt())
                                 if (bytes.size > maxBytes) throw IOException("SoundCloud response is too large")
                                 if (continuation.isActive) {
-                                    continuation.resume(HttpResult(response.code, bytes, contentRange, contentLength))
+                                    continuation.resume(
+                                        HttpResult(response.code, bytes, contentRange, contentLength, response.header("Content-Type")),
+                                    )
                                 }
                             } catch (error: Throwable) {
                                 if (continuation.isActive) continuation.resumeWithException(error)
@@ -812,6 +896,7 @@ internal object SoundCloudUncensor {
                                         bytes = ByteArray(0),
                                         contentRange = response.header("Content-Range"),
                                         contentLength = response.header("Content-Length")?.toLongOrNull(),
+                                        contentType = response.header("Content-Type"),
                                     ),
                                 )
                             }

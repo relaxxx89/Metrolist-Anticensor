@@ -74,6 +74,8 @@ import com.metrolist.android.models.readPersistPlayerState
 import com.metrolist.android.models.restorePlayerState
 import com.metrolist.android.models.writePersistPlayerState
 import com.metrolist.android.uncensor.AndroidLocalUncensor
+import com.metrolist.android.uncensor.SoundCloudUncensor
+import com.metrolist.android.uncensor.UncensorReplacementHistory
 import com.metrolist.android.utils.isAndroidTv
 import com.metrolist.android.widget.EXTRA_WIDGET_COMMAND_TOKEN
 import com.metrolist.android.widget.MetrolistWidgetManager
@@ -1779,6 +1781,28 @@ class MusicService :
             player.fadingOutSongId.collect { if (it == null) scrobbleManager.finishFadingOutSession() }
         }
         serviceScope.launch {
+            var recordedInstance = 0L
+            combine(
+                player.playbackInstanceId,
+                player.currentPlaybackResource,
+                player.currentSong,
+            ) { instance, resource, song -> Triple(instance, resource, song) }
+                .collect { (instance, resource, song) ->
+                    if (instance <= 0L || resource == null || song == null || resource.videoId != song.id) return@collect
+                    val source =
+                        when (resource.profileId) {
+                            AndroidLocalUncensor.PROFILE_ID -> UncensorReplacementHistory.SOURCE_LOCAL
+                            SoundCloudUncensor.PROFILE_ID -> UncensorReplacementHistory.SOURCE_STREAM
+                            else -> return@collect
+                        }
+                    if (instance == recordedInstance) return@collect
+                    recordedInstance = instance
+                    withContext(Dispatchers.IO) {
+                        UncensorReplacementHistory.record(this@MusicService, song.title, source)
+                    }
+                }
+        }
+        serviceScope.launch {
             player.isPlaying.collectLatest { isPlaying ->
                 if (isPlaying) {
                     playingAtStop = null
@@ -2546,7 +2570,7 @@ class MusicService :
         }
         if (!PlaybackNetworkStateStore.current.connected && !request.song.isLocal &&
             !request.song.id.startsWith("local_") && audioCacheManager.getCachedPlaybackResource(request.song, touch = false) == null &&
-            !AndroidLocalUncensor.hasLocalMatch(this, request.song)
+            !withContext(Dispatchers.IO) { AndroidLocalUncensor.hasLocalMatch(this@MusicService, request.song) }
         ) {
             if (stagedShouldCommit != null) return false
             if (!player.wantsPlayback || followsRemoteQueue() || offlineQueueTarget(request) != null) {
@@ -2599,11 +2623,13 @@ class MusicService :
         suspend fun startOnce(): Boolean {
             val attemptUncensor =
                 !wantVideo && uncensorAllowed(wantVideo) &&
-                    AndroidLocalUncensor.shouldAttemptReplacement(
-                        this@MusicService,
-                        sourceSong,
-                        PlaybackNetworkStateStore.current.connected,
-                    )
+                    withContext(Dispatchers.IO) {
+                        AndroidLocalUncensor.shouldAttemptReplacement(
+                            this@MusicService,
+                            sourceSong,
+                            PlaybackNetworkStateStore.current.connected,
+                        )
+                    }
             val cachedAudio =
                 if (!wantVideo && sourceSong.canSwitchToAudioTrack && !attemptUncensor) {
                     audioCacheManager.getCachedPlaybackResource(sourceSong)
@@ -2927,7 +2953,7 @@ class MusicService :
             if (!PlaybackNetworkStateStore.current.connected) {
                 if (!playbackSong.isLocal && !playbackSong.id.startsWith("local_") &&
                     audioCacheManager.getCachedPlaybackResource(playbackSong, touch = false, readSpanProbe = true) == null &&
-                    !AndroidLocalUncensor.hasLocalMatch(this, playbackSong)
+                    !withContext(Dispatchers.IO) { AndroidLocalUncensor.hasLocalMatch(this@MusicService, playbackSong) }
                 ) {
                     skipUnavailableOfflineSong(sessionId, request)
                 } else {
@@ -3009,7 +3035,7 @@ class MusicService :
         val repeatAll = _repeatMode.value == Player.REPEAT_MODE_ALL
         val isPlayable: suspend (SongItem) -> Boolean = { song ->
             song.isLocal || song.id.startsWith("local_") || song.id in available ||
-                AndroidLocalUncensor.hasLocalMatch(this, song)
+                withContext(Dispatchers.IO) { AndroidLocalUncensor.hasLocalMatch(this@MusicService, song) }
         }
         // Previous keeps moving backwards; without an earlier playable track it returns forwards as before.
         if (request.backward) {
@@ -3854,6 +3880,10 @@ class MusicService :
                 )
             MixPreviewSource(file.path, gain)
         }
+    }
+
+    fun cancelNextTrackPreloadForUncensorChange() {
+        if (::transitions.isInitialized) transitions.cancelNextTrackPreload(reason = "the uncensor choice changed")
     }
 
     private fun uncensorAllowed(wantVideo: Boolean): Boolean =

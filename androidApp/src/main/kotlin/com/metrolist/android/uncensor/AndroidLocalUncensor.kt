@@ -54,6 +54,8 @@ internal object AndroidLocalUncensor {
 
     @Volatile private var loudnessStore: UncensorLoudnessStore? = null
     private val loudnessStoreLock = Any()
+    private val sessionExclusionLock = Any()
+    private val sessionExcludedSongIds = mutableSetOf<String>()
     private val rescanSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     data class Library(
@@ -114,6 +116,16 @@ internal object AndroidLocalUncensor {
     fun requestRescan() {
         rescanSignal.tryEmit(Unit)
     }
+
+    fun excludeForSession(songId: String) {
+        synchronized(sessionExclusionLock) { sessionExcludedSongIds += songId }
+    }
+
+    fun clearSessionExclusion(songId: String) {
+        synchronized(sessionExclusionLock) { sessionExcludedSongIds -= songId }
+    }
+
+    fun isExcludedForSession(songId: String): Boolean = synchronized(sessionExclusionLock) { songId in sessionExcludedSongIds }
 
     fun defaultMusicDirectory(context: Context): File =
         context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: File(context.filesDir, "Music")
@@ -452,16 +464,30 @@ internal object AndroidLocalUncensor {
         }
     }
 
+    private val rulesExportJson = Json { prettyPrint = true }
+
+    fun exportRulesJson(): String = rulesExportJson.encodeToString(rules())
+
+    fun importRulesJson(raw: String): Int {
+        val parsed = rulesExportJson.decodeFromString<Map<String, String?>>(raw.trim())
+        require(parsed.keys.none { it.isBlank() }) { "Rule song IDs must not be blank" }
+        require(parsed.values.none { it != null && it.isBlank() }) { "Rule paths must not be blank" }
+        updateRules { it + parsed }
+        return parsed.size
+    }
+
     fun setRule(
         context: Context,
         id: String,
         uri: Uri?,
     ) {
         if (uri != null) require(isAudioUri(context, uri))
+        clearSessionExclusion(id)
         updateRules { it + (id to uri?.toString()) }
     }
 
     fun reset(id: String) {
+        clearSessionExclusion(id)
         updateRules { it - id }
     }
 
@@ -500,7 +526,7 @@ internal object AndroidLocalUncensor {
         context: Context,
         song: SongItem,
     ): Boolean {
-        if (!Settings.shared.localUncensorEnabled || !supports(song)) return false
+        if (!Settings.shared.localUncensorEnabled || !supports(song) || isExcludedForSession(song.id)) return false
         return runCatching { matchFor(context, song, rules()) != null }.getOrDefault(false)
     }
 
@@ -509,7 +535,7 @@ internal object AndroidLocalUncensor {
         song: SongItem,
         allowStream: Boolean,
     ): Boolean {
-        if (!Settings.shared.localUncensorEnabled || !supports(song)) return false
+        if (!Settings.shared.localUncensorEnabled || !supports(song) || isExcludedForSession(song.id)) return false
         val overrides = rules()
         if (runCatching { matchFor(context, song, overrides) != null }.getOrDefault(false)) return true
         return allowStream && Settings.shared.localUncensorAutoStream &&
@@ -616,12 +642,41 @@ internal object AndroidLocalUncensor {
     fun isReplacement(resource: PlaybackResource?): Boolean =
         resource?.profileId == PROFILE_ID || resource?.profileId == SoundCloudUncensor.PROFILE_ID
 
+    internal data class LibraryCoverage(
+        val catalogSongCount: Int,
+        val matchedSongCount: Int,
+        val missingSongs: List<SongItem>,
+    ) {
+        val withoutLocalMatch: Int get() = catalogSongCount - matchedSongCount
+    }
+
+    fun coverage(
+        context: Context,
+        songs: List<SongItem>,
+    ): LibraryCoverage {
+        val overrides = rules()
+        var catalogSongs = 0
+        var matchedSongs = 0
+        val missing = mutableListOf<SongItem>()
+        for (song in songs.filter(::supports).distinctBy(SongItem::id)) {
+            if (!listed(song)) continue
+            catalogSongs++
+            val hasMatch = runCatching { matchFor(context, song, overrides) != null }.getOrDefault(false)
+            if (hasMatch) {
+                matchedSongs++
+            } else if (song.id !in overrides) {
+                missing += song
+            }
+        }
+        return LibraryCoverage(catalogSongs, matchedSongs, missing)
+    }
+
     suspend fun resource(
         context: Context,
         song: SongItem,
         allowStream: Boolean = true,
     ): PlaybackResource? {
-        if (!Settings.shared.localUncensorEnabled || !supports(song)) return null
+        if (!Settings.shared.localUncensorEnabled || !supports(song) || isExcludedForSession(song.id)) return null
         val overrides = rules()
         val match =
             try {

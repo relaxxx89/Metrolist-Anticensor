@@ -2040,6 +2040,37 @@ class PlayerConnection(
 
     fun playbackInstanceId(): Long? = musicService?.player?.currentPlaybackInstanceId?.takeIf { it > 0L }
 
+    /** Restarts the current queue entry at [positionMs] so uncensor gating runs again. */
+    fun restartCurrentSongAtPosition(positionMs: Long = currentPositionMs()): Boolean {
+        val service = musicService ?: return false
+        val player = service.player
+        val snapshot = player.queueSnapshot()
+        val index = snapshot.currentIndex
+        if (index !in snapshot.displayedItems.indices) return false
+        val remote = AndroidDeviceConnect.manager.remote
+        if (_castState.value.isConnected || remote.isActive || remote.isFollowing ||
+            AndroidListenTogetherManager.isGuestPlaybackLocked ||
+            AndroidListenTogetherManager.currentManager?.hasActiveOrPendingRoom == true
+        ) {
+            return false
+        }
+        if (_isVideoModeActive.value || _isVideoViewerVisible.value || Settings.shared.videoViewerVisible ||
+            _currentPlaybackResource.value?.hasVideo == true
+        ) {
+            return false
+        }
+        player.skipToQueueItem(
+            index = index,
+            positionMs = positionMs.coerceAtLeast(0L),
+            resumePlayback = player.wantsPlayback,
+        )
+        return true
+    }
+
+    fun invalidatePreloadedNextForUncensorChange() {
+        musicService?.cancelNextTrackPreloadForUncensorChange()
+    }
+
     suspend fun playQueueFromRemote(
         songs: List<SongItem>,
         startIndex: Int,

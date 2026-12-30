@@ -9,12 +9,19 @@ import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import com.metrolist.android.playback.PlayerConnection
 import com.metrolist.android.uncensor.AndroidLocalUncensor
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.uncensor_android_next_play
+import com.metrolist.shared.generated.resources.uncensor_android_play_original
+import com.metrolist.shared.generated.resources.uncensor_android_play_uncensored
+import com.metrolist.shared.generated.resources.uncensor_android_session_only
 import com.metrolist.shared.generated.resources.uncensor_menu_bind
 import com.metrolist.shared.generated.resources.uncensor_menu_error
 import com.metrolist.shared.generated.resources.uncensor_menu_exclude
@@ -28,6 +35,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
+import org.koin.compose.koinInject
+
+private data class UncensorMenuState(
+    val localName: String?,
+    val listed: Boolean,
+)
 
 @Composable
 internal fun rememberUncensorMenuActions(
@@ -40,15 +53,62 @@ internal fun rememberUncensorMenuActions(
     if (!enabled || !AndroidLocalUncensor.supports(song)) return emptyList()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val playerConnection: PlayerConnection = koinInject()
     val rules = remember(settings.localUncensorRules) { AndroidLocalUncensor.rules() }
     val hasRule = song.id in rules
     val excluded = hasRule && rules[song.id] == null
+    var sessionExcluded by remember(song.id) { mutableStateOf(AndroidLocalUncensor.isExcludedForSession(song.id)) }
     val library by AndroidLocalUncensor.library.collectAsState()
-    val resolvedName by
-        produceState<String?>(null, song.id, settings.localUncensorRules, library, settings.localUncensorCatalog) {
-            value = withContext(Dispatchers.IO) { AndroidLocalUncensor.localMatchName(context, song) }
+    val state by
+        produceState<UncensorMenuState?>(
+            null,
+            song.id,
+            settings.localUncensorRules,
+            library,
+            settings.localUncensorCatalog,
+            settings.localUncensorAutoStream,
+        ) {
+            value =
+                withContext(Dispatchers.IO) {
+                    UncensorMenuState(
+                        localName = AndroidLocalUncensor.localMatchName(context, song),
+                        listed = runCatching { AndroidLocalUncensor.listed(song) }.getOrDefault(false),
+                    )
+                }
         }
+    val menuState = state
+    val resolvedName = menuState?.localName
+    val replacementAvailable =
+        !excluded && menuState != null &&
+            (
+                menuState.localName != null ||
+                    (song.id !in rules && settings.localUncensorAutoStream && menuState.listed)
+            )
     val errorText = stringResource(Res.string.uncensor_menu_error)
+    val nextPlayText = stringResource(Res.string.uncensor_android_next_play)
+
+    fun applySessionChoice(playOriginal: Boolean) {
+        onDismiss()
+        if (playOriginal) {
+            AndroidLocalUncensor.excludeForSession(song.id)
+        } else {
+            AndroidLocalUncensor.clearSessionExclusion(song.id)
+        }
+        sessionExcluded = playOriginal
+        val resource = playerConnection.currentPlaybackResource.value
+        val current = playerConnection.currentSong.value?.id == song.id
+        val needsRestart =
+            current &&
+                if (playOriginal) {
+                    AndroidLocalUncensor.isReplacement(resource)
+                } else {
+                    !AndroidLocalUncensor.isReplacement(resource)
+                }
+        if (needsRestart && !playerConnection.restartCurrentSongAtPosition()) {
+            Toast.makeText(context, nextPlayText, Toast.LENGTH_SHORT).show()
+        }
+        playerConnection.invalidatePreloadedNextForUncensorChange()
+    }
 
     fun action(block: suspend () -> Unit): () -> Unit =
         {
@@ -71,6 +131,23 @@ internal fun rememberUncensorMenuActions(
                 onChooseFile()
             },
         ),
+        if (replacementAvailable && !sessionExcluded) {
+            PlayerMenuAction(
+                icon = MetrolistIcons.Outlined.MusicNote,
+                title = stringResource(Res.string.uncensor_android_play_original),
+                description = stringResource(Res.string.uncensor_android_session_only),
+                onClick = { applySessionChoice(playOriginal = true) },
+            )
+        } else if (replacementAvailable && sessionExcluded) {
+            PlayerMenuAction(
+                icon = MetrolistIcons.Outlined.PlayArrow,
+                title = stringResource(Res.string.uncensor_android_play_uncensored),
+                description = stringResource(Res.string.uncensor_android_session_only),
+                onClick = { applySessionChoice(playOriginal = false) },
+            )
+        } else {
+            null
+        },
         if (!excluded) {
             PlayerMenuAction(
                 icon = MetrolistIcons.Outlined.Block,
