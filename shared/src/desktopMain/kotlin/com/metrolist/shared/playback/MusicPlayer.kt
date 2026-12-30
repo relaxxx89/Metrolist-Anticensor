@@ -195,10 +195,18 @@ class MusicPlayer(
     private var automixGains: Pair<Float, Float>? = null
     private var nextPlayer: AudioPlayer? = null
 
+    private data class LiveLoudnessIdentity(
+        val videoId: String,
+        val loudnessIdentity: String?,
+        val url: String,
+        val contentLengthBytes: Long?,
+        val profileId: String,
+    )
+
     // Each AudioPlayer keeps one live loudness estimator across slot moves; reset it only when its recording changes.
-    // Keyed by (videoId, loudnessIdentity), not resource instance: direct stream renewal and recovery re-wrap the
-    // same recording in a new PlaybackResource and must not reset the estimator.
-    private val livePlayerResources = WeakHashMap<AudioPlayer, Pair<String, String?>?>()
+    // Keyed by the resource identity instead of the instance, so a re-wrapped recording keeps the estimator while
+    // different resources for the same videoId (for example missing loudnessIdentity with another URL) reset it.
+    private val livePlayerResources = WeakHashMap<AudioPlayer, LiveLoudnessIdentity?>()
 
     // The previous main player while it fades out under the promoted incoming track.
     private class FadingOutPlayer(
@@ -1658,7 +1666,7 @@ class MusicPlayer(
             return
         }
         player.setLiveNormalization(true, targetLufs) { lufs ->
-            // Live gain applies regardless; only a clean processing chain persists the estimate.
+            // Live gain applies regardless; estimates are provisional and only a clean processing chain persists them.
             val persistable =
                 EqualizerProfiles.configuration.isIdentity &&
                     !Settings.shared.playbackEffectConfig.isActive &&
@@ -1673,8 +1681,16 @@ class MusicPlayer(
         }
     }
 
-    private fun loudnessIdentityKey(resource: PlaybackResource?): Pair<String, String?>? =
-        resource?.let { it.videoId to it.loudnessIdentity }
+    private fun loudnessIdentityKey(resource: PlaybackResource?): LiveLoudnessIdentity? =
+        resource?.let {
+            LiveLoudnessIdentity(
+                videoId = it.videoId,
+                loudnessIdentity = it.loudnessIdentity,
+                url = it.url,
+                contentLengthBytes = it.contentLengthBytes,
+                profileId = it.profileId,
+            )
+        }
 
     private fun checkLiveIdentity(
         player: AudioPlayer,

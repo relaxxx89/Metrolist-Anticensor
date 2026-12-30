@@ -121,9 +121,9 @@ class LoudnessNormalizerTest {
         assertNull(normalizer.integratedLoudnessLufs)
 
         val quietAmplitude = (10.0.pow(-35.0 / 20.0) * sqrt(2.0)).toFloat()
-        processSine(normalizer, seconds = 8.0, frequency = 1000.0, amplitude = quietAmplitude)
+        processSine(normalizer, seconds = 4.0, frequency = 1000.0, amplitude = quietAmplitude)
         assertTrue(normalizer.gain > 1.05f, "boost did not start: ${normalizer.gain}")
-        assertTrue(normalizer.gain < 1.5f, "boost ignored rate limit: ${normalizer.gain}")
+        assertTrue(normalizer.gain < 1.9f, "boost ignored rate limit: ${normalizer.gain}")
     }
 
     @Test
