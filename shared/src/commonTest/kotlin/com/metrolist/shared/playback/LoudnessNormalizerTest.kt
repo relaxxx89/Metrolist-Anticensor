@@ -20,7 +20,7 @@ private const val CHANNELS = 2
 
 class LoudnessNormalizerTest {
     @Test
-    fun normalizationGainCapsBoostAtNineDb() {
+    fun normalizationGainCapsBoostAtSixDb() {
         val boosted =
             playbackNormalizationGain(
                 loudnessDb = null,
@@ -28,7 +28,7 @@ class LoudnessNormalizerTest {
                 level = LoudnessLevel.BALANCED,
                 perceptualLoudnessDb = -30.0,
             )
-        assertEquals(10.0.pow(9.0 / 20.0).toFloat(), boosted, 0.01f)
+        assertEquals(10.0.pow(6.0 / 20.0).toFloat(), boosted, 0.01f)
 
         val attenuated =
             playbackNormalizationGain(
@@ -59,7 +59,7 @@ class LoudnessNormalizerTest {
             assertNull(unknown.knownNormalizationGain())
 
             val measured = unknown.copy(perceptualLoudnessDb = -30.0)
-            assertEquals(10.0.pow(9.0 / 20.0).toFloat(), measured.knownNormalizationGain()!!, 0.01f)
+            assertEquals(10.0.pow(6.0 / 20.0).toFloat(), measured.knownNormalizationGain()!!, 0.01f)
 
             settings.audioNormalization = false
             assertEquals(1f, unknown.knownNormalizationGain())
@@ -67,7 +67,7 @@ class LoudnessNormalizerTest {
 
             settings.audioNormalization = true
             settings.loudnessLevel = LoudnessLevel.QUIET
-            assertEquals(10.0.pow(9.0 / 20.0).toFloat(), measured.knownNormalizationGain()!!, 0.01f)
+            assertEquals(10.0.pow(6.0 / 20.0).toFloat(), measured.knownNormalizationGain()!!, 0.01f)
         } finally {
             Settings.replaceSharedForTest(previous)
         }
@@ -124,6 +124,16 @@ class LoudnessNormalizerTest {
         processSine(normalizer, seconds = 8.0, frequency = 1000.0, amplitude = quietAmplitude)
         assertTrue(normalizer.gain > 1.05f, "boost did not start: ${normalizer.gain}")
         assertTrue(normalizer.gain < 1.5f, "boost ignored rate limit: ${normalizer.gain}")
+    }
+
+    @Test
+    fun liveNormalizerRespectsBoostCap() {
+        val normalizer = LiveLoudnessNormalizer(SAMPLE_RATE, CHANNELS, -14f)
+        val quietAmplitude = (10.0.pow(-35.0 / 20.0) * sqrt(2.0)).toFloat()
+        processSine(normalizer, seconds = 20.0, frequency = 1000.0, amplitude = quietAmplitude)
+        val cap = 10.0.pow(NORMALIZATION_MAX_BOOST_DB / 20.0).toFloat()
+        assertTrue(normalizer.gain > 1.9f, "boost did not approach cap: ${normalizer.gain}")
+        assertTrue(normalizer.gain <= cap + 1e-4f, "boost exceeded cap: ${normalizer.gain} > $cap")
     }
 
     @Test

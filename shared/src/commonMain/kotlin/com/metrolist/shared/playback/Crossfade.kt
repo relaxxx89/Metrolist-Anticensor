@@ -70,6 +70,9 @@ class PlaybackCrossfadeController<T> {
 
 const val PLAYBACK_CROSSFADE_SKIP_MS = 300L
 
+/** Upper bound for normalization boost in dB, shared by known and live loudness paths. */
+const val NORMALIZATION_MAX_BOOST_DB = 6.0
+
 /** Finishes an audible fade over [PLAYBACK_CROSSFADE_SKIP_MS] of playing time after the user skips to the incoming track; only time ticked while [progress] reports playing counts. */
 class PlaybackCrossfadeSkip(
     private val fromProgress: Float,
@@ -162,8 +165,11 @@ fun playbackNormalizationGain(
 ): Float {
     if (!enabled) return 1f
     val measuredLufs = measuredLoudnessLufs(loudnessDb, perceptualLoudnessDb) ?: return 1f
-    // Boost caps at +900 centi-dB (+9 dB); attenuation stays at -1500 centi-dB (-15 dB).
-    val gainMb = ((level.targetLufs - measuredLufs) * 100.0).toInt().coerceIn(-1500, 900)
+    // Boost caps at +600 centi-dB (+6 dB); attenuation stays at -1500 centi-dB (-15 dB).
+    val gainMb =
+        ((level.targetLufs - measuredLufs) * 100.0)
+            .toInt()
+            .coerceIn(-1500, (NORMALIZATION_MAX_BOOST_DB * 100.0).toInt())
     return 10.0.pow(gainMb / 2000.0).toFloat()
 }
 

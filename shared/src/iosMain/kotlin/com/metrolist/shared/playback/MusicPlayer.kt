@@ -421,6 +421,10 @@ class MusicPlayer internal constructor(
     private var audioTapInstalled = false
     private var audioTapAttempted = false
     private var audioTapGain = MutableStateFlow(1f)
+    private var audioTapLiveNormalization = MutableStateFlow(false)
+
+    // The crossfade bridge plays a pre-mixed file, so live normalization never applies to its tap.
+    private val disabledLiveNormalization = MutableStateFlow(false)
     private val activePitchAvailability = MutableStateFlow(MutableStateFlow(false))
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -442,6 +446,7 @@ class MusicPlayer internal constructor(
         var audioTapInstalled: Boolean = false,
         var audioTapAttempted: Boolean = false,
         val audioTapGain: MutableStateFlow<Float> = MutableStateFlow(1f),
+        val audioTapLiveNormalization: MutableStateFlow<Boolean> = MutableStateFlow(false),
         val pitchAvailability: MutableStateFlow<Boolean> = MutableStateFlow(canUseIosAudioProcessingTap(resource, resource.url)),
         var observations: List<IosKeyValueObservation> = emptyList(),
         var positionObserver: Any? = null,
@@ -521,6 +526,7 @@ class MusicPlayer internal constructor(
         val audioTapInstalled: Boolean,
         val audioTapAttempted: Boolean,
         val audioTapGain: MutableStateFlow<Float>,
+        val audioTapLiveNormalization: MutableStateFlow<Boolean>,
         val pitchAvailability: MutableStateFlow<Boolean>,
         val capture: IosPlaybackCapture?,
         val bridgeFile: String?,
@@ -574,6 +580,9 @@ class MusicPlayer internal constructor(
 
     private val _currentPlaybackResource = MutableStateFlow<PlaybackResource?>(null)
     val currentPlaybackResource: StateFlow<PlaybackResource?> = _currentPlaybackResource.asStateFlow()
+
+    /** Receives the live-measured LUFS of the current resource at most once per 15 s after 20 gated seconds. */
+    var onLiveLoudnessMeasured: ((PlaybackResource, Float) -> Unit)? = null
 
     private val transitionRequestsFlow = MutableSharedFlow<SongItem>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     internal val transitionRequests: SharedFlow<SongItem> = transitionRequestsFlow.asSharedFlow()
@@ -876,6 +885,7 @@ class MusicPlayer internal constructor(
     private fun needsAudioTap(resource: PlaybackResource?): Boolean {
         val gain = normalizationGain(resource)
         return (airPlayRoute && gain != 1f) ||
+            resource.knownNormalizationGain() == null ||
             needsIosAudioProcessingTap(
                 equalizerIdentity = EqualizerProfiles.configuration.isIdentity,
                 normalizationGain = gain,
@@ -1206,6 +1216,7 @@ class MusicPlayer internal constructor(
                             audioTapInstalled = audioTapInstalled,
                             audioTapAttempted = audioTapAttempted,
                             audioTapGain = audioTapGain,
+                            audioTapLiveNormalization = audioTapLiveNormalization,
                             pitchAvailability = activePitchAvailability.value,
                             capture = playbackCapture?.also { it.users++ },
                             bridgeFile = bridgeFile,
@@ -1283,6 +1294,8 @@ class MusicPlayer internal constructor(
         audioTapInstalled = reusablePrepared?.audioTapInstalled ?: false
         audioTapAttempted = reusablePrepared?.audioTapAttempted ?: shouldInstallTap
         audioTapGain = reusablePrepared?.audioTapGain ?: MutableStateFlow(1f)
+        audioTapLiveNormalization = reusablePrepared?.audioTapLiveNormalization ?: MutableStateFlow(false)
+        audioTapLiveNormalization.value = resource.knownNormalizationGain() == null
         activePitchAvailability.value = reusablePrepared?.pitchAvailability ?: MutableStateFlow(tapCapable)
         audioProcessingReady = reusablePrepared?.audioProcessingReady ?: !shouldInstallTap
         if (reusablePrepared == null && !audioProcessingReady) {
@@ -1291,8 +1304,10 @@ class MusicPlayer internal constructor(
                 asset,
                 playerItem,
                 audioTapGain,
+                audioTapLiveNormalization,
                 playbackPitch,
                 activePitchAvailability.value,
+                onLiveLoudnessMeasured = liveLoudnessReporter(resource),
             ) { installed ->
                 scope.launch(Dispatchers.Main.immediate) {
                     // currentItem may return a different Kotlin wrapper, so compare the native items.
@@ -1467,6 +1482,7 @@ class MusicPlayer internal constructor(
                         audioTapInstalled = prepared.audioTapInstalled
                         audioTapAttempted = prepared.audioTapAttempted
                         audioTapGain = prepared.audioTapGain
+                        audioTapLiveNormalization = prepared.audioTapLiveNormalization
                         activePitchAvailability.value = prepared.pitchAvailability
                         resourceReloadGeneration++
                         isResourceReloadSeekPending = false
@@ -1718,6 +1734,23 @@ class MusicPlayer internal constructor(
         applyPlaybackVolume()
     }
 
+    private fun liveLoudnessReporter(resource: PlaybackResource?): ((Double) -> Unit)? {
+        if (resource == null) return null
+        return { lufs ->
+            scope.launch {
+                if (!liveLoudnessReportable()) return@launch
+                onLiveLoudnessMeasured?.invoke(resource, lufs.toFloat())
+            }
+        }
+    }
+
+    private fun liveLoudnessReportable(): Boolean =
+        EqualizerProfiles.configuration.isIdentity &&
+            !Settings.shared.playbackEffectConfig.isActive &&
+            Settings.shared.audioBoostDb == 0f &&
+            _playbackSpeed.value == 1f &&
+            _playbackPitch.value == 1f
+
     private fun applyPlaybackVolume(positionMs: Long = nativePositionMs()) {
         val normalizationEnabled = Settings.shared.audioNormalization
         val level = Settings.shared.loudnessLevel
@@ -1727,6 +1760,8 @@ class MusicPlayer internal constructor(
             playbackNormalizationGain(resource?.loudnessDb, normalizationEnabled, level, resource?.perceptualLoudnessDb)
         val nextNormalizationGain =
             playbackNormalizationGain(nextResource?.loudnessDb, normalizationEnabled, level, nextResource?.perceptualLoudnessDb)
+        audioTapLiveNormalization.value = resource.knownNormalizationGain() == null
+        preparedPlayback?.audioTapLiveNormalization?.value = nextResource.knownNormalizationGain() == null
         // Keep AirPlay attenuation before the limiter on both sides of the handoff.
         val mixedGain = bridgeOverlap?.mixedGain
         audioTapGain.value = mixedGain ?: tapNormalizationGain(currentNormalizationGain)
@@ -1866,14 +1901,17 @@ class MusicPlayer internal constructor(
                 if (preparedPlayback === prepared && crossfadeReportingActiveFlow.value) sampleChanges.trySend(Unit)
             }
         sampleChanges.trySend(Unit)
+        prepared.audioTapLiveNormalization.value = resource.knownNormalizationGain() == null
         if (!prepared.audioProcessingReady) {
             installIosAudioProcessingTap(
                 scope,
                 asset,
                 item,
                 prepared.audioTapGain,
+                prepared.audioTapLiveNormalization,
                 playbackPitch,
                 prepared.pitchAvailability,
+                onLiveLoudnessMeasured = liveLoudnessReporter(resource),
             ) { installed ->
                 scope.launch(Dispatchers.Main.immediate) {
                     prepared.audioTapInstalled = installed
@@ -2350,6 +2388,7 @@ class MusicPlayer internal constructor(
                         asset,
                         created,
                         bridge.audioTapGain,
+                        disabledLiveNormalization,
                         playbackPitch,
                         bridge.pitchAvailability,
                     ) { installed ->
@@ -2651,6 +2690,7 @@ class MusicPlayer internal constructor(
         audioTapInstalled = bridge?.audioTapInstalled ?: prepared.audioTapInstalled
         audioTapAttempted = bridge?.audioTapAttempted ?: prepared.audioTapAttempted
         audioTapGain = bridge?.audioTapGain ?: prepared.audioTapGain
+        audioTapLiveNormalization = prepared.audioTapLiveNormalization
         activePitchAvailability.value = bridge?.pitchAvailability ?: prepared.pitchAvailability
         preparedPlayback = null
         crossfadeStartMs = null
@@ -3031,6 +3071,7 @@ class MusicPlayer internal constructor(
         audioTapInstalled = fallback.audioTapInstalled
         audioTapAttempted = fallback.audioTapAttempted
         audioTapGain = fallback.audioTapGain
+        audioTapLiveNormalization = fallback.audioTapLiveNormalization
         activePitchAvailability.value = fallback.pitchAvailability
         _currentPlaybackResource.value = fallback.resource
         metadataDurationSeconds = fallback.metadataDurationSeconds
