@@ -536,9 +536,15 @@ jobs:
           digest="$(sha256sum "release-assets/$image" | cut -d' ' -f1)"
           mkdir arch-build
           cp "release-assets/$image" "arch-build/metrolist-anticensor-bin-${APP_VERSION}-${PKGREL}.AppImage"
+          release_tag="v${APP_VERSION}-${PKGREL}"
           sed -e "s|@VERSION@|$APP_VERSION|g" -e "s|@PKGREL@|$PKGREL|g" \
               -e "s|@REPOSITORY@|$GITHUB_REPOSITORY|g" -e "s|@SHA256@|$digest|g" \
+              -e "s|@RELEASE_TAG@|$release_tag|g" \
               aur/anticensor/PKGBUILD.in > arch-build/PKGBUILD
+          if grep -nE '@[A-Z0-9_]+@' arch-build/PKGBUILD; then
+            echo "::error::Unresolved placeholder in rendered PKGBUILD" >&2
+            exit 1
+          fi
 
           docker run --rm \
             -v "$PWD/arch-build:/work" \
@@ -560,17 +566,6 @@ jobs:
           (cd dist && sha256sum "$package_name" > "$package_name.sha256")
           echo "path=dist/${package_name}" >> "$GITHUB_OUTPUT"
           echo "checksum=dist/${package_name}.sha256" >> "$GITHUB_OUTPUT"
-
-      - name: Upload tested recipe separately from release binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: aur-recipe
-          path: |
-            arch-build/PKGBUILD
-            arch-build/.SRCINFO
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Upload Arch package artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -649,56 +644,21 @@ jobs:
               --latest
           fi
 
-  aur:
-    name: Publish metrolist-anticensor-bin to AUR
-    needs: [sync, publish]
-    if: github.ref == 'refs/heads/main' && github.repository == 'relaxxx89/Metrolist-Anticensor' && needs.publish.result == 'success'
+  trigger-aur:
+    name: Trigger AUR publication
+    needs: [sync, build, arch]
+    if: github.ref == 'refs/heads/main' && github.repository == 'relaxxx89/Metrolist-Anticensor' && needs.sync.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: write
       contents: read
     steps:
-      - name: Download tested PKGBUILD and .SRCINFO
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: aur-recipe
-          path: recipe
-
-      - name: Verify published AppImage and push recipe
+      - name: Dispatch the AUR publish workflow
+        # Pushes made with GITHUB_TOKEN in the sync job do not trigger other
+        # workflows, but workflow_dispatch is exempt from that suppression.
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          APP_VERSION: ${{ needs.sync.outputs.version }}
-          PKGREL: ${{ needs.sync.outputs.pkgrel }}
-          RELEASE_TAG: ${{ needs.sync.outputs.tag }}
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
-            echo '::notice::AUR_SSH_PRIVATE_KEY not configured; skipping AUR publication.'
-            exit 0
-          fi
-          umask 077
-          keys="$(mktemp -d)"
-          trap 'rm -rf -- "$keys"' EXIT
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$keys/id"
-          unset AUR_SSH_PRIVATE_KEY
-          # Ed25519 host key verified against the fingerprint at https://aur.archlinux.org/.
-          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$keys/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $keys/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
-
-          image="Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage"
-          digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
-            | jq -er --arg file "$image" '.assets[] | select(.name == $file) | .digest')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          grep -Fxq $'\tsha256sums_x86_64 = '"${digest#sha256:}" recipe/.SRCINFO
-          grep -Fxq $'\tpkgver = '"$APP_VERSION" recipe/.SRCINFO
-          grep -Fxq $'\tpkgrel = '"$PKGREL" recipe/.SRCINFO
-          git clone ssh://aur@aur.archlinux.org/metrolist-anticensor-bin.git aur-repo
-          install -m644 recipe/PKGBUILD recipe/.SRCINFO aur-repo/
-          cd aur-repo
-          git add -- PKGBUILD .SRCINFO
-          if git diff --cached --quiet; then exit 0; fi
-          git -c user.name=relaxxx89 -c user.email=67318528+relaxxx89@users.noreply.github.com \
-            commit -m "Update metrolist-anticensor-bin to ${APP_VERSION}-${PKGREL}"
-          git push origin HEAD:master
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run aur-publish.yml --ref main
