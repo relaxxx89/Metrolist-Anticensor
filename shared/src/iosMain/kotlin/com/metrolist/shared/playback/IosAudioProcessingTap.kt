@@ -296,7 +296,8 @@ internal class IosAudioTapState(
         prevLiveGain = to
         framesSinceReport += (sampleCount / channelCount.coerceAtLeast(1)).toLong()
         val integrated = normalizer.integratedLoudnessLufs
-        if (normalizer.gatedSeconds >= REPORT_MIN_GATED_SECONDS && integrated != null &&
+        // Provisional report after 8 s of gated audio; the shared live-loudness constants owner will centralize this.
+        if (normalizer.gatedSeconds >= 8.0 && integrated != null &&
             framesSinceReport >= REPORT_INTERVAL_SECONDS * sampleRate
         ) {
             framesSinceReport = 0L
@@ -312,7 +313,6 @@ internal class IosAudioTapState(
     }
 
     private companion object {
-        const val REPORT_MIN_GATED_SECONDS = 20.0
         const val REPORT_INTERVAL_SECONDS = 15L
     }
 }

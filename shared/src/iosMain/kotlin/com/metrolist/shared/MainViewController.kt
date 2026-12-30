@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -96,6 +97,8 @@ import com.metrolist.shared.state.contentCountryCodes
 import com.metrolist.shared.storage.IosAudioDownloadManager
 import com.metrolist.shared.storage.ResizableImageDiskCache
 import com.metrolist.shared.ui.IosDisplayRegionsHost
+import com.metrolist.shared.ui.components.LocalDecorativeAnimationInterval
+import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import com.metrolist.shared.ui.crash.CrashLogsScreen
 import com.metrolist.shared.ui.crash.CrashScreen
 import com.metrolist.shared.ui.crash.CrashTheme
@@ -143,6 +146,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -174,11 +178,16 @@ import platform.Foundation.currentLocale
 import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.Foundation.localeIdentifier
 import platform.Foundation.preferredLanguages
+import platform.UIKit.UIApplication
+import platform.UIKit.UIApplicationDidBecomeActiveNotification
 import platform.UIKit.UIApplicationDidReceiveMemoryWarningNotification
+import platform.UIKit.UIApplicationState
+import platform.UIKit.UIApplicationWillResignActiveNotification
 import platform.UIKit.UIViewController
 import platform.darwin.NSObjectProtocol
 import kotlin.coroutines.resume
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
 private const val MAX_PLAYLIST_IMPORT_BYTES = 16L * 1024L * 1024L
@@ -195,9 +204,40 @@ fun MetrolistIOSApp() {
     IosDisplayRegionsHost {
         IosDensityProvider {
             // The app resolves strings before MobileApp installs its theme.
-            IosAppearanceProvider { MetrolistIOSContent() }
+            IosAppearanceProvider { IosVisualWorkProvider { MetrolistIOSContent() } }
         }
     }
+}
+
+@OptIn(ExperimentalForeignApi::class)
+@Composable
+private fun IosVisualWorkProvider(content: @Composable () -> Unit) {
+    val application = UIApplication.sharedApplication
+    val visualWorkActive =
+        remember(application) {
+            MutableStateFlow(application.applicationState == UIApplicationState.UIApplicationStateActive)
+        }
+    DisposableEffect(application) {
+        val center = NSNotificationCenter.defaultCenter
+        val activeObserver =
+            center.addObserverForName(UIApplicationDidBecomeActiveNotification, null, NSOperationQueue.mainQueue) {
+                visualWorkActive.value = true
+            }
+        val inactiveObserver =
+            center.addObserverForName(UIApplicationWillResignActiveNotification, null, NSOperationQueue.mainQueue) {
+                visualWorkActive.value = false
+            }
+        onDispose {
+            center.removeObserver(activeObserver)
+            center.removeObserver(inactiveObserver)
+        }
+    }
+    val active by visualWorkActive.collectAsState()
+    CompositionLocalProvider(
+        LocalVisualWorkActive provides visualWorkActive,
+        LocalDecorativeAnimationInterval provides if (active) 100.milliseconds else 200.milliseconds,
+        content = content,
+    )
 }
 
 @OptIn(ExperimentalForeignApi::class)
