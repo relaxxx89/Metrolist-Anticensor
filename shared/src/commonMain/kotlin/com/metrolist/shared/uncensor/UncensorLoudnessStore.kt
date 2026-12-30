@@ -8,7 +8,9 @@ import kotlinx.serialization.json.Json
  * Pure loudness cache for uncensored replacements whose files carry no loudness tags.
  * Callers own persistence: load a JSON text once, then write [serialize] after a [put] returns true.
  */
-class UncensorLoudnessStore {
+class UncensorLoudnessStore(
+    private val strictStampMatch: Boolean = false,
+) {
     @Serializable
     data class Entry(
         val key: String,
@@ -28,6 +30,7 @@ class UncensorLoudnessStore {
      * A stored `modified` of 0 means the provider did not expose a timestamp: the entry then
      * matches on [size] when the stored size is positive, and on any size when the stored size
      * is 0 (remote streams). Known stamps require both size and modification time to match.
+     * With [strictStampMatch], even a stored zero stamp matches only an exact zero stamp.
      */
     fun get(
         key: String,
@@ -83,6 +86,7 @@ class UncensorLoudnessStore {
         size: Long,
         modified: Long,
     ): Boolean {
+        if (strictStampMatch) return this.size == size && this.modified == modified
         if (this.modified == 0L) return this.size == 0L || this.size == size
         if (this.modified != modified) return false
         return this.size == 0L || this.size == size

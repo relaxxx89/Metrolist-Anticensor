@@ -2073,6 +2073,14 @@ fun MetrolistApp(
                                     playerBottomSheetState.collapseSoft()
                                     navigator.navigate(Screen.Integrations)
                                 },
+                                onBrowse = {
+                                    playerBottomSheetState.collapseSoft()
+                                    navigator.navigateToRoot(Screen.Home)
+                                },
+                                onSearch = {
+                                    playerBottomSheetState.collapseSoft()
+                                    navigator.navigateToRoot(Screen.Search)
+                                },
                             )
                         }
                     }

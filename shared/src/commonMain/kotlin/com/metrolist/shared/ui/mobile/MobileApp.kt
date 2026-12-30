@@ -2354,6 +2354,14 @@ fun MobileApp(
                                     showPlayer = false
                                     open(MobileRoute.Integrations)
                                 },
+                                onBrowse = {
+                                    showPlayer = false
+                                    selectTab(MobileRoute.Home)
+                                },
+                                onSearch = {
+                                    showPlayer = false
+                                    selectTab(MobileRoute.Search)
+                                },
                                 onNavigateToArtist = { artistId ->
                                     showPlayer = false
                                     open(

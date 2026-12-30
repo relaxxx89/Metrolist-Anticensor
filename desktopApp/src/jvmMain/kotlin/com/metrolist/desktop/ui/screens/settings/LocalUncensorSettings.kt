@@ -198,7 +198,7 @@ internal fun LocalUncensorSettings(
                 catalog,
                 settings.localUncensorRules,
                 settings.localUncensorFolder,
-                library.count,
+                library,
             ) {
                 value = withContext(Dispatchers.IO) { LocalUncensor.libraryReport() }
             }

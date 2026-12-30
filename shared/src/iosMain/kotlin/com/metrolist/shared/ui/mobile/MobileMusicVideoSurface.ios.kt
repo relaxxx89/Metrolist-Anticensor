@@ -27,8 +27,8 @@ import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.enter_fullscreen
 import com.metrolist.shared.playback.IosMusicVideoSurfacePlayer
 import com.metrolist.shared.playback.IosPlaybackController
-import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.images.AsyncImage
+import com.metrolist.shared.ui.components.isPurpleGradeActive
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import com.metrolist.shared.ui.playback.LocalPlaybackController
 import com.metrolist.shared.ui.player.LocalPlayerPositionActive
@@ -62,7 +62,7 @@ internal actual fun MobileMusicVideoSurface(
     val iosController = controller as? IosPlaybackController
     val surfaceVisible = LocalPlayerPositionActive.current
     val state by controller.presentationState.collectAsState(initial = controller.state.value)
-    val choppedScrewed = Settings.shared.playbackEffectConfig.isChoppedScrewed
+    val purpleGradeActive = isPurpleGradeActive()
     val resource = state.videoPlaybackResource
     val url = resource?.videoUrl?.takeIf { state.isVideoModeActive }
     if (url == null) {
@@ -102,7 +102,7 @@ internal actual fun MobileMusicVideoSurface(
         }
     }
     LaunchedEffect(video, fillContainer) { video.setFillContainer(fillContainer) }
-    LaunchedEffect(video, choppedScrewed) { video.setPurpleGrade(choppedScrewed) }
+    LaunchedEffect(video, purpleGradeActive) { video.setPurpleGrade(purpleGradeActive) }
     LaunchedEffect(
         video,
         state.isPlaying,

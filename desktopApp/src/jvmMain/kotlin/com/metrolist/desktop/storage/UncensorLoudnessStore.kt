@@ -55,7 +55,7 @@ internal class UncensorLoudnessStore(
     }
 
     private fun storeLocked(): SharedUncensorLoudnessStore =
-        store ?: SharedUncensorLoudnessStore().also { loaded ->
+        store ?: SharedUncensorLoudnessStore(strictStampMatch = true).also { loaded ->
             loaded.load(readTextLocked())
             store = loaded
         }

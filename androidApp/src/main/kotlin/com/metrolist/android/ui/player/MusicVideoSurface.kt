@@ -62,8 +62,8 @@ import com.metrolist.android.playback.LocalPlayerConnection
 import com.metrolist.android.playback.PlayerConnection
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.enter_fullscreen
-import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.images.AsyncImage
+import com.metrolist.shared.ui.components.isPurpleGradeActive
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import com.metrolist.shared.ui.player.LocalPlayerPositionActive
 import org.jetbrains.compose.resources.stringResource
@@ -231,7 +231,7 @@ fun MusicVideoSurface(
             playbackState != PlayerConnection.PlaybackState.ENDED && !castState.isConnected && LocalPlayerPositionActive.current
 
     val shape = RoundedCornerShape(cornerRadius)
-    val choppedScrewed = Settings.shared.playbackEffectConfig.isChoppedScrewed
+    val purpleGradeActive = isPurpleGradeActive()
 
     Box(
         modifier =
@@ -280,7 +280,7 @@ fun MusicVideoSurface(
                     view.invalidateOutline()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    view.applyChoppedScrewedGrade(choppedScrewed)
+                    view.applyChoppedScrewedGrade(purpleGradeActive)
                 }
                 val visiblePlayer = player.takeIf { lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
                 if (view.player !== visiblePlayer) {

@@ -17,8 +17,8 @@ import com.metrolist.shared.playback.VideoColorRange
 import com.metrolist.shared.playback.VideoColorSpace
 import com.metrolist.shared.playback.VideoFrame
 import com.metrolist.shared.playback.VideoPixelFormat
-import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.PurpleDuotoneFilter
+import com.metrolist.shared.ui.components.isPurpleGradeActive
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import org.jetbrains.skia.Bitmap
@@ -151,7 +151,7 @@ fun VideoRenderer(
     val purpleAmount by
         animateFloatAsState(
             targetValue =
-                if (adjustPurpleForChop && Settings.shared.playbackEffectConfig.isChoppedScrewed) {
+                if (adjustPurpleForChop && isPurpleGradeActive()) {
                     1f
                 } else {
                     0f

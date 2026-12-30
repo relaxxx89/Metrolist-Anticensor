@@ -76,6 +76,7 @@ import platform.Foundation.NSUserDomainMask
 import platform.Foundation.closeFile
 import platform.Foundation.create
 import platform.Foundation.dataWithContentsOfFile
+import platform.Foundation.fileHandleForReadingAtPath
 import platform.Foundation.fileHandleForWritingAtPath
 import platform.Foundation.timeIntervalSince1970
 import platform.Foundation.writeToFile
@@ -95,8 +96,7 @@ internal object IosLocalUncensor {
     private const val MIN_AUDIO_BYTES = 1024L
     private const val MAX_AUDIO_BYTES = 512L * 1024L * 1024L
     private const val MAX_HLS_PLAYLIST_BYTES = 1_000_000
-    private const val MAX_HLS_SEGMENTS = 2_000
-    private const val HLS_AUDIO_EXTENSION = "m4a"
+    private const val HLS_SNIFF_BYTES = 64
     private val scanInterval = 30.seconds
     private val json = Json { ignoreUnknownKeys = true }
     private val httpClient by lazy { createHttpClient() }
@@ -601,15 +601,10 @@ internal object IosLocalUncensor {
                     null
                 } ?: return@withContext false
             val isHls = resolved.isHls || resolved.mimeType.orEmpty().contains("mpegurl", ignoreCase = true)
-            val extension =
-                if (isHls) {
-                    HLS_AUDIO_EXTENSION
-                } else {
-                    soundCloudExtension(resolved.mimeType) ?: return@withContext false
-                }
+            val progressiveExtension = soundCloudExtension(resolved.mimeType)
+            if (!isHls && progressiveExtension == null) return@withContext false
             val stem = fileStem(song)
             val temporaryPath = "$folder/.$stem-${NSUUID().UUIDString}.part"
-            val destination = "$folder/$stem.$extension"
             val fileManager = NSFileManager.defaultManager
             try {
                 fileManager.removeItemAtPath(temporaryPath, error = null)
@@ -628,7 +623,15 @@ internal object IosLocalUncensor {
                         runCatching { file.closeFile() }
                     }
                 if (!ok) return@withContext false
-                check(fileSize(temporaryPath) > 0L) { "Audio download was empty" }
+                val size = fileSize(temporaryPath)
+                check(size in MIN_AUDIO_BYTES..MAX_AUDIO_BYTES) { "Audio download has an invalid size" }
+                val extension =
+                    if (isHls) {
+                        checkNotNull(sniffHlsAudioExtension(temporaryPath)) { "SoundCloud HLS container is not supported" }
+                    } else {
+                        checkNotNull(progressiveExtension)
+                    }
+                val destination = "$folder/$stem.$extension"
                 if (fileManager.fileExistsAtPath(destination)) {
                     fileManager.removeItemAtPath(destination, error = null)
                 }
@@ -726,8 +729,8 @@ internal object IosLocalUncensor {
     }
 
     // Conservative HLS support: an unencrypted media playlist or the first master-playlist variant,
-    // a single EXT-X-MAP init segment, no byte ranges, and at most 2000 segments. The assembled
-    // unencrypted fMP4/AAC stream is saved as .m4a; other codecs or containers may not play.
+    // a single EXT-X-MAP init segment, and shared playlist bounds. The assembled container is sniffed
+    // and saved as .mp3 or .m4a; other containers are rejected.
     private suspend fun downloadHls(
         manifestUrl: String,
         headers: Map<String, String>,
@@ -745,19 +748,19 @@ internal object IosLocalUncensor {
                 manifestUrl to first
             }
         if (!manifest.trimStart().startsWith("#EXTM3U")) return false
-        val segments = mutableListOf<String>()
         var initUrl: String? = null
         for (rawLine in manifest.lineSequence()) {
             val line = rawLine.trim()
-            if (line.startsWith("#EXT-X-BYTERANGE")) return false
-            if (line.startsWith("#EXT-X-MAP:")) {
-                if (initUrl != null || line.contains("BYTERANGE=")) return false
-                initUrl = extractHlsUriAttribute(line) ?: return false
-            } else if (line.isNotEmpty() && !line.startsWith("#")) {
-                segments += resolveRelativeUrl(effectiveUrl, line)
-            }
+            if (!line.startsWith("#EXT-X-MAP:", ignoreCase = true)) continue
+            if (initUrl != null || line.contains("BYTERANGE=", ignoreCase = true)) return false
+            initUrl = extractHlsUriAttribute(line) ?: return false
         }
-        if (segments.isEmpty() || segments.size > MAX_HLS_SEGMENTS) return false
+        val segments =
+            try {
+                parseHlsPlaylist(effectiveUrl, manifest)
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
         var totalBytes = 0L
         initUrl?.let { init ->
             val written =
@@ -789,6 +792,7 @@ internal object IosLocalUncensor {
                 headers.forEach { (name, value) -> header(name, value) }
             }.execute { response ->
                 if (response.status.value !in 200..299) return@execute null
+                if (isHtmlContentType(response.headers[HttpHeaders.ContentType])) return@execute null
                 response.bodyAsTextLimited(MAX_HLS_PLAYLIST_BYTES)
             }
 
@@ -803,26 +807,78 @@ internal object IosLocalUncensor {
                 headers.forEach { (name, value) -> header(name, value) }
             }.execute { response ->
                 if (response.status.value !in 200..299) return@execute -1L
+                val contentType = response.headers[HttpHeaders.ContentType]
+                if (isHtmlContentType(contentType)) return@execute -1L
                 val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
                 if (declaredLength != null && declaredLength > maxBytes) return@execute -1L
                 val channel = response.bodyAsChannel()
                 var written = 0L
                 try {
                     val buffer = ByteArray(64 * 1024)
+                    var sniffed = false
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val count = channel.readAvailable(buffer, 0, buffer.size)
                         if (count < 0) break
                         if (count == 0) continue
+                        if (!sniffed) {
+                            val firstByte = firstSignificantByte(buffer, count)
+                            if (firstByte != null) {
+                                if (firstByte == '<'.code || firstByte == '#'.code) return@execute -1L
+                                sniffed = true
+                            }
+                        }
                         written += count
                         if (written > maxBytes) return@execute -1L
                         writeChunk(file, if (count == buffer.size) buffer.copyOf() else buffer.copyOf(count))
                     }
+                    if (!validateDownloaded(declaredLength, written, contentType)) return@execute -1L
                     written
                 } finally {
                     channel.cancel(null)
                 }
             }
+
+    private fun isHtmlContentType(value: String?): Boolean =
+        value?.substringBefore(';')?.trim()?.equals("text/html", ignoreCase = true) == true
+
+    private fun firstSignificantByte(
+        bytes: ByteArray,
+        length: Int,
+    ): Int? {
+        for (index in 0 until length) {
+            val value = bytes[index].toInt() and 0xFF
+            if (value == ' '.code || value == '\t'.code || value == '\r'.code || value == '\n'.code) continue
+            return value
+        }
+        return null
+    }
+
+    private fun sniffHlsAudioExtension(path: String): String? {
+        val file = NSFileHandle.fileHandleForReadingAtPath(path) ?: return null
+        val header =
+            try {
+                val data = file.readDataUpToLength(HLS_SNIFF_BYTES.toULong(), error = null)
+                data?.let { loaded -> loaded.bytes?.readBytes(loaded.length.toInt()) }
+            } finally {
+                file.closeFile()
+            } ?: return null
+
+        fun ascii(
+            offset: Int,
+            text: String,
+        ): Boolean =
+            header.size >= offset + text.length &&
+                text.indices.all { header[offset + it] == text[it].code.toByte() }
+        if (ascii(0, "ID3")) return "mp3"
+        if (ascii(4, "ftyp")) return "m4a"
+        if (header.size >= 2) {
+            val first = header[0].toInt() and 0xFF
+            val second = header[1].toInt() and 0xFF
+            if (first == 0xFF && (second and 0xE0) == 0xE0) return "mp3"
+        }
+        return null
+    }
 
     private fun hasHlsEncryption(manifest: String): Boolean =
         manifest.lineSequence().any { it.trim().startsWith("#EXT-X-KEY", ignoreCase = true) }
