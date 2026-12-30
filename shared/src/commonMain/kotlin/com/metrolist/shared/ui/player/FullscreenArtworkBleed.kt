@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import com.metrolist.shared.ui.components.purpleDuotoneFilterIfChopped
 import com.metrolist.shared.ui.utils.pixelsToImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -247,6 +248,7 @@ internal fun FullscreenArtworkBleed(
     }
     val previewAlphaState = animateFloatAsState(if (bleed?.preview != null) 1f else 0f, tween(CANVAS_CROSSFADE_DURATION_MS))
     val bleedAlphaState = animateFloatAsState(if (bleed?.detail != null) 1f else 0f, tween(CANVAS_CROSSFADE_DURATION_MS))
+    val duotoneFilter = purpleDuotoneFilterIfChopped()
 
     Spacer(
         Modifier.fillMaxSize().drawWithCache {
@@ -290,6 +292,7 @@ internal fun FullscreenArtworkBleed(
                             srcSize = layout.cropSize,
                             dstSize = IntSize(displayWidth, displayArtHeight),
                             alpha = coverAlpha(),
+                            colorFilter = duotoneFilter,
                             filterQuality = FilterQuality.High,
                         )
                         scale(displayScale, displayScale, pivot = Offset.Zero) {

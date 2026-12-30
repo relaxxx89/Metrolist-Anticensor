@@ -40,6 +40,7 @@ import com.metrolist.desktop.state.playback.PlayerArtworkPreview
 import com.metrolist.desktop.state.playback.PlayerState
 import com.metrolist.shared.constants.ThumbnailCornerRadius
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.components.PurpleDuotoneFilter
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import com.metrolist.shared.ui.theme.ThemeColorExtractor
 import com.metrolist.shared.ui.utils.ArtworkBlurStyle
@@ -110,6 +111,10 @@ internal fun UpdateArtworkTheme() {
     }
 }
 
+/** Reads chopped & screwed mode in composition so player surfaces recompose when it toggles. */
+@Composable
+internal fun rememberPurpleDuotone(): Boolean = Settings.shared.playbackEffectConfig.isChoppedScrewed
+
 @Composable
 internal fun AsyncImage(
     url: String,
@@ -121,13 +126,17 @@ internal fun AsyncImage(
     artworkPreview: PlayerArtworkPreview? = null,
     saturation: Float = 1f,
     blur: ArtworkBlurStyle? = null,
+    duotone: Boolean = false,
 ) {
     val context = LocalPlatformContext.current
     val canonicalUrl = remember(url) { canonicalArtworkUrl(url) }
 
-    val saturationFilter =
-        remember(saturation) {
-            if (saturation == 1f) {
+    val colorFilter =
+        remember(duotone, saturation, blur) {
+            // The cached blur snapshot is left untinted for the duotone grade.
+            if (duotone && blur == null) {
+                PurpleDuotoneFilter
+            } else if (saturation == 1f) {
                 null
             } else {
                 ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(saturation) })
@@ -180,7 +189,7 @@ internal fun AsyncImage(
                     artworkPreview?.retain(it.result.image)
                 },
                 onError = { hasError = true },
-                colorFilter = saturationFilter,
+                colorFilter = colorFilter,
                 filterQuality = FilterQuality.Medium,
             )
         }

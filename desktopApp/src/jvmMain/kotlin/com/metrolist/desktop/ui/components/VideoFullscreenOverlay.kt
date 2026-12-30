@@ -1097,6 +1097,7 @@ private fun VideoFullscreenDisplay(
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Fit,
             onViewportSizeChanged = { width, height -> videoViewport = IntSize(width, height) },
+            adjustPurpleForChop = true,
         )
 
         VideoContextMenu(

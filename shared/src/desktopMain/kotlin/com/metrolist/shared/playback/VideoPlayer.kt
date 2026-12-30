@@ -117,6 +117,22 @@ actual class VideoFrame(
             planeImages.clear()
         }
     }
+
+    /** Shallow copy sharing read-only plane bitmaps, with its own timestamp and draw lock. */
+    fun withTimestamp(timestampMs: Long): VideoFrame =
+        VideoFrame(
+            width = width,
+            height = height,
+            format = format,
+            colorSpace = colorSpace,
+            colorRange = colorRange,
+            planeY = planeY,
+            planeU = planeU,
+            planeV = planeV,
+            planeUV = planeUV,
+            bgraBitmap = bgraBitmap,
+            timestampMs = timestampMs,
+        )
 }
 
 actual class VideoPlayer actual constructor(
@@ -197,6 +213,174 @@ actual class VideoPlayer actual constructor(
 
     actual var audioPtsProvider: (() -> Long?)? = null
 
+    @Volatile
+    var chopSyncState: ChopSyncState? = null
+        set(value) {
+            val previous = field
+            if (previous === value) return
+            field = value
+            chopFrameRing.clear()
+            synchronized(lifecycleLock) { closePendingChopEmitLocked() }
+        }
+
+    @Volatile
+    private var chopSyncEnabled = false
+
+    private var pendingChopEmit: VideoFrame? = null
+
+    private val chopFrameRing =
+        TimestampedFrameRing<VideoFrame>(
+            maxFrames = CHOP_CACHE_MAX_FRAMES,
+            maxBytes = CHOP_CACHE_MAX_BYTES,
+            sizeOf = { estimatedFrameBytes(it) },
+            onEvict = { frame -> closeOwnedChopFrame(frame) },
+        )
+
+    fun setChopSyncEnabled(enabled: Boolean) {
+        if (chopSyncEnabled == enabled) return
+        chopSyncEnabled = enabled
+        if (!enabled) {
+            chopFrameRing.clear()
+            synchronized(lifecycleLock) { closePendingChopEmitLocked() }
+        }
+    }
+
+    private fun closeOwnedChopFrame(frame: VideoFrame) {
+        frame.close()
+        frame.planeY?.close()
+        frame.planeU?.close()
+        frame.planeV?.close()
+        frame.planeUV?.close()
+        frame.bgraBitmap?.close()
+    }
+
+    private fun closePendingChopEmitLocked() {
+        val pending = pendingChopEmit
+        pendingChopEmit = null
+        pending?.let(::closeOwnedChopFrame)
+    }
+
+    private fun estimatedFrameBytes(frame: VideoFrame): Long {
+        fun paddedPlaneBytes(
+            width: Int,
+            height: Int,
+            bytesPerPixel: Int,
+        ): Long {
+            val rowBytes = ((width.toLong() * bytesPerPixel + 31L) / 32L) * 32L
+            return rowBytes * height
+        }
+
+        fun planeBytes(
+            bitmap: Bitmap?,
+            width: Int,
+            height: Int,
+            bytesPerPixel: Int,
+        ): Long {
+            if (bitmap != null && !bitmap.isNull) return bitmap.rowBytes.toLong() * bitmap.height
+            return paddedPlaneBytes(width, height, bytesPerPixel)
+        }
+
+        val width = frame.width
+        val height = frame.height
+        val uvWidth = (width + 1) / 2
+        val uvHeight = (height + 1) / 2
+        return when (frame.format) {
+            VideoPixelFormat.BGRA -> {
+                planeBytes(frame.bgraBitmap, width, height, 4)
+            }
+
+            VideoPixelFormat.NV12 -> {
+                planeBytes(frame.planeY, width, height, 1) +
+                    planeBytes(frame.planeUV, uvWidth, uvHeight, 2)
+            }
+
+            VideoPixelFormat.YUV420P -> {
+                planeBytes(frame.planeY, width, height, 1) +
+                    planeBytes(frame.planeU, uvWidth, uvHeight, 1) +
+                    planeBytes(frame.planeV, uvWidth, uvHeight, 1)
+            }
+        }
+    }
+
+    private fun deepCopyBitmap(bitmap: Bitmap): Bitmap? {
+        if (bitmap.isNull) return null
+        val info = bitmap.imageInfo
+        val rowBytes = bitmap.rowBytes
+        val pixels = bitmap.readPixels(info, rowBytes, 0, 0) ?: return null
+        val copy = Bitmap()
+        if (!copy.installPixels(info, pixels, rowBytes)) {
+            copy.close()
+            return null
+        }
+        return copy
+    }
+
+    private fun copyFrameForChopCache(
+        frame: VideoFrame,
+        timestampOverride: Long = frame.timestampMs,
+    ): VideoFrame? {
+        if (estimatedFrameBytes(frame) > CHOP_CACHE_SINGLE_FRAME_MAX_BYTES) return null
+        return when (frame.format) {
+            VideoPixelFormat.YUV420P -> {
+                val y = frame.planeY?.let(::deepCopyBitmap) ?: return null
+                val u =
+                    frame.planeU?.let(::deepCopyBitmap) ?: run {
+                        y.close()
+                        return null
+                    }
+                val v =
+                    frame.planeV?.let(::deepCopyBitmap) ?: run {
+                        y.close()
+                        u.close()
+                        return null
+                    }
+                VideoFrame(
+                    width = frame.width,
+                    height = frame.height,
+                    format = frame.format,
+                    colorSpace = frame.colorSpace,
+                    colorRange = frame.colorRange,
+                    planeY = y,
+                    planeU = u,
+                    planeV = v,
+                    timestampMs = timestampOverride,
+                )
+            }
+
+            VideoPixelFormat.NV12 -> {
+                val y = frame.planeY?.let(::deepCopyBitmap) ?: return null
+                val uv =
+                    frame.planeUV?.let(::deepCopyBitmap) ?: run {
+                        y.close()
+                        return null
+                    }
+                VideoFrame(
+                    width = frame.width,
+                    height = frame.height,
+                    format = frame.format,
+                    colorSpace = frame.colorSpace,
+                    colorRange = frame.colorRange,
+                    planeY = y,
+                    planeUV = uv,
+                    timestampMs = timestampOverride,
+                )
+            }
+
+            VideoPixelFormat.BGRA -> {
+                val bgra = frame.bgraBitmap?.let(::deepCopyBitmap) ?: return null
+                VideoFrame(
+                    width = frame.width,
+                    height = frame.height,
+                    format = frame.format,
+                    colorSpace = frame.colorSpace,
+                    colorRange = frame.colorRange,
+                    bgraBitmap = bgra,
+                    timestampMs = timestampOverride,
+                )
+            }
+        }
+    }
+
     private fun normalizeTimelinePts(rawPtsMs: Long): Long {
         if (looping) return loopingTimeline.normalize(rawPtsMs)
         val audioPts = audioPtsProvider?.invoke()
@@ -264,6 +448,9 @@ actual class VideoPlayer actual constructor(
 
     @Volatile
     private var droppedFramesCount = 0L
+
+    @Volatile
+    private var choppedFramesCount = 0L
 
     @Volatile
     private var lastRenderDurationNanos = 0L
@@ -548,7 +735,10 @@ actual class VideoPlayer actual constructor(
             decodedFramesCount = 0L
             renderedFramesCount = 0L
             droppedFramesCount = 0L
+            choppedFramesCount = 0L
             lastVideoPtsMs = 0L
+            chopFrameRing.clear()
+            closePendingChopEmitLocked()
             synchronized(frameRenderTimestamps) { frameRenderTimestamps.clear() }
             synchronized(renderDurations) { renderDurations.clear() }
         }
@@ -710,6 +900,8 @@ actual class VideoPlayer actual constructor(
                                 if (looping) resetLoopClock(landedMs)
                                 liveTimeline.reset()
                                 resetMasterClock(landedMs)
+                                chopFrameRing.clear()
+                                synchronized(lifecycleLock) { closePendingChopEmitLocked() }
                                 initialVideoFrameRendered = false
                             }
                             var frame = g.grabFrame(false, true, false, false, false)
@@ -756,7 +948,7 @@ actual class VideoPlayer actual constructor(
                                         "VideoPlayer",
                                         "Decode loop exit: null frame after buffer wait" +
                                             " decoded=$decodedFramesCount rendered=$renderedFramesCount dropped=$droppedFramesCount" +
-                                            " lastPts=${lastVideoPtsMs}ms streamError=${streamErr != null}",
+                                            " chopped=$choppedFramesCount lastPts=${lastVideoPtsMs}ms streamError=${streamErr != null}",
                                     )
                                     break
                                 }
@@ -841,6 +1033,8 @@ actual class VideoPlayer actual constructor(
     actual fun seekTo(positionMs: Long) {
         val seekTargetMs = positionMs.coerceAtLeast(0L)
         seekableSource?.updatePlaybackPosition(seekTargetMs)
+        chopFrameRing.clear()
+        synchronized(lifecycleLock) { closePendingChopEmitLocked() }
         synchronized(clockLock) {
             pendingSeekMs = seekTargetMs
             clockLock.notifyAll()
@@ -916,6 +1110,8 @@ actual class VideoPlayer actual constructor(
             decodeThread = null
             pendingSeekMs = null
             liveTimeline.reset()
+            chopFrameRing.clear()
+            closePendingChopEmitLocked()
             activeDecodeThread?.interrupt()
             val previousTeardown = teardownJob
             cleanupScope
@@ -1065,6 +1261,19 @@ actual class VideoPlayer actual constructor(
             return false
         }
 
+        val preWaitEvent = updateChopPin(clock)
+        if (chopSyncEnabled && !looping) {
+            // Keep decoded frames beyond the active slice out of the cache so the slice stays resident.
+            val skipCachePut =
+                preWaitEvent != null &&
+                    frameMs >= preWaitEvent.sliceStartMs + preWaitEvent.sliceDurationMs
+            if (!skipCachePut) {
+                val cached = copyFrameForChopCache(videoFrame)
+                if (cached != null) chopFrameRing.put(frameMs, cached)
+            }
+        }
+
+        // Pace first: a chop changes what is emitted, never when.
         if (!forceRender) {
             val currentClock = audioClock()
             if (currentClock < frameMs) {
@@ -1076,18 +1285,48 @@ actual class VideoPlayer actual constructor(
             }
         }
 
+        // During an active chop the audio repeats an earlier slice; emit an owned copy of the cached
+        // frame mapped by the post-wait audio clock instead of the live decoded frame.
+        var substituted: VideoFrame? = null
+        if (chopSyncEnabled && !looping && !isPaused && !forceRender && !isInitialFrame) {
+            val nowClock = audioClock()
+            updateChopPin(nowClock)
+            val event = chopSyncState?.current
+            if (event != null) {
+                val sourceMs = chopSourceMs(event, nowClock)
+                if (sourceMs != null) {
+                    synchronized(chopFrameRing) {
+                        val cached = chopFrameRing.nearestAtOrBefore(sourceMs)
+                        if (cached != null &&
+                            cached.timestampMs >= event.sliceStartMs &&
+                            cached.timestampMs < event.sliceStartMs + event.sliceDurationMs
+                        ) {
+                            substituted = copyFrameForChopCache(cached, timestampOverride = frameMs)
+                        }
+                    }
+                }
+            }
+        }
+
+        val emitFrame = substituted ?: videoFrame
         val emitStartNanos = System.nanoTime()
         holder.currentFrame = videoFrame
         nextFrameHolderIndex = (nextFrameHolderIndex + 1) % frameHolders.size
+        var previousPending: VideoFrame? = null
         synchronized(lifecycleLock) {
             if (!isRunning || grabber !== g) {
                 videoFrame.close()
+                substituted?.let(::closeOwnedChopFrame)
                 return false
             }
             // A global state write lets Compose send the change from the UI thread. Applying a snapshot here
             // sent it from the decoder thread, and Compose then crashed on cross-thread layer observation.
-            onFrame(videoFrame)
+            onFrame(emitFrame)
+            previousPending = pendingChopEmit
+            pendingChopEmit = substituted
         }
+        previousPending?.let(::closeOwnedChopFrame)
+        if (substituted != null) choppedFramesCount++
         val renderDuration = processDuration + (System.nanoTime() - emitStartNanos)
 
         lastRenderDurationNanos = renderDuration
@@ -1098,7 +1337,7 @@ actual class VideoPlayer actual constructor(
             Logger.d(
                 "VideoPlayer",
                 "[RENDER] Frame #$renderedFramesCount PTS=${frameMs}ms" +
-                    " AudioClock=${clock}ms Diff=${clock - frameMs}ms format=${videoFrame.format}",
+                    " AudioClock=${clock}ms Diff=${clock - frameMs}ms format=${emitFrame.format}",
             )
         }
 
@@ -1116,6 +1355,31 @@ actual class VideoPlayer actual constructor(
         }
 
         return true
+    }
+
+    private fun isChopWindowActive(
+        event: MediaChopEvent,
+        clockMs: Long,
+    ): Boolean = clockMs >= event.triggerMs && clockMs < event.triggerMs + event.totalDurationMs
+
+    private fun activeChopEvent(clockMs: Long): MediaChopEvent? {
+        if (!chopSyncEnabled || looping) return null
+        val event = chopSyncState?.current ?: return null
+        if (event.sliceDurationMs <= 0L || !isChopWindowActive(event, clockMs)) return null
+        return event
+    }
+
+    private fun updateChopPin(clockMs: Long): MediaChopEvent? {
+        val active = activeChopEvent(clockMs)
+        val pinned =
+            active?.let { event ->
+                val last = event.sliceStartMs + event.sliceDurationMs - 1L
+                if (last >= event.sliceStartMs) event.sliceStartMs..last else null
+            }
+        synchronized(chopFrameRing) {
+            if (chopFrameRing.pinnedRange != pinned) chopFrameRing.pinnedRange = pinned
+        }
+        return active
     }
 
     private fun audioClock(): Long =
@@ -1242,6 +1506,9 @@ actual class VideoPlayer actual constructor(
         const val MAX_WAIT_MS = 20_000L
         const val INITIAL_SEEK_MIN_MS = 3500L
         const val INITIAL_SEEK_LEAD_MS = 300L
+        const val CHOP_CACHE_MAX_FRAMES = 64
+        const val CHOP_CACHE_MAX_BYTES = 64L * 1024 * 1024
+        const val CHOP_CACHE_SINGLE_FRAME_MAX_BYTES = 8L * 1024 * 1024
     }
 }
 

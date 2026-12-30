@@ -1,5 +1,6 @@
 package com.metrolist.shared.playback.ffmpeg
 
+import com.metrolist.shared.playback.ChopSyncState
 import com.metrolist.shared.playback.SeekableMediaSource
 import com.metrolist.shared.playback.automix.AutomixTransition
 import com.metrolist.shared.playback.instantSilenceSeekTarget
@@ -144,6 +145,16 @@ class AudioPlayer(
 
     private var currentVolume = 1.0f
     private var normalizationGain = 1f
+
+    @Volatile
+    var chopSyncState: ChopSyncState? = null
+        set(value) {
+            field = value
+            synchronized(preparationLock) {
+                renderer?.chopSyncState = value
+            }
+        }
+
     private var liveNormalizationEnabled = false
     private var liveNormalizationSuspended = false
     private var liveNormalizationTargetLufs = -14f
@@ -237,6 +248,7 @@ class AudioPlayer(
                         renderer = preparedRenderer
                         preparedRenderer?.setVolume(effectiveVolume())
                         preparedRenderer?.normalizationGain = normalizationGain
+                        preparedRenderer?.chopSyncState = chopSyncState
                         preparedRenderer?.onLiveLoudnessMeasured = liveLoudnessMeasuredListener
                         preparedRenderer?.setLiveSuspended(liveNormalizationSuspended)
                         preparedRenderer?.setLiveNormalization(liveNormalizationEnabled, liveNormalizationTargetLufs)
@@ -271,6 +283,7 @@ class AudioPlayer(
             synchronized(preparationLock) {
                 it.setVolume(effectiveVolume())
                 it.normalizationGain = normalizationGain
+                it.chopSyncState = chopSyncState
                 it.onLiveLoudnessMeasured = liveLoudnessMeasuredListener
                 it.setLiveSuspended(liveNormalizationSuspended)
                 it.setLiveNormalization(liveNormalizationEnabled, liveNormalizationTargetLufs)
@@ -567,6 +580,8 @@ class AudioPlayer(
                     output.setLiveNormalization(liveNormalizationEnabled, liveNormalizationTargetLufs)
                     output.setLiveSuspended(liveNormalizationSuspended)
                     output.resetLiveEstimator()
+                    output.chopSyncState = chopSyncState
+                    chopSyncState?.clear()
                     if (!output.continueStream(startMs, normalizationGain)) return false
                     pendingRendererPositionMs = null
                     renderer = output

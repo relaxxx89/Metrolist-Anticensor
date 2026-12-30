@@ -423,6 +423,7 @@ private fun StandardMiniplayer(
                             modifier = Modifier.songThumbSize(PlayerState.currentTrack, 80.dp).clip(RoundedCornerShape(4.dp)),
                             shape = RoundedCornerShape(4.dp),
                             contentScale = if (Settings.shared.cropAlbumArt) ContentScale.Crop else ContentScale.Fit,
+                            duotone = rememberPurpleDuotone(),
                         )
 
                         Spacer(Modifier.width(16.dp))
@@ -706,6 +707,7 @@ private fun FocusModeMiniplayer(
                     } else {
                         null
                     },
+                duotone = rememberPurpleDuotone(),
             )
 
             if (showControls) {

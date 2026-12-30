@@ -2,10 +2,16 @@
 
 package com.metrolist.android.ui.player
 
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Outline
+import android.graphics.RenderEffect
+import android.os.Build
 import android.view.LayoutInflater
+import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -56,6 +62,7 @@ import com.metrolist.android.playback.LocalPlayerConnection
 import com.metrolist.android.playback.PlayerConnection
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.enter_fullscreen
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import com.metrolist.shared.ui.player.LocalPlayerPositionActive
@@ -224,6 +231,7 @@ fun MusicVideoSurface(
             playbackState != PlayerConnection.PlaybackState.ENDED && !castState.isConnected && LocalPlayerPositionActive.current
 
     val shape = RoundedCornerShape(cornerRadius)
+    val choppedScrewed = Settings.shared.playbackEffectConfig.isChoppedScrewed
 
     Box(
         modifier =
@@ -270,6 +278,9 @@ fun MusicVideoSurface(
                     view.outlineProvider = outlineProvider
                     view.clipToOutline = true
                     view.invalidateOutline()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    view.applyChoppedScrewedGrade(choppedScrewed)
                 }
                 val visiblePlayer = player.takeIf { lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
                 if (view.player !== visiblePlayer) {
@@ -335,6 +346,49 @@ internal fun musicVideoContainerAspectRatio(videoAspectRatio: Float?): Float =
     videoAspectRatio?.takeIf { it.isFinite() && it > 0f } ?: DEFAULT_VIDEO_ASPECT_RATIO
 
 private const val DEFAULT_VIDEO_ASPECT_RATIO = 16f / 9f
+
+@RequiresApi(Build.VERSION_CODES.S)
+private fun PlayerView.applyChoppedScrewedGrade(enabled: Boolean) {
+    val textureView = videoSurfaceView as? TextureView ?: return
+    textureView.setRenderEffect(if (enabled) ChoppedScrewedGrade.effect else null)
+}
+
+/**
+ * Duotone purple grade shared with the Compose chopped & screwed artwork filter.
+ * Lazy so the API 31 RenderEffect class is only touched once [Build.VERSION_CODES.S] is checked.
+ */
+private object ChoppedScrewedGrade {
+    val effect: RenderEffect by lazy {
+        RenderEffect.createColorFilterEffect(
+            ColorMatrixColorFilter(
+                ColorMatrix(
+                    floatArrayOf(
+                        0.62f * 0.299f,
+                        0.62f * 0.587f,
+                        0.62f * 0.114f,
+                        0f,
+                        0.10f * 255f,
+                        0.34f * 0.299f,
+                        0.34f * 0.587f,
+                        0.34f * 0.114f,
+                        0f,
+                        0f,
+                        1.15f * 0.299f,
+                        1.15f * 0.587f,
+                        1.15f * 0.114f,
+                        0f,
+                        0.26f * 255f,
+                        0f,
+                        0f,
+                        0f,
+                        1f,
+                        0f,
+                    ),
+                ),
+            ),
+        )
+    }
+}
 
 private class RoundedCornerOutlineProvider(
     private val radiusPx: Float,

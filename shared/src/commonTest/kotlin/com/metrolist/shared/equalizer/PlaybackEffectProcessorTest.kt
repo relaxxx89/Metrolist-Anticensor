@@ -9,6 +9,7 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 private const val SAMPLE_RATE = 48000
@@ -271,6 +272,245 @@ class PlaybackEffectProcessorTest {
             freshDistance * 2.0 < staleDistance,
             "second chop RMS $chopRms should be closer to fresh $freshRms than stale $staleRms",
         )
+    }
+
+    @Test
+    fun smartThirdChopUsesHalfBeatSlice() {
+        val frames = SAMPLE_RATE * 14
+        val beatFrames = SAMPLE_RATE / 2
+        // Uniform noise at ~-25 dBFS RMS keeps the silent trailing half above the -42 dBFS slice gate.
+        val dry = kickNoiseSignal(frames, seed = 81, noiseAmplitude = 0.097f)
+        val wet = dry.copyOf()
+        val processor = PlaybackEffectProcessor(SAMPLE_RATE, CHANNELS)
+        processor.update(
+            PlaybackEffectConfig(
+                chopEnabled = true,
+                chopIntervalMs = 2000,
+                chopRepeatCount = 2,
+                chopSmart = true,
+            ),
+        )
+        processor.processPcmFloat(wet)
+
+        val chops =
+            changedFrameRuns(dry, wet, epsilon = 1e-4f, mergeGapFrames = SAMPLE_RATE / 50)
+                .filter { it.last - it.first >= SAMPLE_RATE / 2 }
+        assertTrue(chops.size >= 3, "expected at least three smart chop events, got ${chops.size}")
+        val windowOffsetFrames = SAMPLE_RATE * 100 / 1000
+        val windowFrames = SAMPLE_RATE * 20 / 1000
+        val searchMin = -(beatFrames + SAMPLE_RATE * 60 / 1000)
+        val searchMax = -beatFrames / 4
+
+        fun sourceShift(event: IntRange): Int {
+            // The first fade-free play is an exact copy of a dry segment: find the dry frame that
+            // correlates with wet during the chop, which reveals how far back the slice reaches.
+            val wetStart = event.first + windowOffsetFrames
+            var bestShift = searchMin
+            var bestScore = Double.NEGATIVE_INFINITY
+            for (shift in searchMin..searchMax) {
+                var score = 0.0
+                for (i in 0 until windowFrames) {
+                    val w = wet[(wetStart + i) * CHANNELS].toDouble()
+                    val d = dry[(wetStart + i + shift) * CHANNELS].toDouble()
+                    score += w * d
+                }
+                if (score > bestScore) {
+                    bestScore = score
+                    bestShift = shift
+                }
+            }
+            return bestShift
+        }
+
+        val fullShift = sourceShift(chops[0])
+        val halfShift = sourceShift(chops[2])
+        assertTrue(
+            abs(fullShift + beatFrames) <= SAMPLE_RATE * 30 / 1000,
+            "first chop should repeat the full beat, measured shift $fullShift frames",
+        )
+        assertTrue(
+            abs(halfShift + beatFrames / 2) <= SAMPLE_RATE * 30 / 1000,
+            "third chop should repeat the trailing half beat, measured shift $halfShift frames",
+        )
+    }
+
+    @Test
+    fun smartSpacingVariesDeterministically() {
+        val frames = SAMPLE_RATE * 22
+        val dry = kickNoiseSignal(frames, seed = 82, noiseAmplitude = 0.097f)
+        val wet = dry.copyOf()
+        val processor = PlaybackEffectProcessor(SAMPLE_RATE, CHANNELS)
+        processor.update(
+            PlaybackEffectConfig(
+                chopEnabled = true,
+                chopIntervalMs = 2000,
+                chopRepeatCount = 2,
+                chopSmart = true,
+            ),
+        )
+        processor.processPcmFloat(wet)
+
+        val chopStarts =
+            changedFrameRuns(dry, wet, epsilon = 1e-4f, mergeGapFrames = SAMPLE_RATE / 50)
+                .filter { it.last - it.first >= SAMPLE_RATE / 2 }
+                .map { it.first }
+        assertTrue(chopStarts.size >= 4, "expected at least four smart chops, got ${chopStarts.size}")
+        val gapsMs = chopStarts.zipWithNext { a, b -> (b - a) * 1000.0 / SAMPLE_RATE }
+        val maxGapMs = gapsMs.maxOrNull() ?: 0.0
+        val minGapMs = gapsMs.minOrNull() ?: 0.0
+        val spreadMs = maxGapMs - minGapMs
+        assertTrue(spreadMs > 300.0, "smart chop gaps should vary, spread was $spreadMs ms: $gapsMs")
+        assertTrue(minGapMs >= 2000 * 0.7, "smart chop gap $minGapMs ms fell below 0.7 * interval: $gapsMs")
+    }
+
+    @Test
+    fun chopEventEmittedOnLegacyTrigger() {
+        val frames = SAMPLE_RATE * 2
+        val random = Random(91)
+        val dry = stereoSignal(frames) { (random.nextFloat() * 2f - 1f) * 0.2f }
+        val wet = dry.copyOf()
+        val processor = PlaybackEffectProcessor(SAMPLE_RATE, CHANNELS)
+        val events = mutableListOf<ChopEvent>()
+        processor.onChopStarted = { events += it }
+        processor.update(
+            PlaybackEffectConfig(
+                chopEnabled = true,
+                chopIntervalMs = 1000,
+                chopSliceMs = 120,
+                chopRepeatCount = 2,
+            ),
+        )
+        processor.processPcmFloat(wet)
+
+        assertEquals(1, events.size)
+        val event = events.single()
+        val expectedSlice = SAMPLE_RATE * 120 / 1000
+        val expectedTrigger = SAMPLE_RATE.toLong()
+        assertEquals(expectedTrigger, event.triggerFrame)
+        assertEquals(expectedTrigger - expectedSlice, event.sliceStartFrame)
+        assertEquals(expectedSlice, event.sliceFrames)
+        assertEquals(expectedSlice * 2, event.totalFrames)
+    }
+
+    @Test
+    fun chopEventEmittedOnSmartTrigger() {
+        val frames = SAMPLE_RATE * 8
+        val dry = kickNoiseSignal(frames, seed = 92)
+        val wet = dry.copyOf()
+        val processor = PlaybackEffectProcessor(SAMPLE_RATE, CHANNELS)
+        val events = mutableListOf<ChopEvent>()
+        processor.onChopStarted = { events += it }
+        processor.update(
+            PlaybackEffectConfig(
+                chopEnabled = true,
+                chopIntervalMs = 2000,
+                chopRepeatCount = 2,
+                chopSmart = true,
+            ),
+        )
+        processor.processPcmFloat(wet)
+
+        assertTrue(events.isNotEmpty(), "expected at least one smart chop event")
+        val event = events.first()
+        val beatFrames = SAMPLE_RATE / 2
+        val hopFrames = SAMPLE_RATE * 5 / 1000
+        val nearestKick = ((event.triggerFrame + beatFrames / 2) / beatFrames) * beatFrames
+        assertTrue(
+            abs(event.triggerFrame - nearestKick) <= 2L * hopFrames,
+            "trigger frame ${event.triggerFrame} should land within two hops of the kick at $nearestKick",
+        )
+        assertTrue(event.sliceStartFrame < event.triggerFrame, "slice should precede the trigger")
+        assertTrue(event.sliceFrames > 0, "slice should be non-empty")
+        assertTrue(event.totalFrames >= event.sliceFrames, "total frames should include at least one play")
+    }
+
+    @Test
+    fun choppedScrewedPredicateRequiresEnabledSmartChop() {
+        assertTrue(PlaybackEffectConfig(chopEnabled = true, chopSmart = true).isChoppedScrewed)
+        assertFalse(PlaybackEffectConfig(chopEnabled = true, chopSmart = false).isChoppedScrewed)
+        assertFalse(PlaybackEffectConfig(chopEnabled = false, chopSmart = true).isChoppedScrewed)
+    }
+
+    @Test
+    fun smartHalfBeatChopSkipsSilentTrailingHalf() {
+        val frames = SAMPLE_RATE * 14
+        val beatFrames = SAMPLE_RATE / 2
+        val kickLength = SAMPLE_RATE * 80 / 1000
+        val dry =
+            stereoSignal(frames) { frame ->
+                val positionInKick = frame % beatFrames
+                if (positionInKick < kickLength) {
+                    val t = positionInKick.toDouble() / SAMPLE_RATE
+                    (sin(2.0 * PI * 70.0 * t) * exp(-t / 0.02) * 0.8).toFloat()
+                } else {
+                    0f
+                }
+            }
+        val wet = dry.copyOf()
+        val processor = PlaybackEffectProcessor(SAMPLE_RATE, CHANNELS)
+        val events = mutableListOf<ChopEvent>()
+        processor.onChopStarted = { events += it }
+        processor.update(
+            PlaybackEffectConfig(
+                chopEnabled = true,
+                chopIntervalMs = 2000,
+                chopRepeatCount = 2,
+                chopSmart = true,
+            ),
+        )
+        processor.processPcmFloat(wet)
+
+        assertTrue(events.size >= 2, "expected full-beat smart chops, got ${events.size} events")
+        for (event in events) {
+            val sliceRms = stereoRms(dry, event.sliceStartFrame.toInt(), (event.sliceStartFrame + event.sliceFrames - 1).toInt())
+            val sliceDb = 20.0 * log10(sliceRms + 1e-12)
+            assertTrue(
+                sliceDb > -50.0,
+                "half-beat chop repeated a silent slice at frame ${event.sliceStartFrame} ($sliceDb dBFS, ${event.sliceFrames} frames)",
+            )
+        }
+        // After the second full-beat chop, a half-beat edit is due one 1.6x spacing interval after
+        // it ends. Its trailing-half slice is digital silence, so the gate must skip it and leave
+        // output untouched across two beats from the would-be timer point.
+        val second = events[1]
+        val chopIntervalFrames = SAMPLE_RATE * 2000 / 1000L
+        val nextChopAt = second.triggerFrame + second.totalFrames + (chopIntervalFrames * 1.6).toLong()
+        val windowEnd = (nextChopAt + 2L * beatFrames).coerceAtMost(frames.toLong())
+        for (frame in nextChopAt.toInt() until windowEnd.toInt()) {
+            for (channel in 0 until CHANNELS) {
+                val index = frame * CHANNELS + channel
+                assertEquals(
+                    dry[index],
+                    wet[index],
+                    "silent trailing half-beat was chopped at frame $frame",
+                )
+            }
+        }
+    }
+
+    private fun kickNoiseSignal(
+        frames: Int,
+        seed: Int,
+        noiseAmplitude: Float = 0.004f,
+    ): FloatArray {
+        val beatFrames = SAMPLE_RATE / 2
+        val kickLength = SAMPLE_RATE * 80 / 1000
+        val random = Random(seed)
+        return stereoSignal(frames) { frame ->
+            val positionInKick = frame % beatFrames
+            val kick =
+                if (positionInKick < kickLength) {
+                    val t = positionInKick.toDouble() / SAMPLE_RATE
+                    (sin(2.0 * PI * 70.0 * t) * exp(-t / 0.02) * 0.8).toFloat()
+                } else {
+                    0f
+                }
+            // Broadband noise gives every slice non-repeating content so cross-correlation
+            // identifies which dry frames a chop repeats; with the default level it stays below the
+            // slice gate while the kick keeps onsets on the beat.
+            val noise = (random.nextFloat() * 2f - 1f) * noiseAmplitude
+            kick + noise
+        }
     }
 
     private fun beatLevel(beat: Int): Double = 0.15 + 0.07 * beat.coerceIn(0, 11)

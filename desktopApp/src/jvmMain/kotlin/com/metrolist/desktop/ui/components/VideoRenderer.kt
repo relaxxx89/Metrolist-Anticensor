@@ -1,9 +1,13 @@
 package com.metrolist.desktop.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.asSkiaColorFilter
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.skiaCanvas
 import androidx.compose.ui.layout.ContentScale
@@ -13,6 +17,8 @@ import com.metrolist.shared.playback.VideoColorRange
 import com.metrolist.shared.playback.VideoColorSpace
 import com.metrolist.shared.playback.VideoFrame
 import com.metrolist.shared.playback.VideoPixelFormat
+import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.components.PurpleDuotoneFilter
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import org.jetbrains.skia.Bitmap
@@ -32,6 +38,7 @@ uniform shader uTex;
 uniform shader vTex;
 uniform int colorSpace;
 uniform int colorRange;
+uniform float purpleAmount;
 
 half4 main(vec2 coord) {
     half4 ySample = yTex.eval(coord);
@@ -65,6 +72,10 @@ half4 main(vec2 coord) {
         rgb.b = y + 1.8556 * u;
     }
 
+    float lum = max(dot(rgb, vec3(0.299, 0.587, 0.114)), 0.0);
+    vec3 purple = vec3(0.10, 0.0, 0.26) + pow(lum, 0.9) * vec3(0.62, 0.34, 1.15);
+    rgb = mix(rgb, clamp(purple, 0.0, 1.0), purpleAmount);
+
     return half4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 """
@@ -74,6 +85,7 @@ uniform shader yTex;
 uniform shader uvTex;
 uniform int colorSpace;
 uniform int colorRange;
+uniform float purpleAmount;
 
 half4 main(vec2 coord) {
     float y = yTex.eval(coord).r;
@@ -105,6 +117,10 @@ half4 main(vec2 coord) {
         rgb.b = y + 1.8556 * u;
     }
 
+    float lum = max(dot(rgb, vec3(0.299, 0.587, 0.114)), 0.0);
+    vec3 purple = vec3(0.10, 0.0, 0.26) + pow(lum, 0.9) * vec3(0.62, 0.34, 1.15);
+    rgb = mix(rgb, clamp(purple, 0.0, 1.0), purpleAmount);
+
     return half4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 """
@@ -117,6 +133,10 @@ private val nv12Effect by lazy {
     RuntimeEffect.makeForShader(NV12_SKSL)
 }
 
+private val purpleDuotoneSkiaFilter by lazy {
+    PurpleDuotoneFilter.asSkiaColorFilter()
+}
+
 private val filterClamp = FilterTileMode.CLAMP
 private val linearSampling = SamplingMode.LINEAR
 
@@ -126,7 +146,19 @@ fun VideoRenderer(
     contentScale: ContentScale = ContentScale.Fit,
     frameProvider: () -> VideoFrame? = { PlayerState.videoFrame },
     onViewportSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
+    adjustPurpleForChop: Boolean = false,
 ) {
+    val purpleAmount by
+        animateFloatAsState(
+            targetValue =
+                if (adjustPurpleForChop && Settings.shared.playbackEffectConfig.isChoppedScrewed) {
+                    1f
+                } else {
+                    0f
+                },
+            animationSpec = tween(350),
+            label = "purpleAmount",
+        )
     Spacer(
         modifier =
             modifier
@@ -134,7 +166,14 @@ fun VideoRenderer(
                 .drawBehind {
                     val frame = frameProvider() ?: return@drawBehind
                     drawIntoCanvas { canvas ->
-                        drawVideoFrame(frame, canvas.skiaCanvas, size.width, size.height, contentScale)
+                        drawVideoFrame(
+                            frame = frame,
+                            canvas = canvas.skiaCanvas,
+                            width = size.width,
+                            height = size.height,
+                            contentScale = contentScale,
+                            purpleAmount = purpleAmount,
+                        )
                     }
                 },
     )
@@ -146,6 +185,7 @@ internal fun drawVideoFrame(
     width: Float,
     height: Float,
     contentScale: ContentScale,
+    purpleAmount: Float = 0f,
 ): Boolean {
     if (frame.width <= 0 || frame.height <= 0 || width <= 0f || height <= 0f) return false
     return try {
@@ -183,6 +223,7 @@ internal fun drawVideoFrame(
                                     builder.child("uvTex", uvShader)
                                     builder.uniform("colorSpace", csUniform)
                                     builder.uniform("colorRange", crUniform)
+                                    builder.uniform("purpleAmount", purpleAmount)
                                     builder.makeShader().use { shader ->
                                         paint.shader = shader
                                         canvas.withVideoTransform(offsetX, offsetY, scale) {
@@ -207,6 +248,7 @@ internal fun drawVideoFrame(
                                         builder.child("vTex", vShader)
                                         builder.uniform("colorSpace", csUniform)
                                         builder.uniform("colorRange", crUniform)
+                                        builder.uniform("purpleAmount", purpleAmount)
                                         builder.makeShader().use { shader ->
                                             paint.shader = shader
                                             canvas.withVideoTransform(offsetX, offsetY, scale) {
@@ -221,12 +263,18 @@ internal fun drawVideoFrame(
 
                     VideoPixelFormat.BGRA -> {
                         val bitmap = requireNotNull(frame.bgraBitmap)
+                        val imagePaint =
+                            if (purpleAmount > 0.5f) {
+                                paint.apply { colorFilter = purpleDuotoneSkiaFilter }
+                            } else {
+                                null
+                            }
                         canvas.drawImageRect(
                             frame.planeImage(bitmap),
                             Rect.makeWH(srcW, srcH),
                             Rect.makeXYWH(offsetX.toFloat(), offsetY.toFloat(), dstW.toFloat(), dstH.toFloat()),
                             linearSampling,
-                            null,
+                            imagePaint,
                             true,
                         )
                     }
