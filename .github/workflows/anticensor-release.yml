@@ -61,16 +61,23 @@ jobs:
           upstream_commit="$(git rev-parse "refs/tags/upstream-${upstream_tag}")"
 
           merged=false
+          upstream_ancestor=false
           if git merge-base --is-ancestor "$upstream_commit" HEAD; then
+            upstream_ancestor=true
             echo "Fork main already contains ${upstream_tag}."
           else
             echo "upstream ${upstream_tag} not merged yet; sync PR/branch pending (see upstream-sync workflow)"
           fi
 
+          sync_pending=false
           version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
           if [[ "$version" != "${upstream_tag#v}" ]]; then
-            echo "::error::gradle.properties appVersion (${version}) does not match upstream tag ${upstream_tag}."
-            exit 1
+            if [[ "$upstream_ancestor" == "true" ]]; then
+              echo "::error::gradle.properties appVersion (${version}) does not match upstream tag ${upstream_tag}."
+              exit 1
+            fi
+            echo "::warning::gradle.properties appVersion (${version}) does not match upstream tag ${upstream_tag}; upstream sync is pending, skipping builds."
+            sync_pending=true
           fi
 
           version_regex="${version//./\\.}"
@@ -143,7 +150,10 @@ jobs:
           fi
 
           should_build=true
-          if (( numbered_previous >= 1 )) && [[ "$complete" == "false" ]] && [[ "$repair_ok" == "true" ]]; then
+          if [[ "$sync_pending" == "true" ]]; then
+            should_build=false
+            build_number="${numbered_previous}"
+          elif (( numbered_previous >= 1 )) && [[ "$complete" == "false" ]] && [[ "$repair_ok" == "true" ]]; then
             # Repair the interrupted numbered release instead of orphaning it.
             build_number="${numbered_previous}"
             echo "Reusing incomplete release v${version}-${build_number}."
