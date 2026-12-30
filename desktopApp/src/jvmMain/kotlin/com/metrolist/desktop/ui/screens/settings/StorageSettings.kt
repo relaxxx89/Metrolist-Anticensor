@@ -58,6 +58,7 @@ import com.metrolist.shared.generated.resources.error_title
 import com.metrolist.shared.generated.resources.error_unknown
 import com.metrolist.shared.generated.resources.image_cache
 import com.metrolist.shared.generated.resources.library_offline_songs
+import com.metrolist.shared.generated.resources.local_uncensor
 import com.metrolist.shared.generated.resources.max_animated_artwork_cache_size
 import com.metrolist.shared.generated.resources.max_image_cache_size
 import com.metrolist.shared.generated.resources.max_song_cache_size
@@ -68,6 +69,9 @@ import com.metrolist.shared.generated.resources.select_download_directory
 import com.metrolist.shared.generated.resources.settings_download_folder_summary
 import com.metrolist.shared.generated.resources.settings_reset_download_folder_summary
 import com.metrolist.shared.generated.resources.song_cache
+import com.metrolist.shared.generated.resources.uncensor_page_open_settings
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_off
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_on
 import com.metrolist.shared.generated.resources.unlimited
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.storage.DesktopAnimatedArtworkCache
@@ -126,6 +130,7 @@ private data class StorageConfirmation(
 fun StorageSettingsScreen(
     colorScheme: ColorScheme,
     onNavigateToDownloads: () -> Unit,
+    onNavigateToUncensor: () -> Unit,
 ) {
     val formatFileSize = rememberFileSizeFormatter()
     val scope = rememberCoroutineScope()
@@ -408,7 +413,22 @@ fun StorageSettingsScreen(
                     },
                 )
             }
-            LocalUncensorSettings(busy, ::perform)
+            DesktopStorageSection(stringResource(Res.string.local_uncensor), listOf("uncensor", "censor", "replacement")) {
+                StorageSettingRow(
+                    title = stringResource(Res.string.uncensor_page_open_settings),
+                    subtitle =
+                        stringResource(
+                            if (Settings.shared.localUncensorEnabled) {
+                                Res.string.uncensor_page_subtitle_on
+                            } else {
+                                Res.string.uncensor_page_subtitle_off
+                            },
+                        ),
+                    isFirst = true,
+                    isLast = true,
+                    onClick = onNavigateToUncensor,
+                )
+            }
             DesktopProxySettings(busy)
             DesktopStorageSection(downloadsTitle, listOf("download", "storage", "directory", "folder", "path")) {
                 StorageSettingRow(

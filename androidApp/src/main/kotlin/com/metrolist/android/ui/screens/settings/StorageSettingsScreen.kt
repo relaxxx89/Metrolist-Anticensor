@@ -87,6 +87,7 @@ import com.metrolist.shared.generated.resources.error_title
 import com.metrolist.shared.generated.resources.error_unknown
 import com.metrolist.shared.generated.resources.image_cache
 import com.metrolist.shared.generated.resources.library_offline_songs
+import com.metrolist.shared.generated.resources.local_uncensor
 import com.metrolist.shared.generated.resources.max_animated_artwork_cache_size
 import com.metrolist.shared.generated.resources.max_image_cache_size
 import com.metrolist.shared.generated.resources.max_song_cache_size
@@ -107,6 +108,9 @@ import com.metrolist.shared.generated.resources.song_cache_location_internal_des
 import com.metrolist.shared.generated.resources.song_cache_location_shared_media
 import com.metrolist.shared.generated.resources.song_cache_location_shared_media_desc
 import com.metrolist.shared.generated.resources.storage
+import com.metrolist.shared.generated.resources.uncensor_page_open_settings
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_off
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_on
 import com.metrolist.shared.generated.resources.unlimited
 import com.metrolist.shared.settings.MusicVideoQuality
 import com.metrolist.shared.settings.Settings
@@ -145,6 +149,7 @@ import androidx.compose.ui.res.stringResource as androidStringResource
 fun StorageSettingsScreen(
     onNavigateBack: () -> Unit,
     onNavigateToDownloads: () -> Unit,
+    onNavigateToUncensor: () -> Unit,
 ) {
     val formatFileSize = rememberFileSizeFormatter()
     val context = LocalContext.current
@@ -788,7 +793,32 @@ fun StorageSettingsScreen(
                 }
             }
 
-            UncensorSettingsSection()
+            SettingsSubScreenGroup(
+                title = stringResource(Res.string.local_uncensor),
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SettingsSubScreenItemRow(
+                        item =
+                            SettingsSubScreenItem(
+                                title = stringResource(Res.string.uncensor_page_open_settings),
+                                description =
+                                    stringResource(
+                                        if (Settings.shared.localUncensorEnabled) {
+                                            Res.string.uncensor_page_subtitle_on
+                                        } else {
+                                            Res.string.uncensor_page_subtitle_off
+                                        },
+                                    ),
+                                icon = MetrolistIcons.Outlined.Tune,
+                                onClick = onNavigateToUncensor,
+                            ),
+                        isFirst = true,
+                        isLast = true,
+                    )
+                }
+            }
 
             SettingsSubScreenGroup(
                 title = stringResource(Res.string.music_video_quality),

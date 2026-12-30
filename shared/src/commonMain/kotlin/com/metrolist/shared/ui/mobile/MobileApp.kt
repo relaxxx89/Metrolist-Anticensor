@@ -173,6 +173,8 @@ import com.metrolist.shared.generated.resources.settings_storage_summary
 import com.metrolist.shared.generated.resources.share
 import com.metrolist.shared.generated.resources.shuffle
 import com.metrolist.shared.generated.resources.subscribed_to_artist
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_off
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_on
 import com.metrolist.shared.generated.resources.youtube_session_expired_message
 import com.metrolist.shared.generated.resources.youtube_session_expired_title
 import com.metrolist.shared.listentogether.ListenTogetherManager
@@ -1579,6 +1581,7 @@ fun MobileApp(
                                                         SettingsPageId.BLOCKED_ARTISTS,
                                                         SettingsPageId.BLOCKED_SONGS,
                                                         SettingsPageId.STORAGE,
+                                                        SettingsPageId.UNCENSOR,
                                                         SettingsPageId.BACKUP_RESTORE,
                                                         SettingsPageId.ABOUT,
                                                         SettingsPageId.DISCORD,
@@ -1600,6 +1603,14 @@ fun MobileApp(
                                             } else {
                                                 stringResource(Res.string.calculating)
                                             },
+                                        uncensorSummary =
+                                            stringResource(
+                                                if (Settings.shared.localUncensorEnabled) {
+                                                    Res.string.uncensor_page_subtitle_on
+                                                } else {
+                                                    Res.string.uncensor_page_subtitle_off
+                                                },
+                                            ),
                                         fontPrimaryActions =
                                             rememberIosFontActions(
                                                 chooseTitle = stringResource(Res.string.app_font_import_custom),
@@ -1654,6 +1665,10 @@ fun MobileApp(
                                                     iosSettingsPageContent(page) {
                                                         open(MobileRoute.SongCollection("downloaded", downloadsTitle))
                                                     }
+                                                }
+
+                                                SettingsPageId.UNCENSOR -> {
+                                                    iosSettingsPageContent(page) {}
                                                 }
 
                                                 else -> {

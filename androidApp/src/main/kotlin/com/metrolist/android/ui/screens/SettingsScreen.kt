@@ -57,6 +57,7 @@ import com.metrolist.android.ui.screens.settings.BackupRestoreScreen
 import com.metrolist.android.ui.screens.settings.DevtoolsSettingsScreen
 import com.metrolist.android.ui.screens.settings.PlaybackBenchmarkSettingsScreen
 import com.metrolist.android.ui.screens.settings.StorageSettingsScreen
+import com.metrolist.android.ui.screens.settings.UncensorSettingsScreen
 import com.metrolist.android.ui.screens.settings.UpdateDetailsScreen
 import com.metrolist.android.ui.screens.settings.UpdatesScreen
 import com.metrolist.android.update.AppUpdateManager
@@ -91,6 +92,8 @@ import com.metrolist.shared.generated.resources.device_language
 import com.metrolist.shared.generated.resources.search_history_removal_failed
 import com.metrolist.shared.generated.resources.settings_storage_summary
 import com.metrolist.shared.generated.resources.settings_updates_available_description
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_off
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_on
 import com.metrolist.shared.generated.resources.updates_no_updates
 import com.metrolist.shared.settings.FontOption
 import com.metrolist.shared.state.GlobalYouTube
@@ -367,6 +370,7 @@ fun SettingsScreen(
             add(SettingsPageId.BLOCKED_ARTISTS)
             add(SettingsPageId.BLOCKED_SONGS)
             add(SettingsPageId.STORAGE)
+            add(SettingsPageId.UNCENSOR)
             add(SettingsPageId.BACKUP_RESTORE)
             if (BuildConfig.UPDATER_ENABLED) {
                 add(SettingsPageId.UPDATES)
@@ -430,6 +434,14 @@ fun SettingsScreen(
                                 formatFileSize(freeStorageSize),
                             )
                         },
+                    uncensorSummary =
+                        stringResource(
+                            if (SharedPreferences.shared.localUncensorEnabled) {
+                                Res.string.uncensor_page_subtitle_on
+                            } else {
+                                Res.string.uncensor_page_subtitle_off
+                            },
+                        ),
                     updateSummary =
                         if (
                             appUpdateState is AppUpdateState.Available ||
@@ -530,7 +542,15 @@ fun SettingsScreen(
                                 }
 
                                 SettingsPageId.STORAGE -> {
-                                    StorageSettingsScreen(onBack, onNavigateToDownloads)
+                                    StorageSettingsScreen(
+                                        onNavigateBack = onBack,
+                                        onNavigateToDownloads = onNavigateToDownloads,
+                                        onNavigateToUncensor = { onNavigate(SettingsPageId.UNCENSOR) },
+                                    )
+                                }
+
+                                SettingsPageId.UNCENSOR -> {
+                                    UncensorSettingsScreen(onNavigateBack = onBack)
                                 }
 
                                 SettingsPageId.BACKUP_RESTORE -> {

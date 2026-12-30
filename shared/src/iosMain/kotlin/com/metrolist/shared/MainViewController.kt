@@ -113,6 +113,7 @@ import com.metrolist.shared.ui.settings.IosAppearanceProvider
 import com.metrolist.shared.ui.settings.IosNativeFiles
 import com.metrolist.shared.ui.settings.IosPlaylistImportSettings
 import com.metrolist.shared.ui.settings.IosStorageSettingsPage
+import com.metrolist.shared.ui.settings.IosUncensorSettingsPage
 import com.metrolist.shared.ui.settings.LocalSettingsPageBottomPadding
 import com.metrolist.shared.ui.settings.PlaylistImportFile
 import com.metrolist.shared.ui.settings.SettingsChoice
@@ -678,7 +679,19 @@ private fun MetrolistIOSContent() {
                                             rememberScrollState(),
                                         ).padding(bottom = LocalSettingsPageBottomPadding.current),
                                 ) {
-                                    IosStorageSettingsPage(downloadManager, playbackController, onDownloads)
+                                    IosStorageSettingsPage(downloadManager, onDownloads)
+                                }
+                            }
+
+                            SettingsPageId.UNCENSOR -> {
+                                Column(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(
+                                            rememberScrollState(),
+                                        ).padding(bottom = LocalSettingsPageBottomPadding.current),
+                                ) {
+                                    IosUncensorSettingsPage(playbackController)
                                 }
                             }
 
