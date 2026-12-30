@@ -581,7 +581,7 @@ class MusicPlayer internal constructor(
     private val _currentPlaybackResource = MutableStateFlow<PlaybackResource?>(null)
     val currentPlaybackResource: StateFlow<PlaybackResource?> = _currentPlaybackResource.asStateFlow()
 
-    /** Receives the live-measured LUFS of the current resource at most once per 15 s after 20 gated seconds. */
+    /** Receives the live-measured LUFS of the current resource at most once per 15 s after 8 gated seconds. */
     var onLiveLoudnessMeasured: ((PlaybackResource, Float) -> Unit)? = null
 
     private val transitionRequestsFlow = MutableSharedFlow<SongItem>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)

@@ -120,9 +120,8 @@ internal object IosLocalUncensor {
     internal data class Library(
         val folderLabel: String,
         val byTitle: Map<String, List<UncensorRecording>>,
-    ) {
-        val count = byTitle.values.sumOf { it.size }
-    }
+        val count: Int,
+    )
 
     private data class ScanEntry(
         val stamp: String,
@@ -136,7 +135,7 @@ internal object IosLocalUncensor {
         val seconds: Long?,
     )
 
-    private val _library = MutableStateFlow(Library("", emptyMap()))
+    private val _library = MutableStateFlow(Library("", emptyMap(), 0))
     val library = _library.asStateFlow()
 
     private val documentsDirectory: String? by lazy {
@@ -176,7 +175,7 @@ internal object IosLocalUncensor {
         scope.launch(Dispatchers.IO) {
             snapshotFlow { Settings.shared.localUncensorEnabled }
                 .collectLatest { enabled ->
-                    _library.value = Library(folderPath, emptyMap())
+                    _library.value = Library(folderPath, emptyMap(), 0)
                     if (!enabled) return@collectLatest
                     while (currentCoroutineContext().isActive) {
                         try {
@@ -237,7 +236,7 @@ internal object IosLocalUncensor {
     }
 
     private fun scanAll(): Library {
-        val folder = ensureFolder() ?: return Library(folderPath, emptyMap())
+        val folder = ensureFolder() ?: return Library(folderPath, emptyMap(), 0)
         val fileManager = NSFileManager.defaultManager
         val recordings = mutableMapOf<String, UncensorRecording>()
         val seen = mutableSetOf<String>()
@@ -280,12 +279,14 @@ internal object IosLocalUncensor {
                 if (recording != null) recordings[path] = recording
             }
         }
-        synchronized(scanCacheLock) {
-            val gone = scanCache.keys.filterNot { fileManager.fileExistsAtPath(it) }
-            gone.forEach(scanCache::remove)
+        if (files < MAX_SCAN_FILES) {
+            synchronized(scanCacheLock) {
+                val gone = scanCache.keys.filterNot { it in seen }
+                gone.forEach(scanCache::remove)
+            }
         }
         val byTitle = recordings.values.groupBy { it.identity.lookup }
-        return Library(folderPath, byTitle)
+        return Library(folderPath, byTitle, recordings.size)
     }
 
     private fun modifiedMillis(attributes: Map<Any?, *>): Long =
