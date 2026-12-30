@@ -22,6 +22,7 @@ import com.metrolist.shared.api.lyrics.romanizer.LyricsRomanizer
 import com.metrolist.shared.api.lyrics.romanizer.prepareRomanizationDictionaries
 import com.metrolist.shared.db.daos.DatabaseDao
 import com.metrolist.shared.db.entities.LyricsEntity
+import com.metrolist.shared.deviceconnect.DeviceCrypto
 import com.metrolist.shared.model.LyricsEntry
 import com.metrolist.shared.model.LyricsProvider
 import com.metrolist.shared.model.LyricsProviderResult
@@ -298,6 +299,12 @@ internal fun usableProviderLyrics(entries: List<LyricsEntry>): Boolean {
 
 private val PLACEHOLDER_LYRIC = Regex("(?:test|sample|placeholder) (?:line|lyrics?)(?: \\d+)?[.!]?", RegexOption.IGNORE_CASE)
 
+internal fun lyricsTranslationSourceHash(lines: List<String>): String =
+    "sha256:" +
+        DeviceCrypto.sha256(lines.joinToString("\n").encodeToByteArray()).joinToString("") { byte ->
+            byte.toUByte().toString(16).padStart(2, '0')
+        }
+
 class LyricsRepository(
     private val lyricsClient: LyricsFetcher,
     private val lyricsTranslationClient: LyricsTranslationClient,
@@ -309,8 +316,13 @@ class LyricsRepository(
     private val aiModelCatalog: AiModelCatalog? = null,
     private val isOnline: () -> Boolean = { PlaybackNetworkStateStore.current.connected },
 ) {
+    private class TranslationLock {
+        val mutex = Mutex()
+        var references = 0
+    }
+
     private val translationLocksGuard = Mutex()
-    private val translationLocks = linkedMapOf<String, Mutex>()
+    private val translationLocks = linkedMapOf<String, TranslationLock>()
     private val songwritersCacheGuard = Mutex()
     private val songwritersCache = linkedMapOf<String, List<String>>()
 
@@ -1027,7 +1039,7 @@ class LyricsRepository(
                 if (separateVocals && entry.isBackground) entry.text else translationSourceLine(entry)
             } + backgroundSources.map { it.second }
         val sourceWordsPerLine = nonEmpty.map { (_, entry) -> translationSourceWords(entry) } + backgroundSources.map { null }
-        val sourceHash = translationLines.joinToString("\n").hashCode().toString()
+        val sourceHash = lyricsTranslationSourceHash(translationLines)
         val skipLanguageDetection = forceAiTranslation || Settings.shared.lyricsAiActivationMode != "Automatic"
         if (aiTranslationAvailable && remoteTranslationAllowed && targetLanguage.isNotBlank() && translationRequested) {
             validateSavedAiModels()
@@ -1063,7 +1075,7 @@ class LyricsRepository(
                     null
                 } else {
                     val lockKey = "$videoId|$targetLanguage|$translationStyle|$sourceHash|$configKey"
-                    lockFor(lockKey).withLock {
+                    withTranslationLock(lockKey) {
                         val lockedCache =
                             if (refreshAiTranslation) {
                                 null
@@ -1316,17 +1328,37 @@ class LyricsRepository(
         return withContext(Dispatchers.Default) { enriched.map { it.withAlignedRomanizedWords() } }
     }
 
-    private suspend fun lockFor(key: String): Mutex =
-        translationLocksGuard.withLock {
-            translationLocks.getOrPut(key) {
-                if (translationLocks.size >= 20) {
-                    translationLocks.entries
-                        .firstOrNull { !it.value.isLocked }
-                        ?.let { translationLocks.remove(it.key) }
+    private suspend fun <T> withTranslationLock(
+        key: String,
+        block: suspend () -> T,
+    ): T {
+        val lock =
+            translationLocksGuard.withLock {
+                val entry = translationLocks.remove(key) ?: TranslationLock()
+                entry.references++
+                translationLocks[key] = entry
+                trimTranslationLocks()
+                entry
+            }
+        return try {
+            lock.mutex.withLock { block() }
+        } finally {
+            withContext(NonCancellable) {
+                translationLocksGuard.withLock {
+                    lock.references--
+                    trimTranslationLocks()
                 }
-                Mutex()
             }
         }
+    }
+
+    private fun trimTranslationLocks() {
+        if (translationLocks.size <= MAX_TRANSLATION_LOCKS) return
+        val iterator = translationLocks.entries.iterator()
+        while (translationLocks.size > MAX_TRANSLATION_LOCKS && iterator.hasNext()) {
+            if (iterator.next().value.references == 0) iterator.remove()
+        }
+    }
 
     private suspend fun validateSavedAiModels() {
         val catalog = aiModelCatalog ?: return
@@ -1722,6 +1754,7 @@ class LyricsRepository(
         const val PROVIDER_TIMEOUT_MS = 10_000L
         const val PROVIDER_RESULTS_CONCURRENCY = 12
         const val NEGATIVE_CACHE_TTL_MS = 7 * 24 * 60 * 60_000L
+        const val MAX_TRANSLATION_LOCKS = 20
     }
 }
 
