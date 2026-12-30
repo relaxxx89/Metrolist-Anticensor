@@ -771,6 +771,8 @@
     <string name="local_uncensor_exclude">Never replace this song</string>
     <string name="local_uncensor_reset">Restore automatic matching</string>
     <string name="local_uncensor_error">Choose a readable audio file or folder.</string>
+    <string name="uncensor_ios_session_original">Play original for this session</string>
+    <string name="uncensor_ios_session_original_desc">Skip local and SoundCloud replacements for this song until the app restarts. Takes effect on the next playback start.</string>
     <string name="uncensor_manager_stats">Local index: %1$d recordings in %2$d titles</string>
     <string name="uncensor_manager_stats_rules">Manual matches: %1$d · Exclusions: %2$d</string>
     <string name="uncensor_manager_rules_title">Manual matches and exclusions</string>
