@@ -3042,6 +3042,7 @@ fun getEntryProvider(
             StorageSettingsScreen(
                 onNavigateBack = { navigator.goBack() },
                 onNavigateToDownloads = { navigator.navigate(Screen.AutoPlaylist("downloaded")) },
+                onNavigateToUncensor = { navigator.navigate(Screen.SettingsPage(SettingsPageId.UNCENSOR)) },
             )
         }
     }.let { provider ->

@@ -3,20 +3,39 @@
  * Licensed under GPL-3.0 | See git history for contributors
  */
 
+@file:OptIn(ExperimentalMaterial3ExpressiveApi::class)
+
 package com.metrolist.desktop.ui.screens.settings
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import com.metrolist.desktop.state.playback.PlayerState
 import com.metrolist.desktop.storage.LocalUncensor
 import com.metrolist.desktop.storage.SoundCloudUncensor
 import com.metrolist.desktop.utils.pickDesktopDirectory
 import com.metrolist.desktop.utils.pickDesktopFile
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.error_title
+import com.metrolist.shared.generated.resources.error_unknown
 import com.metrolist.shared.generated.resources.local_uncensor
 import com.metrolist.shared.generated.resources.local_uncensor_auto_folder
 import com.metrolist.shared.generated.resources.local_uncensor_auto_stream
@@ -40,6 +59,7 @@ import com.metrolist.shared.generated.resources.local_uncensor_reset
 import com.metrolist.shared.generated.resources.local_uncensor_update
 import com.metrolist.shared.generated.resources.local_uncensor_update_error
 import com.metrolist.shared.generated.resources.now_playing
+import com.metrolist.shared.generated.resources.ok
 import com.metrolist.shared.generated.resources.uncensor_desktop_diag_catalog_summary
 import com.metrolist.shared.generated.resources.uncensor_desktop_diag_check_catalog
 import com.metrolist.shared.generated.resources.uncensor_desktop_diag_check_folder
@@ -56,9 +76,14 @@ import com.metrolist.shared.generated.resources.uncensor_desktop_diag_status_ok
 import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_local
 import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_stream
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.components.PopupContent
+import com.metrolist.shared.ui.settings.StorageConfirmationDialog
 import com.metrolist.shared.ui.settings.StorageSettingRow
+import com.metrolist.shared.ui.utils.verticalScrollWithDrag
 import com.metrolist.shared.uncensor.UncensorCatalog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
@@ -67,6 +92,55 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+
+@Composable
+internal fun LocalUncensorSettingsScreen(colorScheme: ColorScheme) {
+    val scope = rememberCoroutineScope()
+    var failureMessage by remember { mutableStateOf<StringResource?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun perform(
+        errorMessage: StringResource = Res.string.error_unknown,
+        action: suspend () -> Unit,
+    ) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failureMessage = errorMessage
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    MaterialTheme(colorScheme = colorScheme) {
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .verticalScrollWithDrag(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth())
+            LocalUncensorSettings(busy, ::perform)
+        }
+        PopupContent(failureMessage) { message ->
+            StorageConfirmationDialog(
+                stringResource(Res.string.error_title),
+                stringResource(message),
+                onDismiss = { failureMessage = null },
+                onConfirm = { failureMessage = null },
+                confirmLabel = stringResource(Res.string.ok),
+            )
+        }
+    }
+}
 
 @Composable
 internal fun LocalUncensorSettings(

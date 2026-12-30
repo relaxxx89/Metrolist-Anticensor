@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import com.metrolist.desktop.state.app.AppState
+import com.metrolist.desktop.state.app.UiState
 import com.metrolist.desktop.storage.LocalUncensor
 import com.metrolist.desktop.utils.pickDesktopFile
 import com.metrolist.shared.generated.resources.Res
@@ -21,10 +22,12 @@ import com.metrolist.shared.generated.resources.uncensor_menu_error
 import com.metrolist.shared.generated.resources.uncensor_menu_exclude
 import com.metrolist.shared.generated.resources.uncensor_menu_found
 import com.metrolist.shared.generated.resources.uncensor_menu_reset
+import com.metrolist.shared.generated.resources.uncensor_page_setup_action
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.PlayerMenuAction
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.settings.SettingsPageId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -105,7 +108,20 @@ internal fun uncensorMenuActions(
     song: SongItem,
     onDismiss: () -> Unit,
 ): List<PlayerMenuAction> {
-    if (!Settings.shared.localUncensorEnabled || !LocalUncensor.supports(song)) return emptyList()
+    if (!LocalUncensor.supports(song)) return emptyList()
+    if (!Settings.shared.localUncensorEnabled) {
+        return listOf(
+            PlayerMenuAction(
+                icon = MetrolistIcons.Outlined.Tune,
+                title = stringResource(Res.string.uncensor_page_setup_action),
+                onClick = {
+                    onDismiss()
+                    UiState.selectedSettingsPage = SettingsPageId.UNCENSOR
+                    UiState.showSettings = true
+                },
+            ),
+        )
+    }
     val state by rememberLocalUncensorState(song)
     val chooseTitle = stringResource(Res.string.uncensor_menu_choose_for, song.title)
 

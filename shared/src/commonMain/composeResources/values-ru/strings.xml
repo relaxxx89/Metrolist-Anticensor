@@ -3333,4 +3333,8 @@
     <string name="fix3_render_overwrite_message">Файл уже существует: %1$s. Заменить его результатом экспорта?</string>
     <string name="fix3_render_overwrite_action">Заменить</string>
     <string name="fix3_clear_history">Очистить историю</string>
+    <string name="uncensor_page_subtitle_off">Выкл. — настройте локальные замены</string>
+    <string name="uncensor_page_subtitle_on">Вкл. — откройте управление базой и файлами</string>
+    <string name="uncensor_page_open_settings">Открыть настройки Metrolist Uncensor</string>
+    <string name="uncensor_page_setup_action">Настроить Metrolist Uncensor</string>
 </resources>

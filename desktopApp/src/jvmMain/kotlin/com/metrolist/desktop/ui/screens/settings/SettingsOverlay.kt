@@ -88,6 +88,8 @@ import com.metrolist.shared.generated.resources.settings_playback_speed_locked_l
 import com.metrolist.shared.generated.resources.settings_storage_summary
 import com.metrolist.shared.generated.resources.settings_system_font_summary
 import com.metrolist.shared.generated.resources.settings_view_application_logs
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_off
+import com.metrolist.shared.generated.resources.uncensor_page_subtitle_on
 import com.metrolist.shared.model.ArtistSource
 import com.metrolist.shared.network.sharedHttpEngine
 import com.metrolist.shared.settings.FontOption
@@ -138,6 +140,7 @@ fun SettingsOverlay(colorScheme: ColorScheme) {
     val customPages =
         buildSet {
             add(SettingsPageId.STORAGE)
+            add(SettingsPageId.UNCENSOR)
             add(SettingsPageId.BACKUP_RESTORE)
             add(SettingsPageId.UPDATES)
             add(SettingsPageId.ABOUT)
@@ -382,6 +385,14 @@ fun SettingsOverlay(colorScheme: ColorScheme) {
             }
 
         val storageSummary = storageSizes?.let { (used, free) -> stringResource(Res.string.settings_storage_summary, used, free) }
+        val uncensorSummary =
+            stringResource(
+                if (Settings.shared.localUncensorEnabled) {
+                    Res.string.uncensor_page_subtitle_on
+                } else {
+                    Res.string.uncensor_page_subtitle_off
+                },
+            )
 
         Card(
             modifier =
@@ -449,6 +460,7 @@ fun SettingsOverlay(colorScheme: ColorScheme) {
                         },
                         rememberMetroEqProfilePicker = { onPicked -> rememberMetroEqProfilePicker(onPicked) },
                         storageSummary = storageSummary,
+                        uncensorSummary = uncensorSummary,
                         onClose = {
                             UiState.showSettings = false
                             UiState.openDevtoolsSettingsRequested = false
@@ -571,7 +583,7 @@ fun SettingsOverlay(colorScheme: ColorScheme) {
                         privacyDiagnosticActions = privacyDiagnosticActions,
                         fontPrimaryActions = fontPrimaryActions,
                         fontDownloadActions = fontDownloadActions,
-                        pageContent = { page, _, _ ->
+                        pageContent = { page, _, onNavigate ->
                             when (page) {
                                 SettingsPageId.STORAGE -> {
                                     StorageSettingsScreen(
@@ -580,7 +592,12 @@ fun SettingsOverlay(colorScheme: ColorScheme) {
                                             UiState.showSettings = false
                                             LibraryState.navigateToAutoPlaylist("downloaded")
                                         },
+                                        onNavigateToUncensor = { onNavigate(SettingsPageId.UNCENSOR) },
                                     )
+                                }
+
+                                SettingsPageId.UNCENSOR -> {
+                                    LocalUncensorSettingsScreen(colorScheme)
                                 }
 
                                 SettingsPageId.BACKUP_RESTORE -> {

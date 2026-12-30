@@ -6443,4 +6443,8 @@
     <string name="fix3_render_overwrite_message">A file already exists at %1$s. Replace it with the slowed + reverb render?</string>
     <string name="fix3_render_overwrite_action">Replace</string>
     <string name="fix3_clear_history">Clear history</string>
+    <string name="uncensor_page_subtitle_off">Off — set up local replacements</string>
+    <string name="uncensor_page_subtitle_on">On — open to manage catalog &amp; files</string>
+    <string name="uncensor_page_open_settings">Open Metrolist Uncensor settings</string>
+    <string name="uncensor_page_setup_action">Set up Metrolist Uncensor</string>
 </resources>
