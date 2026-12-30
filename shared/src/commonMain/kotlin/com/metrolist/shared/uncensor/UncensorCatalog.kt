@@ -45,7 +45,6 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 
 object UncensorCatalog {
-    private const val MAX_BYTES = 8_000_000
     internal const val MAX_TOTAL_BYTES = 16_000_000L
 
     data class SourceStatus(
@@ -70,7 +69,16 @@ object UncensorCatalog {
 
     private class RefreshBudget(
         var remainingBytes: Long,
-    )
+    ) {
+        var exhausted: Boolean = false
+            private set
+
+        val isExhausted: Boolean get() = exhausted || remainingBytes <= 0L
+
+        fun exhaust() {
+            exhausted = true
+        }
+    }
 
     private class CatalogByteCapException(
         message: String,
@@ -124,7 +132,12 @@ object UncensorCatalog {
                         if (!enabled) return@collectLatest
                         while (true) {
                             try {
-                                refreshGroup(settings, ::fetchCatalog, extra, RefreshBudget(MAX_TOTAL_BYTES))
+                                refreshGroup(
+                                    settings,
+                                    { url, etag, maxBytes -> fetchCatalog(url, etag, maxBytes) },
+                                    extra,
+                                    RefreshBudget(MAX_TOTAL_BYTES),
+                                )
                                 delay(6.hours)
                             } catch (error: CancellationException) {
                                 throw error
@@ -139,7 +152,7 @@ object UncensorCatalog {
     }
 
     suspend fun refresh(settings: Settings = Settings.shared) {
-        refreshConditional(settings) { url, etag -> fetchCatalog(url, etag) }
+        refreshWithBudget(settings, MAX_TOTAL_BYTES) { url, etag, maxBytes -> fetchCatalog(url, etag, maxBytes) }
     }
 
     internal suspend fun refresh(
@@ -154,16 +167,33 @@ object UncensorCatalog {
         maxTotalBytes: Long = MAX_TOTAL_BYTES,
         fetch: suspend (String, String?) -> CatalogFetchResult,
     ) {
+        refreshWithBudget(settings, maxTotalBytes) { url, etag, _ -> fetch(url, etag) }
+    }
+
+    internal suspend fun refreshWithBudget(
+        settings: Settings,
+        maxTotalBytes: Long = MAX_TOTAL_BYTES,
+        fetch: suspend (String, String?, Long) -> CatalogFetchResult,
+    ) {
         withContext(Dispatchers.IO) {
             val budget = RefreshBudget(maxTotalBytes)
             var failure: Exception? = null
-            for (extra in listOf(false, true)) {
+            for ((index, extra) in listOf(false, true).withIndex()) {
                 try {
                     refreshGroup(settings, fetch, extra, budget)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
                     failure = error
+                }
+                if (budget.isExhausted) {
+                    if (failure == null && index == 0 && settings.localUncensorExtended) {
+                        val error = CatalogByteCapException("Catalog refresh byte cap exhausted")
+                        recordSourceFailure(extraSources.first().first, error)
+                        publishStatus(settings)
+                        failure = error
+                    }
+                    break
                 }
             }
             failure?.let { throw it }
@@ -172,7 +202,7 @@ object UncensorCatalog {
 
     private suspend fun refreshGroup(
         settings: Settings,
-        fetch: suspend (String, String?) -> CatalogFetchResult,
+        fetch: suspend (String, String?, Long) -> CatalogFetchResult,
         extra: Boolean,
         budget: RefreshBudget,
     ) = refreshLock.withLock {
@@ -183,11 +213,15 @@ object UncensorCatalog {
             currentCoroutineContext().ensureActive()
             if (!settings.localUncensorEnabled || (extra && !settings.localUncensorExtended)) return@withLock
             try {
-                if (budget.remainingBytes <= 0L) throw CatalogByteCapException("Catalog refresh byte cap exhausted")
-                var response = fetch(url, sourceEtags[url])
+                if (budget.isExhausted) {
+                    budget.exhaust()
+                    throw CatalogByteCapException("Catalog refresh byte cap exhausted")
+                }
+                val maxBytes = budget.remainingBytes
+                var response = fetch(url, sourceEtags[url], maxBytes)
                 // A persisted ETag from a previous process has no per-source rows yet; fetch the body instead.
                 if (response.notModified && sourceRows[url] == null) {
-                    response = fetch(url, null)
+                    response = fetch(url, null, maxBytes)
                 }
                 if (response.notModified) {
                     val cached = sourceRows[url] ?: error("Catalog not modified without cached rows: $url")
@@ -198,6 +232,7 @@ object UncensorCatalog {
                     val body = response.body ?: error("Catalog request failed: $url")
                     val bytes = body.encodeToByteArray().size.toLong()
                     if (bytes > budget.remainingBytes) {
+                        budget.exhaust()
                         throw CatalogByteCapException("Catalog refresh byte cap exceeded at $url")
                     }
                     budget.remainingBytes -= bytes
@@ -211,6 +246,7 @@ object UncensorCatalog {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (error is CatalogByteCapException) budget.exhaust()
                 lastError = error
                 recordSourceFailure(url, error)
                 if (error is CatalogByteCapException) break
@@ -288,6 +324,7 @@ object UncensorCatalog {
     private suspend fun fetchCatalog(
         url: String,
         etag: String?,
+        maxBytes: Long,
     ): CatalogFetchResult =
         client
             .prepareGet(url) {
@@ -302,8 +339,11 @@ object UncensorCatalog {
                     }
 
                     response.status.isSuccess() -> {
-                        val body = response.bodyAsTextLimited(MAX_BYTES)
-                        checkNotNull(body) { "Catalog response is too large: $url" }
+                        val limit = minOf(maxBytes, Int.MAX_VALUE.toLong()).toInt()
+                        if (limit <= 0) throw CatalogByteCapException("Catalog refresh byte cap exhausted")
+                        val body =
+                            response.bodyAsTextLimited(limit)
+                                ?: throw CatalogByteCapException("Catalog refresh byte cap exceeded at $url")
                         CatalogFetchResult(
                             body = body,
                             etag = response.headers[HttpHeaders.ETag],

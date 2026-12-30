@@ -3326,4 +3326,10 @@
     <string name="uncensor_android_next_play">Применится при следующем воспроизведении. Сейчас переключение недоступно.</string>
     <string name="audit2_offline_skipped">Пропущено: недоступно офлайн</string>
     <string name="audit2_offline_paused">Пауза: недоступно офлайн</string>
+    <string name="fix3_proxy_https_unsupported">HTTPS-прокси не поддерживается и игнорируется. Выберите HTTP или SOCKS5.</string>
+    <string name="fix3_proxy_socks_no_auth">Имя пользователя и пароль не используются с прокси SOCKS5.</string>
+    <string name="fix3_render_invalid_destination">Выберите файл назначения, отличный от исходного файла.</string>
+    <string name="fix3_render_overwrite_title">Перезаписать существующий файл?</string>
+    <string name="fix3_render_overwrite_message">Файл уже существует: %1$s. Заменить его результатом экспорта?</string>
+    <string name="fix3_render_overwrite_action">Заменить</string>
 </resources>

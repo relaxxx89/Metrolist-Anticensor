@@ -51,11 +51,12 @@ class FFmpegLogCallback : LogCallback() {
                 val sb = StringBuilder("$command rejected some options:")
                 var e: AVDictionaryEntry? = null
                 while (av_dict_iterate(options, e).also { e = it } != null) {
-                    sb
-                        .append("\tOption: ")
-                        .append(e?.key()?.string)
-                        .append(", value: ")
-                        .append(e?.value()?.string)
+                    val key = e?.key()?.string
+                    sb.append("\tOption: ").append(key)
+                    // Proxy option values carry credentials; log only the option name.
+                    if (key != null && !key.equals("proxy", ignoreCase = true) && !key.endsWith("_proxy", ignoreCase = true)) {
+                        sb.append(", value: ").append(e?.value()?.string)
+                    }
                 }
                 Logger.i("FFmpeg", redactDiagnosticText(sb.toString()))
             }

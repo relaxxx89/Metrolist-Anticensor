@@ -247,7 +247,11 @@ class UncensorCatalogTest {
     @Test
     fun refreshStopsWhenTotalBytesCapIsExceeded() =
         runTest {
-            val settings = Settings(MapSettings()).apply { localUncensorEnabled = true }
+            val settings =
+                Settings(MapSettings()).apply {
+                    localUncensorEnabled = true
+                    localUncensorExtended = true
+                }
             val firstUrl = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md"
             val secondUrl = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/README.md"
             val firstBody = catalogBody(firstUrl)
@@ -262,6 +266,7 @@ class UncensorCatalogTest {
             }
             assertEquals(2, fetched.size)
             assertEquals(firstUrl, fetched.first())
+            assertTrue(fetched.none { it.contains("SpotifyLibertyDB") })
             assertEquals("One\tSong", settings.localUncensorCatalog)
             assertEquals(
                 null,
@@ -275,5 +280,44 @@ class UncensorCatalogTest {
                     .lastError
                     ?.contains("byte cap") == true,
             )
+        }
+
+    @Test
+    fun aggregateBudgetBoundsEachFetchAndStopsBeforeExtendedGroup() =
+        runTest {
+            val settings =
+                Settings(MapSettings()).apply {
+                    localUncensorEnabled = true
+                    localUncensorExtended = true
+                }
+            val baseFirst = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md"
+            val baseSecond = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/README.md"
+            val firstBody = catalogBody(baseFirst)
+            val firstBytes = firstBody.encodeToByteArray().size.toLong()
+            val maxTotalBytes = firstBytes + 12L
+            val fetched = mutableListOf<String>()
+            val limits = mutableListOf<Long>()
+            val fetch: suspend (String, String?, Long) -> UncensorCatalog.CatalogFetchResult = { url, _, maxBytes ->
+                fetched += url
+                limits += maxBytes
+                if (url == baseFirst) {
+                    UncensorCatalog.CatalogFetchResult(body = firstBody)
+                } else {
+                    UncensorCatalog.CatalogFetchResult(body = "x".repeat(maxBytes.toInt() + 1))
+                }
+            }
+            assertFailsWith<Exception> {
+                UncensorCatalog.refreshWithBudget(settings, maxTotalBytes, fetch)
+            }
+            assertEquals(listOf(baseFirst, baseSecond), fetched)
+            assertEquals(listOf(maxTotalBytes, 12L), limits)
+            assertTrue(fetched.none { it.contains("SpotifyLibertyDB") })
+            assertTrue(
+                UncensorCatalog.status.value.sources
+                    .getValue(baseSecond)
+                    .lastError
+                    ?.contains("byte cap") == true,
+            )
+            assertEquals("One\tSong", settings.localUncensorCatalog)
         }
 }
