@@ -39,7 +39,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 object DesktopUpdateManager {
-    private const val API_BASE = "https://api.github.com/repos/MetrolistGroup/Metrolist"
+    private const val API_BASE = "https://api.github.com/repos/$FORK_REPOSITORY"
     internal const val RELEASES_URL = "$API_BASE/releases?per_page=50"
     private const val REGISTRY_PATH = "Software\\Metrolist\\Desktop"
     private const val MAX_MANAGER_BYTES = 128L * 1024 * 1024
@@ -92,11 +92,11 @@ object DesktopUpdateManager {
     suspend fun cachedReleases(): List<GitHubDesktopRelease> =
         withContext(Dispatchers.IO) {
             runCatching {
-                if (Settings.shared.updateCacheSource != "desktop-github-releases-metrolist-v1") {
+                if (Settings.shared.updateCacheSource != "desktop-github-releases-metrolist-anticensor-v1") {
                     Settings.shared.cachedUpdateReleasesJson = ""
                     Settings.shared.lastUpdateCheckTimestamp = 0L
                     Settings.shared.lastUpdateCheckAttemptTimestamp = 0L
-                    Settings.shared.updateCacheSource = "desktop-github-releases-metrolist-v1"
+                    Settings.shared.updateCacheSource = "desktop-github-releases-metrolist-anticensor-v1"
                 }
                 parseReleases(Settings.shared.cachedUpdateReleasesJson)
             }.getOrDefault(emptyList())
@@ -311,9 +311,29 @@ data class GitHubDesktopRelease(
             assets.firstOrNull { asset ->
                 asset.state == "uploaded" &&
                     when {
-                        OsUtil.isWindows -> asset.name.endsWith("-windows.zip")
-                        OsUtil.isMac -> asset.name.endsWith("-macos-${desktopArchitecture()}.dmg", ignoreCase = true)
-                        else -> asset.name.endsWith("-linux-${desktopArchitecture()}.AppImage")
+                        OsUtil.isWindows -> {
+                            asset.name.endsWith("-windows.zip", ignoreCase = true) ||
+                                (
+                                    asset.name.contains("-windows-${desktopArchitecture()}-", ignoreCase = true) &&
+                                        asset.name.endsWith(".zip", ignoreCase = true)
+                                )
+                        }
+
+                        OsUtil.isMac -> {
+                            asset.name.endsWith("-macos-${desktopArchitecture()}.dmg", ignoreCase = true) ||
+                                (
+                                    asset.name.contains("-macos-${desktopArchitecture()}-", ignoreCase = true) &&
+                                        asset.name.endsWith(".dmg", ignoreCase = true)
+                                )
+                        }
+
+                        else -> {
+                            asset.name.endsWith("-linux-${desktopArchitecture()}.AppImage", ignoreCase = true) ||
+                                (
+                                    asset.name.contains("-linux-${desktopArchitecture()}-", ignoreCase = true) &&
+                                        asset.name.endsWith(".AppImage", ignoreCase = true)
+                                )
+                        }
                     }
             }
     val installer: GitHubDesktopAsset?
@@ -329,7 +349,7 @@ data class GitHubDesktopRelease(
         }
     val url: String get() =
         nightlyAsset?.takeIf { isNightly }?.downloadUrl
-            ?: "https://github.com/MetrolistGroup/Metrolist/releases/tag/$tagName"
+            ?: "https://github.com/$FORK_REPOSITORY/releases/tag/$tagName"
 
     internal fun canInstall(registeredInstallation: Boolean): Boolean =
         registeredInstallation &&
@@ -337,7 +357,7 @@ data class GitHubDesktopRelease(
             if (isNightly) {
                 prerelease && installer?.digest != null
             } else {
-                !prerelease && ReleaseVersion.parse(version)?.prerelease?.isEmpty() == true
+                !prerelease && isStableDesktopVersion(version) && installer?.digest != null
             }
 }
 
@@ -361,10 +381,29 @@ internal fun parseGitHubSHA256(value: String?): ByteArray {
 internal fun isNewerDesktopVersion(
     candidate: String,
     current: String,
-): Boolean {
-    val candidateVersion = ReleaseVersion.parse(candidate) ?: return false
-    val currentVersion = ReleaseVersion.parse(current) ?: return false
-    return candidateVersion > currentVersion
+): Boolean = compareDesktopVersions(candidate, current) > 0
+
+/**
+ * Compares versions as update candidates without treating a fork build suffix as a newer release on a plain app
+ * version. The build number only breaks ties when both sides carry one.
+ */
+internal fun compareDesktopVersions(
+    candidate: String,
+    current: String,
+): Int {
+    val candidateVersion = parseDesktopReleaseVersion(candidate) ?: return 0
+    val currentVersion = parseDesktopReleaseVersion(current) ?: return 0
+    candidateVersion.version
+        .compareTo(currentVersion.version)
+        .takeIf { it != 0 }
+        ?.let { return it }
+    val candidateBuild = candidateVersion.build
+    val currentBuild = currentVersion.build
+    return when {
+        candidateBuild == null -> if (currentBuild == null) 0 else -1
+        currentBuild == null -> 0
+        else -> candidateBuild.compareTo(currentBuild)
+    }
 }
 
 private data class DesktopInstallation(
@@ -409,7 +448,28 @@ internal fun desktopUpdateCheckIsDue(
     now: Long,
 ): Boolean = lastAttempt !in 1..now || now - lastAttempt >= 60 * 60 * 1_000L
 
+private const val FORK_REPOSITORY = "relaxxx89/Metrolist-Anticensor"
 private const val NIGHTLY_WINDOWS_INSTALLER = "Metrolist-Installer-windows-x64.exe"
+private val BUILD_SUFFIX_PATTERN = Regex("^(v?[0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)$")
+
+private data class ParsedDesktopReleaseVersion(
+    val version: ReleaseVersion,
+    val build: Int?,
+)
+
+private fun parseDesktopReleaseVersion(value: String): ParsedDesktopReleaseVersion? {
+    val match = BUILD_SUFFIX_PATTERN.matchEntire(value)
+    val base = match?.groupValues?.get(1) ?: value
+    val build =
+        if (match == null) {
+            null
+        } else {
+            match.groupValues[2].toIntOrNull() ?: return null
+        }
+    return ParsedDesktopReleaseVersion(ReleaseVersion.parse(base) ?: return null, build)
+}
+
+private fun isStableDesktopVersion(value: String): Boolean = parseDesktopReleaseVersion(value)?.version?.prerelease?.isEmpty() == true
 
 // Each manager installs only its own architecture's portable ZIP, so updates keep the installed architecture.
 private fun windowsInstallerName(version: String): String = "metrolist-installer-windows-${desktopArchitecture()}-$version.exe"
