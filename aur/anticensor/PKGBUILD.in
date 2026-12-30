@@ -2,7 +2,7 @@
 pkgname=metrolist-anticensor-bin
 pkgver=@VERSION@
 pkgrel=@PKGREL@
-pkgdesc='YouTube Music desktop client with local recording replacements and SoundCloud fallback'
+pkgdesc='Unofficial Metrolist fork for YouTube Music with local recording replacements and SoundCloud fallback'
 arch=('x86_64')
 url='https://github.com/@REPOSITORY@'
 license=('GPL-3.0-only')
