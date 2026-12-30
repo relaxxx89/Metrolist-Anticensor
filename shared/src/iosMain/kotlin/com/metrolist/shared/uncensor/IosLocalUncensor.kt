@@ -10,10 +10,18 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
+import com.metrolist.shared.network.bodyAsTextLimited
+import com.metrolist.shared.network.createHttpClient
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.settings.IosNativeFiles
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.youtube.playback.PlaybackResource
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import io.ktor.utils.io.cancel
+import io.ktor.utils.io.readAvailable
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.cinterop.BetaInteropApi
@@ -27,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,8 +48,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import platform.AVFoundation.AVMetadataCommonKeyArtist
+import platform.AVFoundation.AVMetadataCommonKeyTitle
+import platform.AVFoundation.AVMetadataItem
 import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.commonKey
+import platform.AVFoundation.commonMetadata
 import platform.AVFoundation.duration
+import platform.AVFoundation.stringValue
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSData
@@ -71,15 +86,20 @@ internal object IosLocalUncensor {
     const val PROFILE_ID = "local-uncensor"
 
     // Only containers iOS AVPlayer decodes directly; other formats would fail playback without fallback.
-    val extensions = listOf("mp3", "m4a", "aac", "wav")
+    // Ogg/Opus are excluded because AVFoundation does not decode Ogg containers; FLAC is supported by AVPlayer.
+    val extensions = listOf("mp3", "m4a", "aac", "wav", "flac")
     private val extensionSet = extensions.toSet()
     private const val TAG = "IosLocalUncensor"
     private const val MAX_SCAN_DEPTH = 16
     private const val MAX_SCAN_FILES = 20_000
     private const val MIN_AUDIO_BYTES = 1024L
     private const val MAX_AUDIO_BYTES = 512L * 1024L * 1024L
+    private const val MAX_HLS_PLAYLIST_BYTES = 1_000_000
+    private const val MAX_HLS_SEGMENTS = 2_000
+    private const val HLS_AUDIO_EXTENSION = "m4a"
     private val scanInterval = 30.seconds
     private val json = Json { ignoreUnknownKeys = true }
+    private val httpClient by lazy { createHttpClient() }
 
     private val startLock = SynchronizedObject()
     private var startedScope: CoroutineScope? = null
@@ -94,6 +114,8 @@ internal object IosLocalUncensor {
     private var loudnessStore: UncensorLoudnessStore? = null
     private val excludedLock = SynchronizedObject()
     private val excludedSongIds = mutableSetOf<String>()
+    private val sessionOriginalLock = SynchronizedObject()
+    private val sessionOriginalIds = mutableSetOf<String>()
 
     internal data class Library(
         val folderLabel: String,
@@ -186,6 +208,17 @@ internal object IosLocalUncensor {
 
     private fun isExcluded(songId: String): Boolean = synchronized(excludedLock) { songId in excludedSongIds }
 
+    fun isSessionOriginal(songId: String): Boolean = synchronized(sessionOriginalLock) { songId in sessionOriginalIds }
+
+    fun setSessionOriginal(
+        songId: String,
+        original: Boolean,
+    ) {
+        synchronized(sessionOriginalLock) {
+            if (original) sessionOriginalIds.add(songId) else sessionOriginalIds.remove(songId)
+        }
+    }
+
     private fun ensureFolder(): String? {
         val path = folderPath
         if (path.isEmpty()) return null
@@ -247,6 +280,10 @@ internal object IosLocalUncensor {
                 if (recording != null) recordings[path] = recording
             }
         }
+        synchronized(scanCacheLock) {
+            val gone = scanCache.keys.filterNot { fileManager.fileExistsAtPath(it) }
+            gone.forEach(scanCache::remove)
+        }
         val byTitle = recordings.values.groupBy { it.identity.lookup }
         return Library(folderPath, byTitle)
     }
@@ -263,7 +300,17 @@ internal object IosLocalUncensor {
                 CMTimeGetSeconds(asset.duration)
                     .takeIf { it.isFinite() && it > 0.0 }
                     ?.toLong()
-            seconds?.let { UncensorAudioTags(seconds = it) }
+            var artist: String? = null
+            var title: String? = null
+            for (item in asset.commonMetadata.filterIsInstance<AVMetadataItem>()) {
+                val value = item.stringValue?.trim()?.takeIf(String::isNotEmpty) ?: continue
+                when (item.commonKey) {
+                    AVMetadataCommonKeyArtist -> if (artist == null) artist = value
+                    AVMetadataCommonKeyTitle -> if (title == null) title = value
+                }
+            }
+            UncensorAudioTags(artist = artist, title = title, seconds = seconds)
+                .takeUnless { it.artist == null && it.title == null && it.seconds == null }
         }.getOrNull()
 
     private fun mimeTypeFromName(name: String): String? =
@@ -271,6 +318,7 @@ internal object IosLocalUncensor {
             "mp3" -> "audio/mpeg"
             "wav" -> "audio/wav"
             "m4a", "aac" -> "audio/mp4"
+            "flac" -> "audio/flac"
             else -> null
         }
 
@@ -359,6 +407,7 @@ internal object IosLocalUncensor {
         relativeName: String?,
     ) {
         synchronized(excludedLock) { excludedSongIds.remove(id) }
+        setSessionOriginal(id, original = false)
         if (relativeName != null) {
             val path = resolveRelative(relativeName) ?: error("Invalid relative file name")
             require(isAudioFile(path, relativeName)) { "The file is not a readable audio file" }
@@ -368,6 +417,7 @@ internal object IosLocalUncensor {
 
     fun reset(id: String) {
         updateRules { it - id }
+        setSessionOriginal(id, original = false)
     }
 
     fun supports(song: SongItem): Boolean =
@@ -449,14 +499,19 @@ internal object IosLocalUncensor {
             loudnessStoreLocked().get(key, size, modified)
         }
 
-    private fun updateLoudness(update: (UncensorLoudnessStore) -> Boolean) {
+    private fun updateLoudness(update: (UncensorLoudnessStore) -> Boolean): Boolean =
         synchronized(loudnessLock) {
             val store = loudnessStoreLocked()
-            if (update(store)) {
-                loudnessPath?.let { writeTextFile(it, store.serialize()) }
+            if (!update(store)) return@synchronized false
+            val path = loudnessPath
+            if (path == null) {
+                Logger.w(TAG, "Could not persist uncensor loudness cache: no storage path")
+                return@synchronized false
             }
+            val written = writeTextFile(path, store.serialize())
+            if (!written) Logger.w(TAG, "Could not persist uncensor loudness cache")
+            written
         }
-    }
 
     suspend fun recordMeasuredLoudness(
         resource: PlaybackResource,
@@ -545,10 +600,13 @@ internal object IosLocalUncensor {
                     Logger.w(TAG, "Could not resolve SoundCloud track for ${song.id}", error)
                     null
                 } ?: return@withContext false
-            if (resolved.isHls || resolved.mimeType.orEmpty().contains("mpegurl", ignoreCase = true)) {
-                return@withContext false
-            }
-            val extension = soundCloudExtension(resolved.mimeType) ?: return@withContext false
+            val isHls = resolved.isHls || resolved.mimeType.orEmpty().contains("mpegurl", ignoreCase = true)
+            val extension =
+                if (isHls) {
+                    HLS_AUDIO_EXTENSION
+                } else {
+                    soundCloudExtension(resolved.mimeType) ?: return@withContext false
+                }
             val stem = fileStem(song)
             val temporaryPath = "$folder/.$stem-${NSUUID().UUIDString}.part"
             val destination = "$folder/$stem.$extension"
@@ -561,11 +619,16 @@ internal object IosLocalUncensor {
                 val file = NSFileHandle.fileHandleForWritingAtPath(temporaryPath) ?: error("Could not open audio file")
                 val ok =
                     try {
-                        SoundCloudStreamResolver.downloadProgressive(song) { bytes -> writeChunk(file, bytes) }
+                        if (isHls) {
+                            downloadHls(resolved.streamUrl, resolved.headers, file)
+                        } else {
+                            SoundCloudStreamResolver.downloadProgressive(song) { bytes -> writeChunk(file, bytes) }
+                        }
                     } finally {
                         runCatching { file.closeFile() }
                     }
                 if (!ok) return@withContext false
+                check(fileSize(temporaryPath) > 0L) { "Audio download was empty" }
                 if (fileManager.fileExistsAtPath(destination)) {
                     fileManager.removeItemAtPath(destination, error = null)
                 }
@@ -660,6 +723,130 @@ internal object IosLocalUncensor {
             result = result.dropLast(if (result.length >= 2 && result[result.length - 2].isHighSurrogate()) 2 else 1)
         }
         return result.trimEnd('.', ' ')
+    }
+
+    // Conservative HLS support: an unencrypted media playlist or the first master-playlist variant,
+    // a single EXT-X-MAP init segment, no byte ranges, and at most 2000 segments. The assembled
+    // unencrypted fMP4/AAC stream is saved as .m4a; other codecs or containers may not play.
+    private suspend fun downloadHls(
+        manifestUrl: String,
+        headers: Map<String, String>,
+        file: NSFileHandle,
+    ): Boolean {
+        val first = fetchHlsPlaylist(manifestUrl, headers) ?: return false
+        if (hasHlsEncryption(first)) return false
+        val (effectiveUrl, manifest) =
+            if (!first.contains("#EXTINF:") && first.contains("#EXT-X-STREAM-INF")) {
+                val variant = firstHlsVariantUrl(first, manifestUrl) ?: return false
+                val variantManifest = fetchHlsPlaylist(variant, headers) ?: return false
+                if (hasHlsEncryption(variantManifest)) return false
+                variant to variantManifest
+            } else {
+                manifestUrl to first
+            }
+        if (!manifest.trimStart().startsWith("#EXTM3U")) return false
+        val segments = mutableListOf<String>()
+        var initUrl: String? = null
+        for (rawLine in manifest.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-BYTERANGE")) return false
+            if (line.startsWith("#EXT-X-MAP:")) {
+                if (initUrl != null || line.contains("BYTERANGE=")) return false
+                initUrl = extractHlsUriAttribute(line) ?: return false
+            } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                segments += resolveRelativeUrl(effectiveUrl, line)
+            }
+        }
+        if (segments.isEmpty() || segments.size > MAX_HLS_SEGMENTS) return false
+        var totalBytes = 0L
+        initUrl?.let { init ->
+            val written =
+                downloadHlsSegment(
+                    resolveRelativeUrl(effectiveUrl, init),
+                    headers,
+                    file,
+                    MAX_AUDIO_BYTES - totalBytes,
+                )
+            if (written <= 0L) return false
+            totalBytes += written
+        }
+        for (segment in segments) {
+            currentCoroutineContext().ensureActive()
+            if (totalBytes >= MAX_AUDIO_BYTES) return false
+            val written = downloadHlsSegment(segment, headers, file, MAX_AUDIO_BYTES - totalBytes)
+            if (written <= 0L) return false
+            totalBytes += written
+        }
+        return totalBytes > 0L
+    }
+
+    private suspend fun fetchHlsPlaylist(
+        url: String,
+        headers: Map<String, String>,
+    ): String? =
+        httpClient
+            .prepareGet(url) {
+                headers.forEach { (name, value) -> header(name, value) }
+            }.execute { response ->
+                if (response.status.value !in 200..299) return@execute null
+                response.bodyAsTextLimited(MAX_HLS_PLAYLIST_BYTES)
+            }
+
+    private suspend fun downloadHlsSegment(
+        url: String,
+        headers: Map<String, String>,
+        file: NSFileHandle,
+        maxBytes: Long,
+    ): Long =
+        httpClient
+            .prepareGet(url) {
+                headers.forEach { (name, value) -> header(name, value) }
+            }.execute { response ->
+                if (response.status.value !in 200..299) return@execute -1L
+                val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                if (declaredLength != null && declaredLength > maxBytes) return@execute -1L
+                val channel = response.bodyAsChannel()
+                var written = 0L
+                try {
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = channel.readAvailable(buffer, 0, buffer.size)
+                        if (count < 0) break
+                        if (count == 0) continue
+                        written += count
+                        if (written > maxBytes) return@execute -1L
+                        writeChunk(file, if (count == buffer.size) buffer.copyOf() else buffer.copyOf(count))
+                    }
+                    written
+                } finally {
+                    channel.cancel(null)
+                }
+            }
+
+    private fun hasHlsEncryption(manifest: String): Boolean =
+        manifest.lineSequence().any { it.trim().startsWith("#EXT-X-KEY", ignoreCase = true) }
+
+    private fun firstHlsVariantUrl(
+        manifest: String,
+        baseUrl: String,
+    ): String? {
+        val lines = manifest.lineSequence().map(String::trim).toList()
+        val index = lines.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
+        if (index < 0) return null
+        return lines
+            .drop(index + 1)
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+            ?.let { resolveRelativeUrl(baseUrl, it) }
+    }
+
+    private fun extractHlsUriAttribute(line: String): String? {
+        val start = line.indexOf("URI=\"")
+        if (start < 0) return null
+        val rest = line.substring(start + 5)
+        val end = rest.indexOf('"')
+        if (end < 0) return null
+        return rest.substring(0, end).takeIf(String::isNotBlank)
     }
 
     private fun soundCloudExtension(mimeType: String?): String? {

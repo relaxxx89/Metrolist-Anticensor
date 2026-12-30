@@ -3503,7 +3503,7 @@ internal class IosPlaybackController(
         refresh: Boolean = false,
     ): PlaybackResource {
         val connected = PlaybackNetworkStateStore.current.connected
-        if (uncensorAllowed() && !refresh) {
+        if (uncensorAllowed() && !refresh && !IosLocalUncensor.isSessionOriginal(song.id)) {
             val replacement =
                 try {
                     withContext(Dispatchers.IO) {

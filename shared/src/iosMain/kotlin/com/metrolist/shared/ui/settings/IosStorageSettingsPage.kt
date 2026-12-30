@@ -72,6 +72,9 @@ import com.metrolist.shared.generated.resources.max_song_cache_size
 import com.metrolist.shared.generated.resources.now_playing
 import com.metrolist.shared.generated.resources.ok
 import com.metrolist.shared.generated.resources.song_cache
+import com.metrolist.shared.generated.resources.uncensor_ios_session_original
+import com.metrolist.shared.generated.resources.uncensor_ios_session_original_desc
+import com.metrolist.shared.generated.resources.uncensor_manager_stats
 import com.metrolist.shared.generated.resources.unlimited
 import com.metrolist.shared.playback.IosNowPlayingAnimatedArtworkCache
 import com.metrolist.shared.settings.Settings
@@ -142,6 +145,7 @@ fun IosStorageSettingsPage(
     var uncensorAutoStream by remember { mutableStateOf(Settings.shared.localUncensorAutoStream) }
     var uncensorExtended by remember { mutableStateOf(Settings.shared.localUncensorExtended) }
     var uncensorRevision by remember { mutableIntStateOf(0) }
+    var sessionOriginalRevision by remember { mutableIntStateOf(0) }
     var uncensorBusy by remember { mutableStateOf(false) }
     var uncensorError by remember { mutableStateOf<String?>(null) }
     val rules = remember(uncensorRevision) { IosLocalUncensor.rules() }
@@ -162,6 +166,10 @@ fun IosStorageSettingsPage(
                     val matchedName = runCatching { IosLocalUncensor.localMatchName(song) }.getOrNull()
                     listed to matchedName
                 }
+        }
+    val sessionOriginal =
+        remember(currentSong?.id, uncensorRevision, sessionOriginalRevision) {
+            currentSong?.id?.let { IosLocalUncensor.isSessionOriginal(it) } == true
         }
 
     suspend fun refreshImageUsage() {
@@ -409,7 +417,7 @@ fun IosStorageSettingsPage(
                     } else {
                         stringResource(Res.string.local_uncensor_count, catalogCount)
                     },
-                    isLast = true,
+                    isLast = false,
                     enabled = !uncensorBusy,
                     onClick = {
                         uncensorBusy = true
@@ -427,6 +435,14 @@ fun IosStorageSettingsPage(
                             }
                         }
                     },
+                )
+                StorageSettingRow(
+                    stringResource(Res.string.local_uncensor_count, catalogCount),
+                    isLast = false,
+                )
+                StorageSettingRow(
+                    stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
+                    isLast = true,
                 )
             }
         }
@@ -525,12 +541,24 @@ fun IosStorageSettingsPage(
                             )
                             StorageSettingRow(
                                 stringResource(Res.string.local_uncensor_exclude),
-                                isLast = song.id !in rules,
+                                isLast = false,
                                 enabled = !uncensorBusy,
                                 onClick = {
                                     IosLocalUncensor.setRule(song.id, null)
                                     uncensorRevision++
                                 },
+                            )
+                            StorageSettingRow(
+                                stringResource(Res.string.uncensor_ios_session_original),
+                                stringResource(Res.string.uncensor_ios_session_original_desc),
+                                isLast = song.id !in rules,
+                                checked = sessionOriginal,
+                                enabled = !uncensorBusy,
+                                onClick = {
+                                    IosLocalUncensor.setSessionOriginal(song.id, !sessionOriginal)
+                                    sessionOriginalRevision++
+                                },
+                                trailingContent = { Switch(sessionOriginal, onCheckedChange = null) },
                             )
                         }
                         if (song.id in rules) {
