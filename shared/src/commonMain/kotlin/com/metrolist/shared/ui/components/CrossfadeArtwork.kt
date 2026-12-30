@@ -182,6 +182,7 @@ private fun LoadingArtwork(
     animate: Boolean = true,
     shareMiniPlayerArtwork: Boolean = false,
 ) {
+    val colorFilter = purpleDuotoneFilterIfChopped()
     val prepared = LocalPlayerTrackArtwork.current?.takeIf { it.url == url }
     if (prepared != null) {
         Box(modifier, contentAlignment = Alignment.Center) {
@@ -192,6 +193,7 @@ private fun LoadingArtwork(
                     contentDescription = contentDescription,
                     contentScale = contentScale,
                     modifier = Modifier.fillMaxSize(),
+                    colorFilter = colorFilter,
                 )
             } else {
                 Icon(
@@ -254,6 +256,7 @@ private fun LoadingArtwork(
             contentDescription = contentDescription,
             contentScale = contentScale,
             modifier = Modifier.fillMaxSize().graphicsLayer { alpha = imageAlpha },
+            colorFilter = colorFilter,
         )
         if (state is AsyncImagePainter.State.Error) {
             Icon(

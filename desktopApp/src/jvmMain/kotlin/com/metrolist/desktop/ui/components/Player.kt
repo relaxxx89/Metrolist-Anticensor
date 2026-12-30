@@ -870,6 +870,7 @@ private fun PlayerBarCover(size: Dp) {
                     .fillMaxSize()
                     .desktopPlayerArtwork(PlayerState.currentTrack?.id),
             contentScale = if (Settings.shared.cropAlbumArt) ContentScale.Crop else ContentScale.Fit,
+            duotone = rememberPurpleDuotone(),
         )
         Box(
             modifier =

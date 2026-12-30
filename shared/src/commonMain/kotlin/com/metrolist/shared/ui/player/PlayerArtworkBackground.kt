@@ -90,6 +90,7 @@ import com.metrolist.shared.ui.components.PrefetchPlayerArtwork
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.components.playbackAnimationDelayMillis
 import com.metrolist.shared.ui.components.playbackAnimationOrigin
+import com.metrolist.shared.ui.components.purpleDuotoneFilterIfChopped
 import com.metrolist.shared.ui.utils.artworkHorizontalProgressiveBlur
 import com.metrolist.shared.ui.utils.supportsNativeBlur
 import com.metrolist.shared.ui.utils.toImageBitmap
@@ -644,6 +645,7 @@ private fun LandscapeFullscreenThumbnailBackground(
                     ),
         ) {
             PlayerBackgroundArtwork(thumbnailUrl, artworkCrossfade, snapTransition = snapTransition) { currentUrl ->
+                val duotoneFilter = purpleDuotoneFilterIfChopped()
                 if (hasVideo) {
                     val videoReady = (canvasContent != null && canvasReady) || (animatedCoverUrl != null && coverReady)
                     if (!videoReady) {
@@ -659,6 +661,7 @@ private fun LandscapeFullscreenThumbnailBackground(
                                         drawRect(brush = artworkFadeMask, blendMode = BlendMode.DstIn)
                                     },
                             contentScale = ContentScale.Crop,
+                            colorFilter = duotoneFilter,
                         )
                     }
                 } else {
@@ -674,6 +677,7 @@ private fun LandscapeFullscreenThumbnailBackground(
                                     drawRect(brush = artworkFadeMask, blendMode = BlendMode.DstIn)
                                 },
                         contentScale = ContentScale.Crop,
+                        colorFilter = duotoneFilter,
                     )
                 }
             }

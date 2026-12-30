@@ -248,6 +248,7 @@ fun FullscreenArtwork(
                     .alpha(if (hasAnimatedFrame || nextArtworkUrl != null) 0f else 1f)
                     .clip(shape),
             contentScale = contentScale,
+            duotone = rememberPurpleDuotone(),
         )
         if (nextArtworkUrl != null) {
             CrossfadeArtwork(

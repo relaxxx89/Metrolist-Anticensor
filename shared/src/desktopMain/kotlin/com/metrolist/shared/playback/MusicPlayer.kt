@@ -120,6 +120,17 @@ class MusicPlayer(
     @Volatile
     var liveLoudnessMeasuredListener: ((PlaybackResource, Double) -> Unit)? = null
 
+    // Each AudioPlayer owns its chop state so a replaced or duplicate player cannot publish stale chops.
+    private val chopStates = WeakHashMap<AudioPlayer, ChopSyncState>()
+    private var activeChopSyncOwner: AudioPlayer? = null
+    private val _activeChopSyncState = MutableStateFlow(ChopSyncState())
+
+    /** Latest chop published by the active player's audio renderer for synchronized video playback. */
+    val activeChopSyncState: StateFlow<ChopSyncState> = _activeChopSyncState.asStateFlow()
+
+    private fun chopStateFor(player: AudioPlayer): ChopSyncState =
+        synchronized(playerLock) { chopStates.getOrPut(player) { ChopSyncState() } }
+
     // Keep renewed resources for recovery and promotion of prepared players. Guarded by playerLock.
     private val renewedResources = WeakHashMap<AudioPlayer, PlaybackResource>()
 
@@ -507,6 +518,8 @@ class MusicPlayer(
 
     init {
         audioPlayer = createAudioPlayer()
+        activeChopSyncOwner = audioPlayer
+        _activeChopSyncState.value = chopStateFor(audioPlayer)
         val settings = Settings.shared
         scope.launch {
             snapshotFlow { settings.audioNormalization to settings.loudnessLevel }
@@ -1677,6 +1690,11 @@ class MusicPlayer(
     }
 
     private fun applyPlaybackGains() {
+        val currentChopState = chopStateFor(audioPlayer)
+        if (activeChopSyncOwner !== audioPlayer) {
+            activeChopSyncOwner = audioPlayer
+            _activeChopSyncState.value = currentChopState.also { it.clear() }
+        }
         val currentResource = _currentPlaybackResource.value
         val nextResource = nextPlaybackResource
         val fading = fadingOut
@@ -2785,6 +2803,7 @@ class MusicPlayer(
             it.setPlaybackPitch(_playbackPitch.value)
             it.setAudioOutputEnabled(audioOutputEnabled)
             it.setPreferredDevice(preferredDevice)
+            it.chopSyncState = chopStateFor(it)
         }
 
     private fun replacePrimaryPlayer(

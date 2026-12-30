@@ -36,6 +36,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -130,6 +131,14 @@ internal class DesktopVideoLifecycle(
             }
         }
         videoPlayer.audioPtsProvider = { player.currentAudioPtsMs() }
+        scope.launch {
+            snapshotFlow { Settings.shared.playbackEffectConfig.isChoppedScrewed }
+                .distinctUntilChanged()
+                .collect { enabled -> videoPlayer.setChopSyncEnabled(enabled) }
+        }
+        scope.launch {
+            player.activeChopSyncState.collect { state -> videoPlayer.chopSyncState = state }
+        }
     }
 
     private var decodedFrame by mutableStateOf<VideoFrame?>(null, policy = neverEqualPolicy())

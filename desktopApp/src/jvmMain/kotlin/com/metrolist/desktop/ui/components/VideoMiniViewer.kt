@@ -152,6 +152,7 @@ private fun VideoPreview(modifier: Modifier = Modifier) {
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,
             onViewportSizeChanged = PlayerState::setVideoCropTargetSize,
+            adjustPurpleForChop = true,
         )
 
         if (PlayerState.isVideoResolving) {

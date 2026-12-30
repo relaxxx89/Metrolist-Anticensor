@@ -41,6 +41,7 @@ fun AsyncImage(
     error: Painter? = null,
     previewUrl: String? = null,
     saturation: Float = 1f,
+    colorFilter: ColorFilter? = null,
     showPlaceholderBackground: Boolean = true,
     onImageLoaded: ((Boolean) -> Unit)? = null,
 ) {
@@ -80,6 +81,7 @@ fun AsyncImage(
         remember(saturation) {
             if (saturation == 1f) null else ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(saturation) })
         }
+    val effectiveColorFilter = colorFilter ?: saturationFilter
 
     Box(
         modifier =
@@ -102,6 +104,7 @@ fun AsyncImage(
                 contentScale = contentScale,
                 alignment = alignment,
                 saturation = saturation,
+                colorFilter = colorFilter,
             )
         }
         if (error != null) {
@@ -111,7 +114,7 @@ fun AsyncImage(
                 contentDescription = contentDescription,
                 contentScale = contentScale,
                 alignment = alignment,
-                colorFilter = saturationFilter,
+                colorFilter = effectiveColorFilter,
             )
         } else {
             Image(
@@ -120,7 +123,7 @@ fun AsyncImage(
                 modifier = Modifier.fillMaxSize(),
                 contentScale = contentScale,
                 alignment = alignment,
-                colorFilter = saturationFilter,
+                colorFilter = effectiveColorFilter,
             )
         }
     }
@@ -135,12 +138,20 @@ private fun AsyncImagePlaceholderOverlay(
     contentScale: ContentScale,
     alignment: Alignment,
     saturation: Float,
+    colorFilter: ColorFilter?,
 ) {
     val state by painter.state.collectAsState()
     val showImage = state is AsyncImagePainter.State.Success || (hasErrorPainter && state is AsyncImagePainter.State.Error)
     if (showImage) return
     if (previewUrl != null && previewUrl != url) {
-        AsyncImage(previewUrl, Modifier.fillMaxSize(), contentScale = contentScale, alignment = alignment, saturation = saturation)
+        AsyncImage(
+            previewUrl,
+            Modifier.fillMaxSize(),
+            contentScale = contentScale,
+            alignment = alignment,
+            saturation = saturation,
+            colorFilter = colorFilter,
+        )
     } else {
         ImageLoadingPlaceholder(
             modifier = Modifier.fillMaxSize(),

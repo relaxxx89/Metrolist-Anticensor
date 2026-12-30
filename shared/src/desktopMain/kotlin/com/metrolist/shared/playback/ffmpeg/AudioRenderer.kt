@@ -1,6 +1,7 @@
 package com.metrolist.shared.playback.ffmpeg
 
 import com.metrolist.shared.equalizer.AudioSpectrumMeter
+import com.metrolist.shared.equalizer.ChopEvent
 import com.metrolist.shared.equalizer.EqualizerConfiguration
 import com.metrolist.shared.equalizer.EqualizerProfile
 import com.metrolist.shared.equalizer.EqualizerProfiles
@@ -8,10 +9,14 @@ import com.metrolist.shared.equalizer.MAX_AUDIO_BOOST_DB
 import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
 import com.metrolist.shared.equalizer.PlaybackEffectProcessor
+import com.metrolist.shared.playback.ChopSyncState
 import com.metrolist.shared.playback.LiveLoudnessNormalizer
+import com.metrolist.shared.playback.MediaChopEvent
 import com.metrolist.shared.playback.automix.AUTOMIX_HANDOFF_TOLERANCE_MS
 import com.metrolist.shared.playback.automix.AutomixSplicer
 import com.metrolist.shared.playback.automix.AutomixTransition
+import com.metrolist.shared.playback.mediaDurationMsForOutFrames
+import com.metrolist.shared.playback.mediaMsForOutFrame
 import com.metrolist.shared.playback.normalizationBoostPcm16
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
@@ -23,10 +28,12 @@ import javax.sound.sampled.LineUnavailableException
 import javax.sound.sampled.SourceDataLine
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToLong
 
 private data class RenderedAudioChunk(
     val data: ByteArray,
     val playbackSpeed: Float,
+    val mediaStartFrame: Long,
 )
 
 private val audioLineControlExecutor =
@@ -94,6 +101,14 @@ class AudioRenderer internal constructor(
 
     @Volatile
     var normalizationGain = 1f
+
+    @Volatile
+    var chopSyncState: ChopSyncState? = null
+        set(value) {
+            val previous = field
+            field = value
+            if (previous !== value) previous?.clear()
+        }
 
     @Volatile
     private var liveNormalizationEnabled = false
@@ -182,6 +197,15 @@ class AudioRenderer internal constructor(
     private var tempoProcessor: AudioTempoProcessor? = null
     private val equalizer = ParametricEqualizer(sampleRate, channelCount)
     private val playbackEffects = PlaybackEffectProcessor(sampleRate, channelCount)
+
+    // Chunk-tagged media starts for chop sync. Each chunk records the media frame where its first
+    // output frame begins; tempo lookahead still makes this beat-approximate, not frame-exact.
+    private var nextChunkMediaStartFrame = 0.0
+    private var pendingSkipMediaFrames = 0L
+    private var chopOutFramesConsumed = 0L
+    private var chunkOutStartFrame = 0L
+    private var chunkMediaStartFrame = 0L
+    private var chunkSpeed = 1f
     private val positionClock = AudioPositionClock(audioFormat.sampleRate)
     private val silenceSkipper = PcmSilenceSkipper(sampleRate, channelCount)
 
@@ -198,6 +222,7 @@ class AudioRenderer internal constructor(
     private var lineSyncPending = false
 
     init {
+        playbackEffects.onChopStarted = ::onProcessorChop
         line = createOutputLine(start = true, device = preferredDevice)
         isPlaying = true
         desiredLineActive = true
@@ -215,6 +240,7 @@ class AudioRenderer internal constructor(
             synchronized(safeLock) {
                 if (closed) return
                 if (!isCurrent()) return
+                applyPendingSkipToChopCursor()
                 val current = configuration()
                 equalizer.update(current.profile)
                 val boostDb = current.preampDb.coerceIn(MIN_AUDIO_PREAMP_DB, MAX_AUDIO_BOOST_DB)
@@ -240,7 +266,12 @@ class AudioRenderer internal constructor(
                     }
                 val equalized = equalize(splice(data), boostDb)
                 val (enabled, instant) = silenceSettings()
-                val input = silenceSkipper.process(equalized, enabled, instant, positionClock::skipSilence)
+                var skippedThisCall = 0L
+                val input =
+                    silenceSkipper.process(equalized, enabled, instant) { boundary, frames ->
+                        positionClock.skipSilence(boundary, frames)
+                        skippedThisCall += frames
+                    }
                 longSilenceActive = enabled && instant && silenceSkipper.isLongSilence
                 val chunks =
                     buildList {
@@ -254,7 +285,7 @@ class AudioRenderer internal constructor(
                             )
                         ) {
                             val previousSpeed = processorSpeed
-                            tempoProcessor?.process(null) { add(RenderedAudioChunk(it, previousSpeed)) }
+                            tempoProcessor?.process(null) { add(chunkFor(it, previousSpeed)) }
                             tempoProcessor?.close()
                             tempoProcessor = null
                         }
@@ -268,8 +299,8 @@ class AudioRenderer internal constructor(
                             processorSpeed = playbackSpeed
                         }
                         if (input.isNotEmpty()) {
-                            tempoProcessor?.process(input) { add(RenderedAudioChunk(it, processorSpeed)) }
-                                ?: add(RenderedAudioChunk(input, 1f))
+                            tempoProcessor?.process(input) { add(chunkFor(it, processorSpeed)) }
+                                ?: add(chunkFor(input, 1f))
                         }
                     }
                 val previousTailSize = previousTail?.size ?: 0
@@ -279,6 +310,7 @@ class AudioRenderer internal constructor(
                     } else {
                         previousTail.orEmpty() + processPlaybackEffectsLocked(chunks.drop(previousTailSize))
                     }
+                pendingSkipMediaFrames += skippedThisCall
                 processed to outputGeneration
             }
         if (output.isNotEmpty()) recordOutputUnderrun(generation)
@@ -912,11 +944,54 @@ class AudioRenderer internal constructor(
     private fun processPlaybackEffectsLocked(chunks: List<RenderedAudioChunk>): List<RenderedAudioChunk> {
         val effectConfig = Settings.shared.playbackEffectConfig
         playbackEffects.update(effectConfig)
-        return if (effectConfig.isActive) {
-            chunks.map { RenderedAudioChunk(applyPlaybackEffects(it.data), it.playbackSpeed) }
-        } else {
-            chunks
+        if (!effectConfig.chopEnabled) chopSyncState?.clear()
+        if (!effectConfig.isActive) return chunks
+        return chunks.map { chunk ->
+            val frames = chunk.data.size / (2 * channelCount)
+            chunkOutStartFrame = chopOutFramesConsumed
+            chunkMediaStartFrame = chunk.mediaStartFrame
+            chunkSpeed = chunk.playbackSpeed
+            val processed = applyPlaybackEffects(chunk.data)
+            chopOutFramesConsumed += frames
+            RenderedAudioChunk(processed, chunk.playbackSpeed, chunk.mediaStartFrame)
         }
+    }
+
+    private fun applyPendingSkipToChopCursor() {
+        if (pendingSkipMediaFrames == 0L) return
+        nextChunkMediaStartFrame += pendingSkipMediaFrames
+        pendingSkipMediaFrames = 0L
+    }
+
+    private fun chunkFor(
+        data: ByteArray,
+        speed: Float,
+    ): RenderedAudioChunk {
+        val frames = data.size / (2 * channelCount)
+        val mediaStartFrame = nextChunkMediaStartFrame.roundToLong()
+        nextChunkMediaStartFrame += frames * speed.toDouble()
+        return RenderedAudioChunk(data, speed, mediaStartFrame)
+    }
+
+    private fun onProcessorChop(event: ChopEvent) {
+        val state = chopSyncState ?: return
+        state.publish(
+            MediaChopEvent(
+                triggerMs = mediaMsForOutFrame(chunkMediaStartFrame, chunkOutStartFrame, event.triggerFrame, chunkSpeed, sampleRate),
+                sliceStartMs = mediaMsForOutFrame(chunkMediaStartFrame, chunkOutStartFrame, event.sliceStartFrame, chunkSpeed, sampleRate),
+                sliceDurationMs = mediaDurationMsForOutFrames(event.sliceFrames, chunkSpeed, sampleRate),
+                totalDurationMs = mediaDurationMsForOutFrames(event.totalFrames, chunkSpeed, sampleRate),
+            ),
+        )
+    }
+
+    private fun resetChopSyncBase(mediaFrame: Long) {
+        nextChunkMediaStartFrame = mediaFrame.toDouble()
+        pendingSkipMediaFrames = 0L
+        chopOutFramesConsumed = 0L
+        chunkOutStartFrame = 0L
+        chunkMediaStartFrame = mediaFrame
+        chopSyncState?.clear()
     }
 
     private fun applyPlaybackEffects(data: ByteArray): ByteArray {
@@ -1053,6 +1128,7 @@ class AudioRenderer internal constructor(
             silenceSkipper.reset()
             playbackEffects.reset()
             sourceFrame = mediaMs * sampleRate / 1000
+            resetChopSyncBase(sourceFrame)
             normalizedFrom = Long.MAX_VALUE
             normalizedUntil = Long.MAX_VALUE
             longSilenceActive = false
@@ -1144,6 +1220,7 @@ class AudioRenderer internal constructor(
                 equalizer.reset()
                 silenceSkipper.reset()
                 playbackEffects.reset()
+                resetChopSyncBase(sourceFrame)
                 line
             }
         synchronized(lineControlLock) {
@@ -1188,14 +1265,15 @@ class AudioRenderer internal constructor(
 
     /** Samples the silence skipper and tempo filter still hold at the end of a stream. */
     private fun takeStreamTailLocked(): List<RenderedAudioChunk> {
+        applyPendingSkipToChopCursor()
         val tail =
             buildList {
                 val drained = silenceSkipper.drain()
                 if (drained.isNotEmpty()) {
-                    tempoProcessor?.process(drained) { add(RenderedAudioChunk(it, processorSpeed)) }
-                        ?: add(RenderedAudioChunk(drained, 1f))
+                    tempoProcessor?.process(drained) { add(chunkFor(it, processorSpeed)) }
+                        ?: add(chunkFor(drained, 1f))
                 }
-                tempoProcessor?.process(null) { add(RenderedAudioChunk(it, processorSpeed)) }
+                tempoProcessor?.process(null) { add(chunkFor(it, processorSpeed)) }
             }
         return processPlaybackEffectsLocked(tail)
     }
@@ -1240,6 +1318,7 @@ class AudioRenderer internal constructor(
             // The splice belongs to the stream that just ended; the next one counts from where it starts.
             disarmAutomix()
             sourceFrame = mediaMs * sampleRate / 1000
+            resetChopSyncBase(sourceFrame)
             endingFade = false
             fadeEndFrame = Long.MAX_VALUE
             publishClockSnapshotLocked(mediaMs.coerceAtLeast(0L))
