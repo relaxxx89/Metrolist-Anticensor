@@ -173,6 +173,11 @@ private const val STATE_UPDATE_INTERVAL_MS = 100L
 private const val FADE_OUT_UPDATE_INTERVAL_MS = 20L
 private const val FADE_OUT_STALL_TIMEOUT_MS = 1_000L
 
+// Loudness without metadata needs the PCM live estimator, so it cannot offload; >1 keeps the gate closed.
+private const val OFFLOAD_UNKNOWN_NORMALIZATION_GAIN = 2f
+
+private fun PlaybackResource?.offloadNormalizationGain(): Float = knownNormalizationGain() ?: OFFLOAD_UNKNOWN_NORMALIZATION_GAIN
+
 internal fun queuePlaybackSongToRetry(
     selectedSong: SongItem?,
     loadedSong: SongItem?,
@@ -476,6 +481,7 @@ class ExoPlaybackPlayer(
     ): ExoPlayer {
         // In a Mix the sink can already be playing the next song while the main thread still owns the old one.
         lateinit var splice: AutomixSpliceAudioProcessor
+        var normalizationPlayer: ExoPlayer? = null
         val normalization =
             NormalizationAudioProcessor(
                 gain = { res -> if (splice.mixing) res.normalizationGain() else res.knownNormalizationGain()?.coerceAtLeast(1f) },
@@ -492,6 +498,9 @@ class ExoPlaybackPlayer(
                             scope.launch(Dispatchers.IO) { AndroidLocalUncensor.recordMeasuredLoudness(resource, lufs) }
                         }
                     }
+                },
+                onStreamResourceChanged = { resource ->
+                    normalizationPlayer?.let { player -> applyStreamAttenuation(player, resource) }
                 },
             )
         splice = AutomixSpliceAudioProcessor(normalization).apply { mixing = isMixQueue() }
@@ -539,6 +548,7 @@ class ExoPlaybackPlayer(
             .build()
             .apply {
                 createdPlayer = this
+                normalizationPlayer = this
                 setAudioSessionId(audioSessionId)
                 setHandleAudioBecomingNoisy(true)
                 repeatMode =
@@ -2438,19 +2448,19 @@ class ExoPlaybackPlayer(
         player: ExoPlayer,
         parameters: PlaybackParameters = player.playbackParameters,
     ) {
-        val resource =
-            if (player === exo) {
-                currentResource
-            } else if (player === nextPlayer) {
-                nextResource
-            } else {
-                null
+        val fallbackResource =
+            when {
+                player === exo -> currentResource
+                player === nextPlayer -> nextResource
+                else -> null
             }
-        val normalizationGain = resource.knownNormalizationGain() ?: 2f
+        // Prefer the stream the processor is actually shaping so a flushed playlist item drives offload.
+        val resource = normalizationProcessors[player]?.effectiveResource ?: fallbackResource
+        val normalizationGain = resource.offloadNormalizationGain()
         val canOffload =
             startup.isReady && player === exo && normalizationProcessors[player] != null &&
                 silenceSupport.keys.none { it !== player && it.audioSessionId == player.audioSessionId } &&
-                (nextPlaylistIndex == C.INDEX_UNSET || nextResource.knownNormalizationGain()?.let { it <= 1f } ?: false) &&
+                (nextPlaylistIndex == C.INDEX_UNSET || nextResource.offloadNormalizationGain() <= 1f) &&
                 AudioOffloadEligibility(
                     equalizer = EqualizerProfiles.configuration,
                     normalizationGain = normalizationGain,
@@ -2544,14 +2554,41 @@ class ExoPlaybackPlayer(
         gain: Float,
     ) {
         val tracker = silenceSupport[player]?.playoutTracker ?: return
+        // Attenuation follows the same flushed stream as boost so a boundary cannot mix the two resources.
+        val streamResource = normalizationProcessors[player]?.effectiveResource ?: resource
         player.volume =
             playbackOutputGain(
                 effectivePlaybackVolume(_volume.value, audioOutputEnabled),
                 sleepTimerGain,
                 if (tracker.fade == null) gain else 1f,
-                if (spliceProcessors[player]?.mixing == true) 1f else resource.knownNormalizationGain()?.coerceAtMost(1f) ?: 1f,
+                if (spliceProcessors[player]?.mixing == true) 1f else streamResource.knownNormalizationGain()?.coerceAtMost(1f) ?: 1f,
             )
         if (player === exo || (player === nextPlayer && nextStarted)) tracker.waitingForStart = false
+    }
+
+    private fun applyStreamAttenuation(
+        player: ExoPlayer,
+        resource: PlaybackResource?,
+    ) {
+        val update: () -> Unit = {
+            val gain =
+                when {
+                    player === exo -> transitionGain
+                    player === nextPlayer -> nextTransitionGain
+                    else -> fadingOut?.takeIf { it.player === player }?.gain
+                }
+            if (gain != null && silenceSupport[player] != null) {
+                applyPlayerGain(player, resource, gain)
+                if (player === exo || player === nextPlayer) updateOffloadPreferences(player)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            update()
+        } else {
+            // AudioProcessor flushes run on the playback thread; ExoPlayer volume can only change on the app thread.
+            // The sink queues PCM ahead of the output, so the attenuation is in place before this stream is audible.
+            scope.launch(Dispatchers.Main.immediate) { update() }
+        }
     }
 
     override val automixSpliceSampleRate: Int?

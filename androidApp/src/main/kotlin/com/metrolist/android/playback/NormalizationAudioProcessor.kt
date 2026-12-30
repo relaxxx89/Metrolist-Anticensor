@@ -18,7 +18,10 @@ internal class NormalizationAudioProcessor(
     private val gain: (PlaybackResource?) -> Float?,
     private val liveTargetLufs: () -> Float,
     private val onMeasuredLoudness: ((PlaybackResource?, Double) -> Unit)? = null,
+    /** Notified when the PCM stream switches to a different resource, so output attenuation can follow it. */
+    private val onStreamResourceChanged: ((PlaybackResource?) -> Unit)? = null,
 ) : BaseAudioProcessor() {
+    @Volatile
     var resource: PlaybackResource? = null
         @Synchronized set(value) {
             if (field === value) return
@@ -26,11 +29,18 @@ internal class NormalizationAudioProcessor(
             refreshGain()
         }
 
+    /** The resource whose PCM is currently being shaped; stream metadata wins once the sink flushes it. */
+    val effectiveResource: PlaybackResource?
+        get() = streamResource ?: resource
+
     @Volatile
     var normalizationGain: Float = 1f
         private set
 
+    @Volatile
     private var streamResource: PlaybackResource? = null
+    private var lastNotifiedStreamResource: PlaybackResource? = null
+    private var hasNotifiedStreamResource = false
 
     @Volatile private var knownGain: Float? = null
 
@@ -45,6 +55,7 @@ internal class NormalizationAudioProcessor(
     private var pendingChannelCount = 0
     private var prevLiveGain = 1f
     private var framesSinceReport = 0L
+    private var provisionalReported = false
     private var scratch = ShortArray(0)
     private var limiter: LookaheadLimiter? = null
     private var limiterRate = 0
@@ -59,10 +70,12 @@ internal class NormalizationAudioProcessor(
     fun refreshGain() {
         val known = gain(resource)
         knownGain = known
-        streamGainKnown = if (streamResource == null || streamResource === resource) known else gain(streamResource)
-        val target = streamResource ?: resource
-        if (target !== lastEstimatorResource) resetEstimatorState(target)
+        // A null streamResource means no flush metadata yet; the app resource is the stream in that case.
+        val effective = if (streamResource == null || streamResource === resource) resource else streamResource
+        streamGainKnown = if (effective === resource) known else gain(effective)
+        if (effective !== lastEstimatorResource) resetEstimatorState(effective)
         normalizationGain = known ?: liveGain()
+        notifyStreamResource(effective)
     }
 
     private fun liveGain(): Float = estimator?.gain ?: 1f
@@ -71,8 +84,17 @@ internal class NormalizationAudioProcessor(
         estimator?.reset()
         prevLiveGain = 1f
         framesSinceReport = 0L
+        provisionalReported = false
         lastEstimatorResource = target
         normalizationGain = knownGain ?: 1f
+    }
+
+    private fun notifyStreamResource(resource: PlaybackResource?) {
+        if (hasNotifiedStreamResource && lastNotifiedStreamResource === resource) return
+        hasNotifiedStreamResource = true
+        lastNotifiedStreamResource = resource
+        val callback = onStreamResourceChanged ?: return
+        runCatching { callback(resource) }
     }
 
     @Synchronized
@@ -233,11 +255,18 @@ internal class NormalizationAudioProcessor(
         normalizationGain = to
         framesSinceReport += sampleCount / estimatorChannels.coerceAtLeast(1)
         val integrated = estimator.integratedLoudnessLufs
+        val measuredResource = streamResource ?: resource
+        if (!provisionalReported && integrated != null &&
+            estimator.gatedSeconds >= REPORT_PROVISIONAL_GATED_SECONDS
+        ) {
+            provisionalReported = true
+            runCatching { onMeasuredLoudness?.invoke(measuredResource, integrated) }
+        }
         if (estimator.gatedSeconds >= REPORT_MIN_GATED_SECONDS && integrated != null &&
             framesSinceReport >= REPORT_INTERVAL_SECONDS * estimatorRate
         ) {
             framesSinceReport = 0L
-            runCatching { onMeasuredLoudness?.invoke(streamResource ?: resource, integrated) }
+            runCatching { onMeasuredLoudness?.invoke(measuredResource, integrated) }
         }
     }
 
@@ -278,6 +307,9 @@ internal class NormalizationAudioProcessor(
     }
 
     private companion object {
+        // Provisional report saves a measurement for tracks that end before the full threshold.
+        // Keep in sync with the shared loudness report thresholds once they are centralized.
+        const val REPORT_PROVISIONAL_GATED_SECONDS = 8.0
         const val REPORT_MIN_GATED_SECONDS = 20.0
         const val REPORT_INTERVAL_SECONDS = 15L
         const val PCM16_SCALE = 32768f

@@ -578,8 +578,14 @@ internal object AndroidLocalUncensor {
                 val meta = queryDocumentMeta(context, resource.url.toUri())
                 val size = meta.size ?: return
                 val modified = meta.modified
-                if (modified <= 0L || size != stampSize || modified != stampModified) return
-                store.put("file:${resource.url}", size, modified, lufs)
+                if (stampModified <= 0L) {
+                    // SAF providers can omit LAST_MODIFIED; the URI and size still identify the recording.
+                    if (stampSize <= 0L || size != stampSize) return
+                    store.put("file:${resource.url}", size, 0L, lufs)
+                } else {
+                    if (modified <= 0L || size != stampSize || modified != stampModified) return
+                    store.put("file:${resource.url}", size, modified, lufs)
+                }
             }
 
             SoundCloudUncensor.PROFILE_ID -> {
@@ -621,7 +627,7 @@ internal object AndroidLocalUncensor {
                 ?: if (match.uri.scheme == "file") File(match.uri.path.orEmpty()).length().takeIf { it > 0 } else null
         val loudness = storeOrNull()?.get("file:${match.uri}", size ?: 0L, meta.modified)
         val loudnessIdentity =
-            if (size != null && meta.modified > 0L) "$size:${meta.modified}" else null
+            if (size != null && size > 0L) "$size:${meta.modified.coerceAtLeast(0L)}" else null
         return PlaybackResource(
             videoId = song.id,
             url = match.uri.toString(),
