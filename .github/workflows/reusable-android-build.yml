@@ -273,7 +273,7 @@ jobs:
           APP_VERSION: ${{ steps.config.outputs.version }}
         run: |
           set -euo pipefail
-          version_code=$(sed -nE 's/^ *versionCode = ([0-9]+)$/\1/p' androidApp/build.gradle.kts)
+          version_code=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*(.*[^0-9])?([0-9]+)[[:space:]]*$/\2/p' androidApp/build.gradle.kts)
           mkdir -p "$RUNNER_TEMP/fdroid"
           # Use the floating tag because F-Droid always builds with the current image.
           docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/fdroid:/out" \
