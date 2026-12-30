@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/parse_changelog.sh "$APP_VERSION" docs/changelog.md > "$RUNNER_TEMP/release-notes.md"
-          version_code="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' androidApp/build.gradle.kts)"
+          version_code="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*(.*[^0-9])?([0-9]+)[[:space:]]*$/\2/p' androidApp/build.gradle.kts)"
           [[ "$version_code" =~ ^[0-9]+$ ]] || {
             echo "Could not read Android versionCode from androidApp/build.gradle.kts" >&2
             exit 1
