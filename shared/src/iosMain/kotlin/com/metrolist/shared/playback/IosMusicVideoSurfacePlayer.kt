@@ -29,7 +29,9 @@ import platform.AVFoundation.status
 import platform.AVFoundation.videoComposition
 import platform.AVFoundation.videoCompositionWithAsset
 import platform.CoreImage.CIFilter
+import platform.CoreImage.CIImage
 import platform.CoreImage.CIVector
+import platform.CoreImage.filterWithName
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.Foundation.NSNotificationCenter
@@ -39,6 +41,7 @@ import platform.Foundation.setValue
 import kotlin.math.abs
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import objcnames.classes.CIImage as AvFoundationCIImage
 
 @OptIn(ExperimentalForeignApi::class)
 internal class IosMusicVideoSurfacePlayer(
@@ -140,18 +143,24 @@ internal class IosMusicVideoSurfacePlayer(
         val alphaVector = CIVector.vectorWithX(0.0, 0.0, 0.0, 1.0)
         val biasVector = CIVector.vectorWithX(shadow[0].toDouble(), shadow[1].toDouble(), shadow[2].toDouble(), 0.0)
         return AVVideoComposition.videoCompositionWithAsset(asset) { request ->
+            request ?: return@videoCompositionWithAsset
             val source = request.sourceImage
             val filter = CIFilter.filterWithName("CIColorMatrix")
             if (filter == null) {
                 request.finishWithImage(source, null)
             } else {
-                filter.setValue(source, "inputImage")
-                filter.setValue(redVector, "inputRVector")
-                filter.setValue(greenVector, "inputGVector")
-                filter.setValue(blueVector, "inputBVector")
-                filter.setValue(alphaVector, "inputAVector")
-                filter.setValue(biasVector, "inputBiasVector")
-                request.finishWithImage(filter.outputImage ?: source, null)
+                // AVFoundation forward-declares CIImage; CoreImage exposes the full class over the same object.
+                @Suppress("CAST_NEVER_SUCCEEDS")
+                val filterInput = source as CIImage
+                filter.setValue(filterInput, forKey = "inputImage")
+                filter.setValue(redVector, forKey = "inputRVector")
+                filter.setValue(greenVector, forKey = "inputGVector")
+                filter.setValue(blueVector, forKey = "inputBVector")
+                filter.setValue(alphaVector, forKey = "inputAVector")
+                filter.setValue(biasVector, forKey = "inputBiasVector")
+                @Suppress("CAST_NEVER_SUCCEEDS")
+                val filtered = (filter.outputImage ?: filterInput) as AvFoundationCIImage
+                request.finishWithImage(filtered, null)
             }
         }
     }
