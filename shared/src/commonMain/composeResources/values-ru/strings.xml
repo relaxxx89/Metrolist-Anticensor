@@ -3324,4 +3324,6 @@
     <string name="uncensor_android_play_uncensored">Включить без цензуры</string>
     <string name="uncensor_android_session_only">Только на эту сессию</string>
     <string name="uncensor_android_next_play">Применится при следующем воспроизведении. Сейчас переключение недоступно.</string>
+    <string name="audit2_offline_skipped">Пропущено: недоступно офлайн</string>
+    <string name="audit2_offline_paused">Пауза: недоступно офлайн</string>
 </resources>

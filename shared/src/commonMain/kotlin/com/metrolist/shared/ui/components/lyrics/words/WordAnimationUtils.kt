@@ -22,7 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -1143,10 +1142,6 @@ internal fun DrawScope.drawRomanizedWordClusters(
             }
         }
     }
-}
-
-internal object FixedMotionDurationScale : MotionDurationScale {
-    override val scaleFactor: Float get() = 1f
 }
 
 internal val LyricsClearShadow = Shadow(color = Color.Transparent, offset = Offset.Zero, blurRadius = 0f)

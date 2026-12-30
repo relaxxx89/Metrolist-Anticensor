@@ -118,6 +118,8 @@ import com.metrolist.shared.discord.PresenceStatus
 import com.metrolist.shared.discord.discordPlaybackTimestamps
 import com.metrolist.shared.discord.resolveDiscordButtonLabel
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.audit2_offline_paused
+import com.metrolist.shared.generated.resources.audit2_offline_skipped
 import com.metrolist.shared.generated.resources.playback_unable_to_play_queued_track
 import com.metrolist.shared.generated.resources.search_no_results
 import com.metrolist.shared.model.RadioQueueChip
@@ -2957,6 +2959,7 @@ class MusicService :
                 ) {
                     skipUnavailableOfflineSong(sessionId, request)
                 } else {
+                    PlaybackSnackbarEvents.emit(getString(Res.string.audit2_offline_paused))
                     player.pause()
                 }
                 return false
@@ -3051,8 +3054,10 @@ class MusicService :
         val target = offlineQueueTarget(request)
         if (!isCurrentQueueRequest(sessionId, request)) return
         if (target != null && !followsRemoteQueue()) {
+            PlaybackSnackbarEvents.emit(getString(Res.string.audit2_offline_skipped))
             player.skipToQueueItem(target.first, resumePlayback = player.wantsPlayback, backward = target.second)
         } else {
+            PlaybackSnackbarEvents.emit(getString(Res.string.audit2_offline_paused))
             player.pause()
         }
     }

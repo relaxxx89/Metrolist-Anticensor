@@ -1630,11 +1630,11 @@ private fun TrackItem(
                             onMoveDown = onMoveDown,
                             onMoveToTop = onMoveToTop,
                             onMoveToBottom = onMoveToBottom,
-                            modifier = Modifier.size(36.dp),
+                            modifier = Modifier.size(48.dp),
                             dragHandleModifier = if (LocalIsTv.current) Modifier else dragHandleModifier,
                         )
                     } else {
-                        Spacer(modifier = Modifier.size(36.dp))
+                        Spacer(modifier = Modifier.size(48.dp))
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                 }
@@ -1747,7 +1747,7 @@ private fun TrackItem(
                         hapticManager.perform(HapticEvent.PRESS)
                         onEvent(QueueEvent.OpenTrackMenu(track.entryKey, contextMenu.offset))
                     },
-                    modifier = Modifier.size(40.dp).navigationPopupSource(),
+                    modifier = Modifier.size(48.dp).navigationPopupSource(),
                     shapes = IconButtonDefaults.shapes(),
                 ) {
                     Icon(

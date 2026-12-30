@@ -4,12 +4,19 @@ package com.metrolist.shared.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconButtonShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
@@ -17,6 +24,7 @@ import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
@@ -69,6 +77,40 @@ internal fun playerGroupButtonWidth(height: Dp): Dp = height + 8.dp
  * One button of the player's connected button groups (queue, lyrics, like, more and so on). Android and desktop both
  * use it so every group in the player has the same shape and tonal colours.
  */
+@Composable
+fun PlayerGroupButton(
+    onClick: () -> Unit,
+    leading: Boolean,
+    trailing: Boolean,
+    height: Dp,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    interactionSource: MutableInteractionSource? = null,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val shapes = playerGroupButtonShapes(leading, trailing)
+    FilledIconButton(
+        onClick = onClick,
+        shapes = IconButtonShapes(shape = shapes.shape, pressedShape = shapes.pressedShape),
+        modifier = modifier.height(height),
+        enabled = enabled,
+        colors =
+            IconButtonDefaults.filledIconButtonColors(
+                containerColor = playerInactiveControlContainerColor(),
+                contentColor = playerControlContentColor(),
+            ),
+        interactionSource = interactionSource,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(contentPadding),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
+    }
+}
+
 @Composable
 fun PlayerGroupToggleButton(
     checked: Boolean,

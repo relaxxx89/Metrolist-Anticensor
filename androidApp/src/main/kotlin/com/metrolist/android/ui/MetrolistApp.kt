@@ -1601,7 +1601,7 @@ fun MetrolistApp(
                                                     )
                                                 }
                                                 val topBarSubtitle: @Composable () -> Unit = {
-                                                    if (displayedTopBarRoute == Screen.Home && isOffline) {
+                                                    if (isOffline) {
                                                         Text(
                                                             stringResource(Res.string.offline_mode),
                                                             maxLines = 1,

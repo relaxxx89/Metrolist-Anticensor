@@ -480,6 +480,7 @@ fun MiniPlayer(
                                 onTogglePlay()
                             },
                             enabled = playbackEnabled,
+                            modifier = Modifier.size(48.dp),
                             shapes = IconButtonDefaults.shapes(),
                         ) {
                             if (isLoading && active) {

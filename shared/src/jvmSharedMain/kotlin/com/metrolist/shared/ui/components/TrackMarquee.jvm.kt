@@ -7,9 +7,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -34,6 +36,7 @@ import androidx.compose.ui.unit.constrainWidth
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.metrolist.shared.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -100,7 +103,17 @@ actual fun Modifier.playbackMarquee(
 ): Modifier =
     composed {
         val visible by LocalVisualWorkActive.current.collectAsState()
-        this.then(MarqueeElement(iterations, initialDelayMillis, velocity, visible, LocalLifecycleOwner.current.lifecycle))
+        val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+        val motionEnabled = motionScale > 0f && !rememberReducedMotion()
+        this.then(
+            MarqueeElement(
+                iterations = iterations,
+                initialDelayMillis = initialDelayMillis,
+                velocity = velocity,
+                visible = visible && motionEnabled,
+                lifecycle = LocalLifecycleOwner.current.lifecycle,
+            ),
+        )
     }
 
 private data class MarqueeElement(

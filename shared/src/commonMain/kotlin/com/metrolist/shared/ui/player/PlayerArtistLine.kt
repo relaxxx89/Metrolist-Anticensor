@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,17 +64,13 @@ import com.metrolist.shared.ui.components.CollectionPreviews
 import com.metrolist.shared.ui.components.ExplicitBadge
 import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import com.metrolist.shared.ui.components.animateMarquee
+import com.metrolist.shared.ui.theme.rememberReducedMotion
 import com.metrolist.shared.ui.tv.tvLinkContentColor
 import com.metrolist.shared.ui.tv.tvLinkHighlight
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.ceil
 import kotlin.math.roundToInt
-
-private object ArtistMarqueeDurationScale : MotionDurationScale {
-    override val scaleFactor = 1f
-}
 
 internal data class ArtistMarqueeCycle(
     val distance: Int,
@@ -169,6 +166,9 @@ private fun ArtistMarquee(
     var containerWidth by remember { mutableIntStateOf(0) }
     val offset = remember { Animatable(0f) }
     val layoutDirection = LocalLayoutDirection.current
+    val scope = rememberCoroutineScope()
+    val motionScale = scope.coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+    val motionEnabled = motionScale > 0f && !rememberReducedMotion()
     val artistBounds = remember(artists, layoutDirection) { mutableStateMapOf<Int, IntRect>() }
     var focusedArtist by remember { mutableStateOf<Int?>(null) }
     val focusedBounds = focusedArtist?.let(artistBounds::get)
@@ -185,9 +185,16 @@ private fun ArtistMarquee(
         focusedBounds,
         visible,
         lifecycle,
+        motionEnabled,
     ) {
         if (!visible) {
             offset.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (!motionEnabled) {
+            val focusedTarget =
+                focusedBounds?.takeIf { focusedArtist != null }?.let { artistMarqueeFocusOffset(offset.value, it, containerWidth) }
+            offset.snapTo(focusedTarget ?: 0f)
             return@LaunchedEffect
         }
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -198,16 +205,14 @@ private fun ArtistMarquee(
             offset.snapTo(0f)
             val cycle = artistMarqueeCycle(contentWidth, containerWidth, pixelsPerSecond)
             if (iterations <= 0 || cycle == null) return@repeatOnLifecycle
-            withContext(ArtistMarqueeDurationScale) {
-                try {
-                    repeat(iterations) { index ->
-                        delay(if (index == 0) initialDelayMillis.toLong() else MarqueeDefaults.RepeatDelayMillis.toLong())
-                        offset.animateMarquee(cycle.distance, cycle.durationMillis)
-                        offset.snapTo(0f)
-                    }
-                } finally {
-                    if (focusedArtist == null) offset.snapTo(0f)
+            try {
+                repeat(iterations) { index ->
+                    delay(if (index == 0) initialDelayMillis.toLong() else MarqueeDefaults.RepeatDelayMillis.toLong())
+                    offset.animateMarquee(cycle.distance, cycle.durationMillis)
+                    offset.snapTo(0f)
                 }
+            } finally {
+                if (focusedArtist == null) offset.snapTo(0f)
             }
         }
     }

@@ -8,11 +8,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.metrolist.shared.ui.components.LocalVisualWorkActive
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.withContext
 
 internal val LocalLyricsAnimationVisible = compositionLocalOf { true }
 
@@ -44,5 +44,5 @@ internal suspend fun animateLyricsFrames(
     }
 }
 
-// Keep Compose's frame clock: a 16 ms timer before vsync skips frames on high-refresh displays.
-internal suspend fun <T> withLyricsMotion(block: suspend CoroutineScope.() -> T): T = withContext(FixedMotionDurationScale, block)
+// Keep the caller's frame clock and motion scale so lyrics follow system animation settings.
+internal suspend fun <T> withLyricsMotion(block: suspend CoroutineScope.() -> T): T = coroutineScope(block)
