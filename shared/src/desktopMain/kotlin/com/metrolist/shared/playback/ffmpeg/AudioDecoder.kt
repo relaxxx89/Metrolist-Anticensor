@@ -1,5 +1,6 @@
 package com.metrolist.shared.playback.ffmpeg
 
+import com.metrolist.shared.network.applyEnvProxyOptions
 import org.bytedeco.ffmpeg.global.avutil.AV_PIX_FMT_RGBA
 import org.bytedeco.ffmpeg.global.avutil.AV_SAMPLE_FMT_S16
 import java.io.InputStream
@@ -51,6 +52,7 @@ class AudioDecoder private constructor(
                     ?.entries
                     ?.joinToString(separator = "\r\n", postfix = "\r\n") { "${it.key}: ${it.value}" }
                     ?.let { options["headers"] = it }
+                applyEnvProxyOptions(options, path)
             }
         },
         null,

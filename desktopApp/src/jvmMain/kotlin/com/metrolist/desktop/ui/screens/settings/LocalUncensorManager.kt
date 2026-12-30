@@ -20,6 +20,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -27,12 +28,32 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.metrolist.desktop.state.playback.PlayerState
 import com.metrolist.desktop.storage.LocalUncensor
+import com.metrolist.desktop.storage.SoundCloudUncensor
 import com.metrolist.desktop.storage.UncensorMatcher
+import com.metrolist.desktop.utils.pickDesktopFile
+import com.metrolist.desktop.utils.saveDesktopFile
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.local_uncensor_error
+import com.metrolist.shared.generated.resources.uncensor_desktop_rules_export
+import com.metrolist.shared.generated.resources.uncensor_desktop_rules_export_desc
+import com.metrolist.shared.generated.resources.uncensor_desktop_rules_export_error
+import com.metrolist.shared.generated.resources.uncensor_desktop_rules_import
+import com.metrolist.shared.generated.resources.uncensor_desktop_rules_import_desc
+import com.metrolist.shared.generated.resources.uncensor_desktop_rules_import_error
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_count
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_download_all
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_download_all_desc
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_download_progress
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_download_summary
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_empty
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_title
+import com.metrolist.shared.generated.resources.uncensor_desktop_virtual_unavailable
 import com.metrolist.shared.generated.resources.uncensor_manager_duration
 import com.metrolist.shared.generated.resources.uncensor_manager_excluded
 import com.metrolist.shared.generated.resources.uncensor_manager_journal_empty
@@ -56,6 +77,7 @@ import com.metrolist.shared.generated.resources.uncensor_manager_use
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.settings.StorageSettingRow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,6 +96,127 @@ private data class CloseMatch(
     val artists: String,
     val seconds: Long?,
 )
+
+private data class DownloadAllProgress(
+    val index: Int,
+    val total: Int,
+    val title: String,
+)
+
+@Composable
+private fun LocalUncensorVirtualLibrary(busy: Boolean) {
+    val settings = Settings.shared
+    val library by LocalUncensor.library.collectAsState()
+    val catalog = settings.localUncensorCatalog
+    var revision by remember { mutableIntStateOf(0) }
+    val report by
+        produceState<LocalUncensor.LibraryReport?>(
+            null,
+            catalog,
+            settings.localUncensorRules,
+            settings.localUncensorFolder,
+            library.count,
+            revision,
+        ) {
+            value = withContext(Dispatchers.IO) { LocalUncensor.libraryReport() }
+        }
+    val scope = rememberCoroutineScope()
+    var progress by remember { mutableStateOf<DownloadAllProgress?>(null) }
+    var summary by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    val currentReport = report
+    if (currentReport == null) {
+        StorageSettingRow(
+            title = stringResource(Res.string.uncensor_desktop_virtual_title),
+            subtitle = stringResource(Res.string.uncensor_desktop_virtual_unavailable),
+            isLast = false,
+        )
+        return
+    }
+    val missing = currentReport.missing
+    StorageSettingRow(
+        title = stringResource(Res.string.uncensor_desktop_virtual_title),
+        subtitle =
+            if (missing.isEmpty()) {
+                stringResource(Res.string.uncensor_desktop_virtual_empty)
+            } else {
+                stringResource(Res.string.uncensor_desktop_virtual_count, missing.size)
+            },
+        isLast = false,
+    )
+    if (missing.isEmpty()) return
+    val activeProgress = progress
+    StorageSettingRow(
+        title = stringResource(Res.string.uncensor_desktop_virtual_download_all),
+        subtitle =
+            if (activeProgress != null) {
+                stringResource(
+                    Res.string.uncensor_desktop_virtual_download_progress,
+                    activeProgress.index + 1,
+                    activeProgress.total,
+                    activeProgress.title,
+                )
+            } else {
+                stringResource(
+                    Res.string.uncensor_desktop_virtual_download_all_desc,
+                    missing.size,
+                    LocalUncensor.downloadDir.absolutePath,
+                )
+            },
+        enabled = !busy && activeProgress == null,
+        onClick = {
+            if (!busy && activeProgress == null) {
+                summary = null
+                scope.launch {
+                    var done = 0
+                    var failed = 0
+                    for ((index, song) in missing.withIndex()) {
+                        progress = DownloadAllProgress(index, missing.size, song.title)
+                        val file =
+                            try {
+                                SoundCloudUncensor.download(song, LocalUncensor.downloadDir)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                null
+                            }
+                        if (file != null) done++ else failed++
+                    }
+                    progress = null
+                    summary = done to failed
+                    revision++
+                }
+            }
+        },
+        isLast = false,
+    )
+    activeProgress?.let {
+        Text(
+            text =
+                stringResource(
+                    Res.string.uncensor_desktop_virtual_download_progress,
+                    it.index + 1,
+                    it.total,
+                    it.title,
+                ),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+    summary?.let { (done, failed) ->
+        StorageSettingRow(
+            title = stringResource(Res.string.uncensor_desktop_virtual_download_summary, done, failed),
+            isLast = false,
+        )
+    }
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 240.dp)) {
+        items(missing, key = { it.id }) { song ->
+            StorageSettingRow(
+                title = song.title,
+                subtitle = song.artists.joinToString { it.name }.takeIf(String::isNotBlank),
+            )
+        }
+    }
+}
 
 @Composable
 internal fun LocalUncensorManager(
@@ -99,7 +242,7 @@ internal fun LocalUncensorManager(
     StorageSettingRow(
         title = stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
         subtitle = stringResource(Res.string.uncensor_manager_stats_rules, manualCount, excludedCount),
-        isLast = song == null && rules.isEmpty(),
+        isLast = false,
     )
 
     var query by remember { mutableStateOf("") }
@@ -123,7 +266,34 @@ internal fun LocalUncensorManager(
         }
     StorageSettingRow(
         title = stringResource(Res.string.uncensor_manager_rules_title),
-        isLast = visibleRules.isEmpty(),
+        isLast = false,
+    )
+    val exportTitle = stringResource(Res.string.uncensor_desktop_rules_export)
+    val importTitle = stringResource(Res.string.uncensor_desktop_rules_import)
+    StorageSettingRow(
+        title = exportTitle,
+        subtitle = stringResource(Res.string.uncensor_desktop_rules_export_desc),
+        enabled = !busy,
+        onClick = {
+            perform(Res.string.uncensor_desktop_rules_export_error) {
+                val target = saveDesktopFile(exportTitle, "metrolist-uncensor-rules", "json") ?: return@perform
+                withContext(Dispatchers.IO) { target.writeText(LocalUncensor.exportRulesJson()) }
+            }
+        },
+    )
+    StorageSettingRow(
+        title = importTitle,
+        subtitle = stringResource(Res.string.uncensor_desktop_rules_import_desc),
+        enabled = !busy,
+        onClick = {
+            perform(Res.string.uncensor_desktop_rules_import_error) {
+                val source = pickDesktopFile(importTitle, listOf("json")) ?: return@perform
+                withContext(Dispatchers.IO) {
+                    require(source.isFile && source.length() <= 10L * 1024 * 1024)
+                    LocalUncensor.importRules(source.readText())
+                }
+            }
+        },
     )
     OutlinedTextField(
         value = query,
@@ -136,7 +306,7 @@ internal fun LocalUncensorManager(
     if (visibleRules.isEmpty()) {
         StorageSettingRow(
             title = stringResource(Res.string.uncensor_manager_rules_empty),
-            isLast = song == null,
+            isLast = false,
         )
     } else {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 264.dp)) {
@@ -168,6 +338,8 @@ internal fun LocalUncensorManager(
     if (song != null) {
         LocalUncensorMatches(song, library, rules, busy, perform)
     }
+
+    LocalUncensorVirtualLibrary(busy)
 
     val journal by LocalUncensorJournal.entries.collectAsState()
     StorageSettingRow(
@@ -246,13 +418,13 @@ private fun LocalUncensorMatches(
                     Res.string.uncensor_manager_preview_local_only
                 },
             ),
-        isLast = matches.isEmpty(),
+        isLast = false,
     )
     if (previewFailed) {
         StorageSettingRow(title = stringResource(Res.string.uncensor_manager_preview_unavailable))
     }
     if (matches.isEmpty()) {
-        StorageSettingRow(title = stringResource(Res.string.uncensor_manager_no_matches), isLast = true)
+        StorageSettingRow(title = stringResource(Res.string.uncensor_manager_no_matches), isLast = false)
         return
     }
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {

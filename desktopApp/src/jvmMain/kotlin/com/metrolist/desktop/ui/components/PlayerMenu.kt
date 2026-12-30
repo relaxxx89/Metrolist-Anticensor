@@ -23,6 +23,7 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -33,6 +34,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,11 +57,15 @@ import com.metrolist.desktop.state.content.PlaylistAlbumState
 import com.metrolist.desktop.state.playback.ListenTogetherState
 import com.metrolist.desktop.state.playback.LyricsState
 import com.metrolist.desktop.state.playback.PlayerState
+import com.metrolist.desktop.storage.LocalUncensor
+import com.metrolist.desktop.storage.LocalUncensorRender
+import com.metrolist.desktop.utils.saveDesktopFile
 import com.metrolist.shared.api.lyrics.LyricsUtils
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.add_romanization_below_lyrics
 import com.metrolist.shared.generated.resources.cancel
+import com.metrolist.shared.generated.resources.close
 import com.metrolist.shared.generated.resources.copy
 import com.metrolist.shared.generated.resources.details
 import com.metrolist.shared.generated.resources.display_gaps_between_sections
@@ -80,6 +86,7 @@ import com.metrolist.shared.generated.resources.lyrics_show_translations
 import com.metrolist.shared.generated.resources.lyrics_translation_again
 import com.metrolist.shared.generated.resources.no_provider_results_found
 import com.metrolist.shared.generated.resources.no_track_playing
+import com.metrolist.shared.generated.resources.percent_symbol
 import com.metrolist.shared.generated.resources.playback_speed
 import com.metrolist.shared.generated.resources.refetch
 import com.metrolist.shared.generated.resources.romanize_track
@@ -95,6 +102,16 @@ import com.metrolist.shared.generated.resources.stop_music_after_set_time
 import com.metrolist.shared.generated.resources.stopping_after_current_song
 import com.metrolist.shared.generated.resources.stopping_at_end_of_playlist
 import com.metrolist.shared.generated.resources.tempo_and_pitch
+import com.metrolist.shared.generated.resources.uncensor_desktop_render
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_desc
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_dialog_title
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_done
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_failed
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_ffmpeg_missing
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_invalid_source
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_probe_failed
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_progress
+import com.metrolist.shared.generated.resources.uncensor_desktop_render_progress_unknown
 import com.metrolist.shared.generated.resources.view_song_info
 import com.metrolist.shared.listentogether.ListenTogetherRoomRole
 import com.metrolist.shared.model.SongItem
@@ -131,8 +148,14 @@ import com.metrolist.shared.ui.menu.tempoPitchMenuAction
 import com.metrolist.shared.ui.playback.LocalPlaybackController
 import com.metrolist.shared.ui.settings.SettingsPageId
 import com.metrolist.shared.utils.ShareUrls
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 import org.koin.core.context.GlobalContext
+import java.io.File
+import kotlin.math.roundToInt
 
 @Composable
 fun LyricsActionsMenuCard(
@@ -564,6 +587,99 @@ fun PlayerMenuPanel(
     val pitch by PlayerState.player.playbackPitch.collectAsState()
     val varispeed = Settings.shared.varispeed
     val pitchChange: ((Float) -> Unit)? = PlayerState::setPlaybackPitch
+    val settings = Settings.shared
+    val playbackResource by PlayerState.player.currentPlaybackResource.collectAsState()
+    val localRenderFile by
+        produceState<File?>(
+            null,
+            currentTrack,
+            playbackResource,
+            settings.localUncensorEnabled,
+            settings.localUncensorRules,
+            settings.localUncensorFolder,
+            settings.localUncensorCatalog,
+        ) {
+            value =
+                withContext(Dispatchers.IO) {
+                    playbackResource?.let(LocalUncensor::localFileForResource)
+                        ?: currentTrack?.let(LocalUncensor::fileFor)
+                }
+        }
+    val renderStatus by LocalUncensorRender.status.collectAsState()
+    val renderAction =
+        localRenderFile?.let { source ->
+            PlayerMenuAction(
+                MetrolistIcons.Outlined.Download,
+                stringResource(Res.string.uncensor_desktop_render),
+                stringResource(Res.string.uncensor_desktop_render_desc),
+            ) {
+                onDismiss()
+                AppState.scope.launch {
+                    val title = getString(Res.string.uncensor_desktop_render_dialog_title)
+                    val suggested = "${source.nameWithoutExtension} (slowed + reverb)"
+                    val chosen = saveDesktopFile(title, suggested, "m4a") ?: return@launch
+                    val destination =
+                        if (chosen.extension.equals("m4a", ignoreCase = true)) {
+                            chosen
+                        } else {
+                            File(chosen.absoluteFile.parentFile, "${chosen.nameWithoutExtension}.m4a")
+                        }
+                    LocalUncensorRender.render(source, destination)
+                }
+            }
+        }
+    val currentRenderStatus = renderStatus
+    if (currentRenderStatus != null) {
+        PopupVisibility(visible = true) {
+            AlertDialog(
+                onDismissRequest = { if (!currentRenderStatus.running) LocalUncensorRender.dismiss() },
+                title = { Text(stringResource(Res.string.uncensor_desktop_render_dialog_title)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val output = currentRenderStatus.output
+                        when {
+                            currentRenderStatus.running -> {
+                                val progress = currentRenderStatus.progress
+                                if (progress != null) {
+                                    Text(
+                                        stringResource(
+                                            Res.string.uncensor_desktop_render_progress,
+                                            (progress * 100f).roundToInt(),
+                                            stringResource(Res.string.percent_symbol),
+                                        ),
+                                    )
+                                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                                } else {
+                                    Text(stringResource(Res.string.uncensor_desktop_render_progress_unknown))
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+
+                            output != null -> {
+                                Text(stringResource(Res.string.uncensor_desktop_render_done, output.absolutePath))
+                            }
+
+                            else -> {
+                                val message =
+                                    when (currentRenderStatus.error) {
+                                        LocalUncensorRender.Error.FFMPEG_MISSING -> Res.string.uncensor_desktop_render_ffmpeg_missing
+                                        LocalUncensorRender.Error.INVALID_SOURCE -> Res.string.uncensor_desktop_render_invalid_source
+                                        LocalUncensorRender.Error.PROBE_FAILED -> Res.string.uncensor_desktop_render_probe_failed
+                                        LocalUncensorRender.Error.RENDER_FAILED, null -> Res.string.uncensor_desktop_render_failed
+                                    }
+                                Text(stringResource(message))
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    if (!currentRenderStatus.running) {
+                        TextButton(onClick = { LocalUncensorRender.dismiss() }) { Text(stringResource(Res.string.close)) }
+                    }
+                },
+            )
+        }
+    }
     PopupVisibility(visible = showTempoPitch) {
         AlertDialog(
             onDismissRequest = { showTempoPitch = false },
@@ -653,6 +769,7 @@ fun PlayerMenuPanel(
                 listOfNotNull(
                     equalizerMenuAction(onOpen = { showEqualizer = true }),
                     tempoPitchMenuAction(varispeed) { showTempoPitch = true },
+                    renderAction,
                     onShowDetailsDialog?.let { action ->
                         PlayerMenuAction(
                             MetrolistIcons.Outlined.Info,

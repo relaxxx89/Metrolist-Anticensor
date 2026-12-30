@@ -409,6 +409,7 @@ fun StorageSettingsScreen(
                 )
             }
             LocalUncensorSettings(busy, ::perform)
+            DesktopProxySettings(busy)
             DesktopStorageSection(downloadsTitle, listOf("download", "storage", "directory", "folder", "path")) {
                 StorageSettingRow(
                     stringResource(Res.string.downloaded_songs),

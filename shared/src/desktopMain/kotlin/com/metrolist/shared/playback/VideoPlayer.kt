@@ -1,5 +1,6 @@
 package com.metrolist.shared.playback
 
+import com.metrolist.shared.network.applyEnvProxyOptions
 import com.metrolist.shared.playback.ffmpeg.FFmpegFrameGrabber
 import com.metrolist.shared.playback.ffmpeg.Frame
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
@@ -664,6 +665,7 @@ actual class VideoPlayer actual constructor(
 
                 options["probesize"] = "500000"
                 options["analyzeduration"] = "500000"
+                applyEnvProxyOptions(options, url)
             }
         }
 

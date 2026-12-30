@@ -125,12 +125,6 @@ val LoudnessLevelKey = "loudnessLevel"
 // BEGIN audit-shared-ui preference keys
 val PurpleGradeEnabledKey = "purpleGradeEnabled"
 val UncensorReplacementNoticeKey = "uncensorReplacementNotice"
-val ProxyEnabledKey = "proxyEnabled"
-val ProxyTypeKey = "proxyType"
-val ProxyHostKey = "proxyHost"
-val ProxyPortKey = "proxyPort"
-val ProxyUsernameKey = "proxyUsername"
-val ProxyPasswordKey = "proxyPassword"
 // END audit-shared-ui preference keys
 
 val SwipeToSongKey = "swipeToSong"
@@ -340,3 +334,17 @@ val AndroidRefreshRateModeKey = "androidRefreshRateMode"
 val PlaybackClientStatsJsonKey = "playbackClientStatsJson"
 val PlaybackClientStatsLaunchesKey = "playbackClientStatsLaunches"
 val ShowTaskbarProgressKey = "showTaskbarProgress"
+
+// Desktop HTTP proxy settings; delimited to stay independent of shared network settings additions.
+val DesktopProxyEnabledKey = "desktopProxyEnabled"
+val DesktopProxyTypeKey = "desktopProxyType"
+val DesktopProxyHostKey = "desktopProxyHost"
+val DesktopProxyPortKey = "desktopProxyPort"
+val DesktopProxyUsernameKey = "desktopProxyUsername"
+val DesktopProxyPasswordKey = "desktopProxyPassword"
+
+enum class DesktopProxyType {
+    HTTP,
+    HTTPS,
+    SOCKS5,
+}

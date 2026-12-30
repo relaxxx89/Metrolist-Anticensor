@@ -8,6 +8,8 @@ package com.metrolist.desktop.storage
 
 import androidx.compose.runtime.snapshotFlow
 import com.metrolist.desktop.utils.AppLogger
+import com.metrolist.shared.db.MusicDatabase
+import com.metrolist.shared.db.entities.toSongItem
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.isLive
 import com.metrolist.shared.model.isPodcast
@@ -18,6 +20,7 @@ import com.metrolist.shared.playback.ffmpeg.readLocalAudioTags
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
 import com.metrolist.shared.utils.XdgUtils
+import com.metrolist.shared.utils.replaceText
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,12 +34,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import org.koin.mp.KoinPlatform
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -51,8 +57,10 @@ import java.nio.file.StandardWatchEventKinds
 import java.nio.file.WatchKey
 import java.nio.file.WatchService
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.LinkedHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.seconds
 
 internal object LocalUncensor {
@@ -63,6 +71,9 @@ internal object LocalUncensor {
     private const val MAX_PENDING_MEASUREMENTS = 16
     private const val MAX_MEASURED_SECONDS = 3L * 60 * 60
     private const val MEASURE_AWAIT_MS = 2500L
+    private const val LOUDNESS_PERSIST_INTERVAL_MS = 60_000L
+    private const val LOUDNESS_PERSIST_DELTA_DB = 0.1
+    private const val MAX_RULES_IMPORT_BYTES = 10L * 1024 * 1024
     private val WATCH_DEBOUNCE = 2.seconds
     private val WATCH_FALLBACK = 30.seconds
     private val defaultFolder by lazy {
@@ -101,11 +112,32 @@ internal object LocalUncensor {
     private val loudnessLock = Any()
     private val loudnessCache = LinkedHashMap<String, LoudnessEntry>(16, 0.75f, true)
     private val inFlightMeasurements = mutableMapOf<String, Deferred<Double?>>()
+    private val stateDir by lazy {
+        File(XdgUtils.getXdgStateHome(), "metrolist").also { runCatching { it.mkdirs() } }
+    }
     private val loudnessStore by lazy {
-        val stateDir = File(XdgUtils.getXdgStateHome(), "metrolist")
-        val _ = runCatching { stateDir.mkdirs() }
         UncensorLoudnessStore(File(stateDir, "uncensor-loudness.json"))
     }
+    private val catalogStateFile by lazy { File(stateDir, "uncensor-catalog-state.txt") }
+    private val catalogStateLock = Any()
+    private val _catalogUpdatedAtMs = MutableStateFlow<Long?>(null)
+    val catalogUpdatedAtMs = _catalogUpdatedAtMs.asStateFlow()
+
+    private data class LoudnessPersistState(
+        val lufs: Double,
+        val persistedAtMs: Long,
+    )
+
+    private data class PendingLoudness(
+        val key: String,
+        val size: Long,
+        val modified: Long,
+        val lufs: Double,
+    )
+
+    private val loudnessPersistLock = Any()
+    private val loudnessPersistState = mutableMapOf<String, LoudnessPersistState>()
+    private val pendingLoudness = mutableMapOf<String, PendingLoudness>()
 
     private fun fileLoudnessKey(file: File): String = "file:${file.absolutePath}"
 
@@ -134,6 +166,11 @@ internal object LocalUncensor {
         loudnessScope = scope
         UncensorCatalog.start(scope) { error ->
             AppLogger.warning("LocalUncensor", "Could not refresh the track catalog", error)
+        }
+        scope.launch(Dispatchers.IO) {
+            snapshotFlow { Settings.shared.localUncensorCatalog }.collect { catalogText ->
+                updateCatalogUpdatedAt(catalogText)
+            }
         }
         scope.launch(Dispatchers.IO) {
             snapshotFlow { if (Settings.shared.localUncensorEnabled) folder else null }.collectLatest { root ->
@@ -346,7 +383,9 @@ internal object LocalUncensor {
         val existing = getLoudnessEntry(file, stamp)
         val seconds = tags?.seconds ?: existing?.seconds
         tags?.perceptualLoudnessDb?.let { lufs ->
-            loudnessStore.put(fileLoudnessKey(file), stamp.size, stamp.modified, lufs, authoritative = true)
+            val key = fileLoudnessKey(file)
+            loudnessStore.put(key, stamp.size, stamp.modified, lufs, authoritative = true)
+            rememberPersistedLoudness(key, lufs)
         }
         putLoudness(
             file.absolutePath,
@@ -517,6 +556,25 @@ internal object LocalUncensor {
         updateRules { it - id }
     }
 
+    fun exportRulesJson(): String = Json.encodeToString(rules())
+
+    /** Replaces every rule with the imported map, validating shape before changing settings. */
+    fun importRules(text: String): Int {
+        require(text.toByteArray().size <= MAX_RULES_IMPORT_BYTES) { "Rules file is too large" }
+        val parsed: Map<String, String?> = Json.decodeFromString(text)
+        val validated =
+            parsed
+                .mapValues { (id, path) ->
+                    require(id.isNotBlank()) { "Rule id is blank" }
+                    require(path == null || (path.isNotBlank() && File(path).isAbsolute)) {
+                        "Rule path must be absolute"
+                    }
+                    path
+                }.filterKeys { it.isNotBlank() }
+        updateRules { validated }
+        return validated.size
+    }
+
     fun supports(song: SongItem): Boolean =
         !song.isLocal && !song.isUploaded && !song.isLive && !song.isPodcast && !song.isVideoSong && !song.id.startsWith("local_")
 
@@ -633,7 +691,9 @@ internal object LocalUncensor {
                 current?.seconds,
             ),
         )
-        loudnessStore.put(fileLoudnessKey(file), stamp.size, stamp.modified, storedLoudness, authoritative = true)
+        val key = fileLoudnessKey(file)
+        loudnessStore.put(key, stamp.size, stamp.modified, storedLoudness, authoritative = true)
+        rememberPersistedLoudness(key, storedLoudness)
         return storedLoudness
     }
 
@@ -737,14 +797,69 @@ internal object LocalUncensor {
                 val modified = identity.substring(separator + 1).toLongOrNull() ?: return
                 val stamp = stampOf(file) ?: return
                 if (stamp.size != size || stamp.modified != modified) return
-                loudnessStore.put(fileLoudnessKey(file), stamp.size, stamp.modified, lufs)
+                throttleMeasuredLoudness(fileLoudnessKey(file), stamp.size, stamp.modified, lufs)
             }
 
             SoundCloudUncensor.PROFILE_ID -> {
                 val identity = resource.loudnessIdentity ?: return
                 if (!identity.startsWith("track:")) return
                 val trackId = identity.removePrefix("track:").toLongOrNull() ?: return
-                loudnessStore.put(streamLoudnessKey(trackId), 0L, 0L, lufs)
+                throttleMeasuredLoudness(streamLoudnessKey(trackId), 0L, 0L, lufs)
+            }
+        }
+    }
+
+    /** Writes pending live loudness estimates, e.g. when playback moves to another track. */
+    fun flushPendingLoudness() {
+        synchronized(loudnessPersistLock) {
+            if (pendingLoudness.isEmpty()) return
+            val now = System.currentTimeMillis()
+            for (pending in pendingLoudness.values) {
+                loudnessStore.put(pending.key, pending.size, pending.modified, pending.lufs)
+                loudnessPersistState[pending.key] = LoudnessPersistState(pending.lufs, now)
+            }
+            pendingLoudness.clear()
+        }
+    }
+
+    private fun rememberPersistedLoudness(
+        key: String,
+        lufs: Double,
+    ) {
+        synchronized(loudnessPersistLock) {
+            loudnessPersistState[key] = LoudnessPersistState(lufs, System.currentTimeMillis())
+            pendingLoudness.remove(key)
+        }
+    }
+
+    private fun throttleMeasuredLoudness(
+        key: String,
+        size: Long,
+        modified: Long,
+        lufs: Double,
+    ) {
+        if (!lufs.isFinite() || lufs !in -70.0..0.0) return
+        val now = System.currentTimeMillis()
+        synchronized(loudnessPersistLock) {
+            val previous = loudnessPersistState[key]
+            if (previous == null) {
+                val stored = loudnessStore.getEntry(key, size, modified)?.lufs
+                if (stored != null && abs(stored - lufs) <= LOUDNESS_PERSIST_DELTA_DB) {
+                    loudnessPersistState[key] = LoudnessPersistState(stored, now)
+                    return
+                }
+                loudnessStore.put(key, size, modified, lufs)
+                loudnessPersistState[key] = LoudnessPersistState(lufs, now)
+                return
+            }
+            if (now - previous.persistedAtMs >= LOUDNESS_PERSIST_INTERVAL_MS ||
+                abs(lufs - previous.lufs) > LOUDNESS_PERSIST_DELTA_DB
+            ) {
+                loudnessStore.put(key, size, modified, lufs)
+                loudnessPersistState[key] = LoudnessPersistState(lufs, now)
+                pendingLoudness.remove(key)
+            } else {
+                pendingLoudness[key] = PendingLoudness(key, size, modified, lufs)
             }
         }
     }
@@ -770,6 +885,89 @@ internal object LocalUncensor {
 
     fun isReplacement(resource: PlaybackResource): Boolean =
         resource.profileId == PROFILE_ID || resource.profileId == SoundCloudUncensor.PROFILE_ID
+
+    fun localFileForResource(resource: PlaybackResource): File? =
+        resource
+            .takeIf { it.profileId == PROFILE_ID }
+            ?.url
+            ?.let(::loudnessFile)
+            ?.takeIf(::isAudio)
+
+    data class LibraryReport(
+        val total: Int,
+        val supported: Int,
+        val inCatalog: Int,
+        val matched: Int,
+        val missing: List<SongItem>,
+    )
+
+    /**
+     * Library songs covered by the catalog and not matched by an indexed file or manual rule.
+     * Returns null when the database is unavailable, so callers can fall back to local index stats.
+     */
+    suspend fun libraryReport(): LibraryReport? =
+        withContext(Dispatchers.IO) {
+            val database =
+                runCatching { KoinPlatform.getKoinOrNull()?.getOrNull<MusicDatabase>() }.getOrNull()
+                    ?: return@withContext null
+            runCatching {
+                val songs =
+                    database
+                        .dao()
+                        .songsByCreateDateAsc()
+                        .first()
+                        .map { it.toSongItem() }
+                val supportedSongs = songs.filter(::supports)
+                val songRules = rules()
+                val inCatalog = supportedSongs.filter(::listed)
+                var matched = 0
+                val missing = mutableListOf<SongItem>()
+                for (song in inCatalog) {
+                    if (matchedFile(song, songRules) != null) {
+                        matched++
+                    } else if (song.id !in songRules) {
+                        missing += song
+                    }
+                }
+                LibraryReport(
+                    total = songs.size,
+                    supported = supportedSongs.size,
+                    inCatalog = inCatalog.size,
+                    matched = matched,
+                    missing = missing,
+                )
+            }.onFailure { error ->
+                AppLogger.warning("LocalUncensor", "Could not read library coverage", error)
+            }.getOrNull()
+        }
+
+    private fun updateCatalogUpdatedAt(catalogText: String) {
+        if (catalogText.isBlank()) return
+        val digest = sha256Hex(catalogText)
+        synchronized(catalogStateLock) {
+            val lines = runCatching { catalogStateFile.readLines() }.getOrNull()
+            val savedDigest = lines?.getOrNull(0)
+            val savedTime = lines?.getOrNull(1)?.toLongOrNull()
+            if (savedDigest == digest && savedTime != null && savedTime > 0) {
+                _catalogUpdatedAtMs.value = savedTime
+                return
+            }
+            val now = System.currentTimeMillis()
+            runCatching {
+                catalogStateFile.parentFile?.mkdirs()
+                catalogStateFile.replaceText("$digest\n$now")
+            }.onFailure { error ->
+                AppLogger.warning("LocalUncensor", "Could not save catalog update time", error)
+            }
+            _catalogUpdatedAtMs.value = now
+        }
+    }
+
+    private fun sha256Hex(text: String): String =
+        MessageDigest
+            .getInstance("SHA-256")
+            .digest(text.toByteArray())
+            .joinToString("") { byte -> (byte.toInt() and 0xFF).toString(16).padStart(2, '0') }
 
     suspend fun resource(song: SongItem): PlaybackResource? {
         if (!Settings.shared.localUncensorEnabled || !supports(song)) return null

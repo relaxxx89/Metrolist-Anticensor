@@ -40,6 +40,19 @@ import com.metrolist.shared.generated.resources.local_uncensor_reset
 import com.metrolist.shared.generated.resources.local_uncensor_update
 import com.metrolist.shared.generated.resources.local_uncensor_update_error
 import com.metrolist.shared.generated.resources.now_playing
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_catalog_summary
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_check_catalog
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_check_folder
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_check_index
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_checklist_title
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_coverage
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_coverage_matched
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_index_summary
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_library_unavailable
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_never
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_status_empty
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_status_missing
+import com.metrolist.shared.generated.resources.uncensor_desktop_diag_status_ok
 import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_local
 import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_stream
 import com.metrolist.shared.settings.Settings
@@ -49,6 +62,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
 
 @Composable
 internal fun LocalUncensorSettings(
@@ -125,6 +143,97 @@ internal fun LocalUncensorSettings(
                     UncensorCatalog.refresh()
                 }
             },
+        )
+        val rulesSnapshot = remember(settings.localUncensorRules) { LocalUncensor.rules() }
+        val manualCount = rulesSnapshot.values.count { it != null }
+        val excludedCount = rulesSnapshot.values.count { it == null }
+        val catalogUpdatedAt by LocalUncensor.catalogUpdatedAtMs.collectAsState()
+        val formatter =
+            remember {
+                DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withLocale(Locale.getDefault())
+            }
+        val updatedLabel =
+            catalogUpdatedAt?.let {
+                formatter.format(Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()))
+            } ?: stringResource(Res.string.uncensor_desktop_diag_never)
+        val folderReady = folder.isDirectory && folder.canRead()
+        val catalogReady = count > 0
+        val indexReady = library.count > 0
+        val checklist =
+            listOf(
+                if (folderReady) {
+                    stringResource(
+                        Res.string.uncensor_desktop_diag_status_ok,
+                        stringResource(Res.string.uncensor_desktop_diag_check_folder),
+                    )
+                } else {
+                    stringResource(
+                        Res.string.uncensor_desktop_diag_status_missing,
+                        stringResource(Res.string.uncensor_desktop_diag_check_folder),
+                    )
+                },
+                if (catalogReady) {
+                    stringResource(
+                        Res.string.uncensor_desktop_diag_status_ok,
+                        stringResource(Res.string.uncensor_desktop_diag_check_catalog),
+                    )
+                } else {
+                    stringResource(
+                        Res.string.uncensor_desktop_diag_status_empty,
+                        stringResource(Res.string.uncensor_desktop_diag_check_catalog),
+                    )
+                },
+                if (indexReady) {
+                    stringResource(Res.string.uncensor_desktop_diag_status_ok, stringResource(Res.string.uncensor_desktop_diag_check_index))
+                } else {
+                    stringResource(
+                        Res.string.uncensor_desktop_diag_status_empty,
+                        stringResource(Res.string.uncensor_desktop_diag_check_index),
+                    )
+                },
+            ).joinToString(" · ")
+        val report by
+            produceState<LocalUncensor.LibraryReport?>(
+                null,
+                catalog,
+                settings.localUncensorRules,
+                settings.localUncensorFolder,
+                library.count,
+            ) {
+                value = withContext(Dispatchers.IO) { LocalUncensor.libraryReport() }
+            }
+        StorageSettingRow(
+            title = stringResource(Res.string.uncensor_desktop_diag_checklist_title),
+            subtitle = checklist,
+            isLast = false,
+        )
+        val libraryReport = report
+        val coverageText =
+            if (libraryReport != null) {
+                stringResource(Res.string.uncensor_desktop_diag_coverage, libraryReport.inCatalog, libraryReport.supported)
+            } else {
+                stringResource(Res.string.uncensor_desktop_diag_library_unavailable)
+            }
+        val matchedText =
+            libraryReport?.let {
+                stringResource(Res.string.uncensor_desktop_diag_coverage_matched, it.matched, it.missing.size)
+            }
+        StorageSettingRow(
+            title = stringResource(Res.string.uncensor_desktop_diag_catalog_summary, count, updatedLabel),
+            subtitle = coverageText,
+            isLast = false,
+        )
+        StorageSettingRow(
+            title =
+                stringResource(
+                    Res.string.uncensor_desktop_diag_index_summary,
+                    library.count,
+                    library.byTitle.size,
+                    manualCount,
+                    excludedCount,
+                ),
+            subtitle = matchedText,
+            isLast = false,
         )
         LocalUncensorManager(song, busy, perform)
         if (song == null) return@DesktopStorageSection
