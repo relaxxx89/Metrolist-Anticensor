@@ -10,10 +10,10 @@ depends=('alsa-lib' 'dbus' 'fontconfig' 'gtk3' 'hicolor-icon-theme' 'libglvnd' '
 provides=('metrolist')
 conflicts=('metrolist' 'metrolist-bin' 'metrolist-git' 'metrolist-desktop-bin')
 options=('!strip' '!debug')
-_image="Metrolist-Anticensor-linux-x64-${pkgver}.AppImage"
+_image="Metrolist-Anticensor-linux-x64-${pkgver}-${pkgrel}.AppImage"
 # Same-version fork releases must not reuse the previous AppImage in SRCDEST.
 _source="${pkgname}-${pkgver}-${pkgrel}.AppImage"
-source_x86_64=("${_source}::${url}/releases/download/v${pkgver}-anticensor/${_image}")
+source_x86_64=("${_source}::${url}/releases/download/v${pkgver}-${pkgrel}/${_image}")
 sha256sums_x86_64=('@SHA256@')
 noextract=("${_source}")
 

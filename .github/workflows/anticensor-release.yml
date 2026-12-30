@@ -32,6 +32,7 @@ jobs:
       commit: ${{ steps.state.outputs.commit }}
       should_build: ${{ steps.state.outputs.should_build }}
       pkgrel: ${{ steps.state.outputs.pkgrel }}
+      build_number: ${{ steps.state.outputs.build_number }}
 
     steps:
       - name: Check out fork main
@@ -81,36 +82,80 @@ jobs:
             exit 1
           fi
 
-          tag="v${version}-anticensor"
-          assets="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq ".[] | select(.tag_name == \"$tag\") | .assets[].name")"
-          # Same upstream version, new fork build: increment the Arch revision, not appVersion.
-          previous=0
+          version_regex="${version//./\\.}"
+          tag_names="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          numbered_previous=0
+          while read -r tag_name; do
+            if [[ "$tag_name" =~ ^v${version_regex}-([1-9][0-9]*)$ ]] &&
+               (( 10#${BASH_REMATCH[1]} > numbered_previous )); then
+              numbered_previous=$((10#${BASH_REMATCH[1]}))
+            fi
+          done <<< "$tag_names"
+
+          legacy_assets="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"v${version}-anticensor\") | .assets[].name")"
+          seed=0
           while read -r asset; do
             if [[ "$asset" =~ ^"metrolist-anticensor-bin-${version}-"([0-9]+)"-x86_64.pkg.tar.zst"$ ]] &&
-               (( BASH_REMATCH[1] > previous )); then
-              previous="${BASH_REMATCH[1]}"
+               (( 10#${BASH_REMATCH[1]} > seed )); then
+              seed=$((10#${BASH_REMATCH[1]}))
             fi
-          done <<< "$assets"
-          echo "pkgrel=$((previous + 1))" >> "$GITHUB_OUTPUT"
-          should_build=true
-          if [[ "$EVENT_NAME" == "schedule" && "$merged" == "false" ]]; then
-            should_build=false
-            missing=()
-            for required in \
-              "Metrolist-Anticensor-linux-x64-${version}.AppImage" \
-              "Metrolist-Anticensor-windows-x64-${version}.zip" \
-              "metrolist-anticensor-bin-${version}-${previous}-x86_64.pkg.tar.zst"; do
-              grep -Fxq "$required" <<<"$assets" || missing+=("$required")
-            done
-            if ! grep -Eq "^Metrolist-Anticensor-android-${version}(-debug)?\\.apk$" <<<"$assets"; then
-              missing+=("Android APK")
-            fi
-            if [[ ${#missing[@]} -gt 0 ]]; then
-              echo "Release assets missing for ${tag}: ${missing[*]}; scheduling a build."
-              should_build=true
+          done <<< "$legacy_assets"
+          previous=$(( numbered_previous > seed ? numbered_previous : seed ))
+
+          complete=false
+          if (( numbered_previous >= 1 )); then
+            numbered_tag="v${version}-${numbered_previous}"
+            if numbered_assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/${numbered_tag}" --jq '.assets[].name' 2>/dev/null)"; then
+              missing=()
+              for required in \
+                "Metrolist-Anticensor-linux-x64-${version}-${numbered_previous}.AppImage" \
+                "Metrolist-Anticensor-windows-x64-${version}-${numbered_previous}.zip" \
+                "Metrolist-Anticensor-ios-${version}-${numbered_previous}.ipa" \
+                "metrolist-anticensor-bin-${version}-${numbered_previous}-x86_64.pkg.tar.zst"; do
+                grep -Fxq "$required" <<<"$numbered_assets" || missing+=("$required")
+              done
+              if ! grep -Eq "^Metrolist-Anticensor-android-${version_regex}-${numbered_previous}(-debug)?\\.apk$" <<<"$numbered_assets"; then
+                missing+=("Android APK")
+              fi
+              if [[ ${#missing[@]} -eq 0 ]]; then
+                complete=true
+              else
+                echo "Release ${numbered_tag} is incomplete; missing: ${missing[*]}"
+              fi
+            else
+              echo "::error::Could not fetch release ${numbered_tag}; refusing to guess its completeness." >&2
+              exit 1
             fi
           fi
+
+          repair_ok=false
+          if (( numbered_previous >= 1 )) && [[ "$complete" == "false" ]] && (( numbered_previous > seed )); then
+            if git fetch --no-tags origin "refs/tags/${numbered_tag}:refs/tags/${numbered_tag}"; then
+              if [[ "$(git rev-parse "${numbered_tag}^{commit}")" == "$(git rev-parse HEAD)" ]]; then
+                repair_ok=true
+              else
+                echo "Release tag ${numbered_tag} does not point to the current HEAD commit; not repairing."
+              fi
+            else
+              echo "Could not fetch release tag ${numbered_tag} from origin; not repairing."
+            fi
+          fi
+
+          should_build=true
+          if (( numbered_previous >= 1 )) && [[ "$complete" == "false" ]] && [[ "$repair_ok" == "true" ]]; then
+            # Repair the interrupted numbered release instead of orphaning it.
+            build_number="${numbered_previous}"
+            echo "Reusing incomplete release v${version}-${build_number}."
+          elif [[ "$EVENT_NAME" == "schedule" && "$merged" == "false" && "$complete" == "true" ]]; then
+            should_build=false
+            build_number="${numbered_previous}"
+          else
+            # Same upstream version, new fork build: increment the build number, not appVersion.
+            build_number=$(( previous + 1 ))
+          fi
+          tag="v${version}-${build_number}"
+          pkgrel="${build_number}"
 
           {
             echo "version=${version}"
@@ -118,6 +163,8 @@ jobs:
             echo "tag=${tag}"
             echo "commit=$(git rev-parse HEAD)"
             echo "should_build=${should_build}"
+            echo "build_number=${build_number}"
+            echo "pkgrel=${pkgrel}"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -130,6 +177,7 @@ jobs:
       contents: read
     env:
       APP_VERSION: ${{ needs.sync.outputs.version }}
+      BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
       JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
 
     steps:
@@ -169,7 +217,7 @@ jobs:
           set -euo pipefail
           source="dist/Metrolist.AppImage"
           test -x "$source" || { echo "Linux AppImage was not produced or is not executable" >&2; exit 1; }
-          output="dist/Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage"
+          output="dist/Metrolist-Anticensor-linux-x64-${APP_VERSION}-${BUILD_NUMBER}.AppImage"
           mv "$source" "$output"
           (cd dist && sha256sum "$(basename "$output")" > "$(basename "$output").sha256")
           echo "path=${output}" >> "$GITHUB_OUTPUT"
@@ -195,6 +243,7 @@ jobs:
       contents: read
     env:
       APP_VERSION: ${{ needs.sync.outputs.version }}
+      BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
 
     steps:
       - name: Check out synced fork commit
@@ -246,7 +295,7 @@ jobs:
         run: |
           $source = "dist/Metrolist-Desktop-Windows.zip"
           if (-not (Test-Path $source -PathType Leaf)) { throw "Windows portable ZIP was not produced" }
-          $name = "Metrolist-Anticensor-windows-x64-$env:APP_VERSION.zip"
+          $name = "Metrolist-Anticensor-windows-x64-$env:APP_VERSION-$env:BUILD_NUMBER.zip"
           $output = "dist/$name"
           Move-Item $source $output
           $hash = (Get-FileHash $output -Algorithm SHA256).Hash.ToLower()
@@ -258,8 +307,8 @@ jobs:
         with:
           name: anticensor-windows-x64
           path: |
-            dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}.zip
-            dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}.zip.sha256
+            dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.zip
+            dist/Metrolist-Anticensor-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.zip.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -273,6 +322,7 @@ jobs:
       contents: read
     env:
       APP_VERSION: ${{ needs.sync.outputs.version }}
+      BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
 
     steps:
       - name: Check out synced fork commit
@@ -348,10 +398,10 @@ jobs:
             "androidApp/build/outputs/apk/${APK_SUBDIR}" dist "$APP_VERSION" "$VARIANT"
           if [[ "$VARIANT" == "foss" ]]; then
             source="dist/Metrolist-foss.apk"
-            output="dist/Metrolist-Anticensor-android-${APP_VERSION}.apk"
+            output="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}.apk"
           else
             source="dist/metrolist-android-${APP_VERSION}-debug.apk"
-            output="dist/Metrolist-Anticensor-android-${APP_VERSION}-debug.apk"
+            output="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}-debug.apk"
           fi
           mv "$source" "$output"
           apksigners=("$ANDROID_HOME"/build-tools/*/apksigner)
@@ -365,6 +415,84 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: anticensor-android
+          path: |
+            ${{ steps.package.outputs.path }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 7
+
+  ios:
+    name: Build iOS IPA
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ${{ vars.IOS_RUNNER || 'xcode-27' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      APP_VERSION: ${{ needs.sync.outputs.version }}
+      BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
+
+    steps:
+      - name: Check out synced fork commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify Xcode 27.1+ SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          raw="$(xcodebuild -version | sed -nE 's/^Xcode ([0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
+          major="${raw%%.*}"; minor="${raw##*.}"
+          if [[ -z "$raw" ]] || (( major < 27 || (major == 27 && minor < 1) )); then
+            echo "::error::iOS build requires Xcode 27.1+ (iOS 27.1 SDK, see docs/development.md). Runner reports Xcode ${raw:-unknown}. Set the IOS_RUNNER repository variable to a runner with Xcode 27.1+ (default: xcode-27)." >&2
+            exit 1
+          fi
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: anticensor-ios
+          persist-configuration-cache: 'false'
+
+      - name: Compile iOS release framework
+        shell: bash
+        env:
+          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
+          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+        run: ./gradlew :shared:linkReleaseFrameworkIosArm64 -Pmetrolist.verifyPackaging=false --no-configuration-cache
+
+      - name: Build iOS IPA
+        shell: bash
+        env:
+          LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
+          LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
+        run: ./scripts/build_ios.sh --ipa
+
+      - name: Collect and checksum iOS IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="dist/Metrolist.ipa"
+          test -s "$source" || { echo "iOS IPA was not produced or is empty" >&2; exit 1; }
+          output="dist/Metrolist-Anticensor-ios-${APP_VERSION}-${BUILD_NUMBER}.ipa"
+          mv "$source" "$output"
+          (cd dist && shasum -a 256 "$(basename "$output")" > "$(basename "$output").sha256")
+          echo "path=${output}" >> "$GITHUB_OUTPUT"
+          echo "checksum=${output}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: anticensor-ios
           path: |
             ${{ steps.package.outputs.path }}
             ${{ steps.package.outputs.checksum }}
@@ -403,7 +531,7 @@ jobs:
           PKGREL: ${{ needs.sync.outputs.pkgrel }}
         run: |
           set -euo pipefail
-          image="Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage"
+          image="Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage"
           (cd release-assets && sha256sum -c "$image.sha256")
           digest="$(sha256sum "release-assets/$image" | cut -d' ' -f1)"
           mkdir arch-build
@@ -456,7 +584,7 @@ jobs:
 
   publish:
     name: Publish fork release
-    needs: [sync, build, windows, android, arch]
+    needs: [sync, build, windows, android, ios, arch]
     if: needs.sync.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -486,15 +614,16 @@ jobs:
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
           {
-            echo "Automated builds of the Metrolist Anticensor fork for Linux, Arch Linux, Windows and Android."
+            echo "Automated builds of the Metrolist Anticensor fork for Linux, Arch Linux, Windows, Android and iOS."
             echo
             echo "- Upstream release: [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${UPSTREAM_TAG})"
             echo "- Fork version: ${APP_VERSION}"
             echo "- Fork commit: \`${BUILD_COMMIT}\`"
-            echo "- Linux: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage\`"
+            echo "- Linux: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage\`"
             echo "- Arch Linux: \`metrolist-anticensor-bin-${APP_VERSION}-${PKGREL}-x86_64.pkg.tar.zst\`"
-            echo "- Windows: \`Metrolist-Anticensor-windows-x64-${APP_VERSION}.zip\`"
+            echo "- Windows: \`Metrolist-Anticensor-windows-x64-${APP_VERSION}-${PKGREL}.zip\`"
             echo "- Android: APK and SHA-256 checksum next to it"
+            echo "- iOS: \`Metrolist-Anticensor-ios-${APP_VERSION}-${PKGREL}.ipa\` (ad-hoc signed with app-group entitlements; sideload or re-sign with AltStore, SideStore or Sideloadly before installation)"
             echo
             echo "The fork adds local uncensored recording matching and SoundCloud fallback playback to the desktop app (Settings -> Storage -> Metrolist Uncensor)."
           } > "$notes"
@@ -508,25 +637,17 @@ jobs:
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
-              --title "Metrolist Anticensor ${APP_VERSION}" \
+              --title "Metrolist Anticensor ${APP_VERSION}-${PKGREL}" \
               --notes-file "$notes" \
               --latest
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" \
-              --title "Metrolist Anticensor ${APP_VERSION}" \
+              --title "Metrolist Anticensor ${APP_VERSION}-${PKGREL}" \
               --notes-file "$notes" \
               --target "$BUILD_COMMIT" \
               --latest
           fi
-
-          # Retire older Arch revisions only after the new upload succeeds.
-          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | while read -r asset; do
-            if [[ "$asset" =~ ^"metrolist-anticensor-bin-${APP_VERSION}-"([0-9]+)"-x86_64.pkg.tar.zst"(\.sha256)?$ ]] &&
-               (( BASH_REMATCH[1] < PKGREL )); then
-              gh release delete-asset "$RELEASE_TAG" "$asset" --yes
-            fi
-          done
 
   aur:
     name: Publish metrolist-anticensor-bin to AUR
@@ -566,7 +687,7 @@ jobs:
           echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$keys/known_hosts"
           export GIT_SSH_COMMAND="ssh -i $keys/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/known_hosts"
 
-          image="Metrolist-Anticensor-linux-x64-${APP_VERSION}.AppImage"
+          image="Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage"
           digest="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
             | jq -er --arg file "$image" '.assets[] | select(.name == $file) | .digest')"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
