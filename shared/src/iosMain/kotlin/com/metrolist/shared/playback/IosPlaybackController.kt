@@ -61,6 +61,7 @@ import com.metrolist.shared.ui.playback.PlaybackController
 import com.metrolist.shared.ui.playback.PlaybackError
 import com.metrolist.shared.ui.playback.PlaybackUiState
 import com.metrolist.shared.ui.playback.isQualifiedLocalPlay
+import com.metrolist.shared.uncensor.IosLocalUncensor
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.utils.normalizePlaybackTempo
 import com.metrolist.shared.youtube.extraction.models.toContentHints
@@ -77,6 +78,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -1024,6 +1026,11 @@ internal class IosPlaybackController(
 
     init {
         player.playbackCache = audioStorage?.playbackCache
+        player.onLiveLoudnessMeasured = { resource, lufs ->
+            scope.launch(Dispatchers.IO) {
+                IosLocalUncensor.recordMeasuredLoudness(resource, lufs.toDouble())
+            }
+        }
         player.canResumeOnBluetoothConnect = {
             scope.isActive && !guestLocked && isLocalPlaybackOwner() &&
                 presentationState.value.castState.status == CastConnectionStatus.DISCONNECTED &&
@@ -1334,6 +1341,7 @@ internal class IosPlaybackController(
                 }
                 val song = player.currentSong.value ?: return@collect
                 if (player.currentPlaybackResource.value == null || player.currentPlaybackResource.value?.clientName == "local" ||
+                    IosLocalUncensor.isReplacement(player.currentPlaybackResource.value) ||
                     player.loadError.value != null
                 ) {
                     return@collect
@@ -1868,6 +1876,9 @@ internal class IosPlaybackController(
                 val pending = pendingPlayback.value
                 if (pending?.isLoading == true) return@collect
                 val song = pending?.song ?: player.currentSong.value
+                if (failure != null && IosLocalUncensor.isReplacement(failure.resource)) {
+                    IosLocalUncensor.exclude(failure.resource.videoId)
+                }
                 if (failure != null && song != null && song.id == failure.resource.videoId &&
                     player.currentPlaybackResource.value === failure.resource && audioRecovery.also { it.select(song.id) }.retry(failure)
                 ) {
@@ -3157,7 +3168,11 @@ internal class IosPlaybackController(
                                 pending
                             }
                         }
-                    val failedCachedVideoId = failedResource?.takeIf { it.clientName == "local" }?.videoId
+                    if (failedResource != null && IosLocalUncensor.isReplacement(failedResource)) {
+                        IosLocalUncensor.exclude(failedResource.videoId)
+                    }
+                    val failedCachedVideoId =
+                        failedResource?.takeIf { it.clientName == "local" && !IosLocalUncensor.isReplacement(it) }?.videoId
                     if (failedCachedVideoId != null) {
                         try {
                             audioStorage?.invalidateCachedAudio(failedCachedVideoId, requireNotNull(failedResource).url)
@@ -3172,6 +3187,7 @@ internal class IosPlaybackController(
                         }
                     } else {
                         failedResource
+                            ?.takeUnless { IosLocalUncensor.isReplacement(it) }
                             ?.takeUnless {
                                 it === failedCaptureResource && player.audioCaptureFailure?.shouldExcludeProfile != true
                             }?.let { failed ->
@@ -3213,6 +3229,9 @@ internal class IosPlaybackController(
                     player.play(song, resource, startPlaying = pending.startPlaying, startPositionMs = pending.startPositionMs)
                     while (player.loadError.value != null) {
                         val failure = player.audioCaptureFailure?.takeIf { it.resource === resource } ?: break
+                        if (IosLocalUncensor.isReplacement(failure.resource)) {
+                            IosLocalUncensor.exclude(failure.resource.videoId)
+                        }
                         if (!audioRecovery.retry(failure)) break
                         if (failure.shouldExcludeProfile) reportAudioCaptureFailure(failure)
                         resource =
@@ -3291,6 +3310,10 @@ internal class IosPlaybackController(
     }
 
     private suspend fun reportAudioCaptureFailure(failure: IosAudioCaptureFailure) {
+        if (IosLocalUncensor.isReplacement(failure.resource)) {
+            IosLocalUncensor.exclude(failure.resource.videoId)
+            return
+        }
         if (!failure.shouldExcludeProfile) return
         if (audioRecovery.reloadPlayerConfig) {
             resolver.refreshPlayerConfigAfterStreamRejection()
@@ -3468,11 +3491,37 @@ internal class IosPlaybackController(
             }
     }
 
+    private fun uncensorAllowed(): Boolean =
+        !isVideoModeActive.value &&
+            !castOwnsPlayback &&
+            !guestLocked &&
+            !isFollowingDeviceConnect.value
+
     private suspend fun resolveAudioResource(
         song: SongItem,
         skipCachedAudio: Boolean = false,
         refresh: Boolean = false,
     ): PlaybackResource {
+        val connected = PlaybackNetworkStateStore.current.connected
+        if (uncensorAllowed() && !refresh) {
+            val replacement =
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (IosLocalUncensor.shouldAttemptReplacement(song, allowStream = connected)) {
+                            IosLocalUncensor.resource(song, allowStream = connected)
+                        } else {
+                            null
+                        }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    logIosPlaybackError("Uncensor resource failed for ${song.id}", error)
+                    Logger.w("IosPlaybackController", "Uncensor resource failed id=${song.id} type=${error::class.simpleName}")
+                    null
+                }
+            if (replacement != null) return replacement
+        }
         val excludedProfiles = audioRecovery.excludedProfiles(song.id)
         if (!skipCachedAudio && !refresh && excludedProfiles.isEmpty()) {
             try {
