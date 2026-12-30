@@ -92,4 +92,15 @@ class SoundCloudValidationTest {
         assertFalse(SoundCloudValidation.exceedsHlsSegmentLimit(2_000))
         assertTrue(SoundCloudValidation.exceedsHlsSegmentLimit(2_001))
     }
+
+    @Test
+    fun probeAcceptsOnlyFullLengthOrRangeTotal() {
+        assertEquals(4_000L, SoundCloudValidation.probeContentLength(200, 4_000L, null))
+        assertNull(SoundCloudValidation.probeContentLength(200, 0L, null))
+        assertEquals(4_000L, SoundCloudValidation.probeContentLength(206, 1L, "bytes 0-0/4000"))
+        assertNull(SoundCloudValidation.probeContentLength(206, 1L, null))
+        assertNull(SoundCloudValidation.probeContentLength(206, 1L, "bytes 0-0/*"))
+        assertNull(SoundCloudValidation.probeContentLength(403, 4_000L, null))
+        assertNull(SoundCloudValidation.probeContentLength(416, 1L, "bytes */4000"))
+    }
 }

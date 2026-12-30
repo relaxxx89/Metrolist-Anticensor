@@ -1788,21 +1788,36 @@ class MusicService :
                 player.playbackInstanceId,
                 player.currentPlaybackResource,
                 player.currentSong,
-            ) { instance, resource, song -> Triple(instance, resource, song) }
-                .collect { (instance, resource, song) ->
-                    if (instance <= 0L || resource == null || song == null || resource.videoId != song.id) return@collect
-                    val source =
-                        when (resource.profileId) {
-                            AndroidLocalUncensor.PROFILE_ID -> UncensorReplacementHistory.SOURCE_LOCAL
-                            SoundCloudUncensor.PROFILE_ID -> UncensorReplacementHistory.SOURCE_STREAM
-                            else -> return@collect
-                        }
-                    if (instance == recordedInstance) return@collect
-                    recordedInstance = instance
-                    withContext(Dispatchers.IO) {
-                        UncensorReplacementHistory.record(this@MusicService, song.title, source)
-                    }
+                player.isPlaying,
+            ) { instance, resource, song, isPlaying ->
+                if (instance <= 0L || !isPlaying || resource == null || song == null || resource.videoId != song.id) {
+                    null
+                } else {
+                    Triple(instance, resource, song)
                 }
+            }.combine(snapshotFlow { Settings.shared.pauseListenHistory }) { candidate, historyPaused ->
+                if (historyPaused) null else candidate
+            }.collect { candidate ->
+                if (candidate == null) return@collect
+                val (instance, resource, song) = candidate
+                val source =
+                    when (resource.profileId) {
+                        AndroidLocalUncensor.PROFILE_ID -> UncensorReplacementHistory.SOURCE_LOCAL
+                        SoundCloudUncensor.PROFILE_ID -> UncensorReplacementHistory.SOURCE_STREAM
+                        else -> return@collect
+                    }
+                if (instance == recordedInstance) return@collect
+                val recorded =
+                    withContext(Dispatchers.IO) {
+                        if (Settings.shared.pauseListenHistory) {
+                            false
+                        } else {
+                            UncensorReplacementHistory.record(this@MusicService, song.title, source)
+                            true
+                        }
+                    }
+                if (recorded) recordedInstance = instance
+            }
         }
         serviceScope.launch {
             player.isPlaying.collectLatest { isPlaying ->
@@ -3042,9 +3057,31 @@ class MusicService :
         }
         // Previous keeps moving backwards; without an earlier playable track it returns forwards as before.
         if (request.backward) {
-            nextOfflineQueueIndex(songs, currentIndex, repeatAll, backward = true, isPlayable = isPlayable)?.let { return it to true }
+            nextOfflineQueueIndex(songs, currentIndex, repeatAll, backward = true, isPlayable = isPlayable)?.let { target ->
+                return relocateOfflineQueueIndex(songs, target, player.songQueue.value)?.let { it to true }
+            }
         }
-        return nextOfflineQueueIndex(songs, currentIndex, repeatAll, backward = false, isPlayable = isPlayable)?.let { it to false }
+        val target = nextOfflineQueueIndex(songs, currentIndex, repeatAll, backward = false, isPlayable = isPlayable) ?: return null
+        return relocateOfflineQueueIndex(songs, target, player.songQueue.value)?.let { it to false }
+    }
+
+    // Queue edits can land while an offline lookup suspends; match the kth occurrence of the chosen
+    // song id in the snapshot against the current queue and abort when that occurrence is gone.
+    private fun relocateOfflineQueueIndex(
+        snapshot: List<SongItem>,
+        targetIndex: Int,
+        currentQueue: List<SongItem>,
+    ): Int? {
+        val songId = snapshot.getOrNull(targetIndex)?.id ?: return null
+        val occurrence = snapshot.take(targetIndex + 1).count { it.id == songId }
+        var seen = 0
+        currentQueue.forEachIndexed { index, song ->
+            if (song.id == songId) {
+                seen++
+                if (seen == occurrence) return index
+            }
+        }
+        return null
     }
 
     private suspend fun skipUnavailableOfflineSong(
@@ -3891,6 +3928,11 @@ class MusicService :
         if (::transitions.isInitialized) transitions.cancelNextTrackPreload(reason = "the uncensor choice changed")
     }
 
+    suspend fun hasCachedAudioForPlayback(song: SongItem): Boolean =
+        withContext(Dispatchers.IO) {
+            audioCacheManager.getCachedPlaybackResource(song, touch = false, readSpanProbe = true) != null
+        }
+
     private fun uncensorAllowed(wantVideo: Boolean): Boolean =
         !wantVideo &&
             !castManager.state.value.isConnected &&
@@ -3906,8 +3948,9 @@ class MusicService :
         withContext(Dispatchers.IO) {
             val connected = PlaybackNetworkStateStore.current.connected
             if (uncensorAllowed(wantVideo)) {
-                AndroidLocalUncensor.resource(this@MusicService, song, allowStream = connected)?.let {
-                    return@withContext PlaybackFetchResult(resource = it)
+                val resource = AndroidLocalUncensor.resource(this@MusicService, song, allowStream = connected)
+                if (resource != null && !AndroidLocalUncensor.isExcludedForSession(song.id)) {
+                    return@withContext PlaybackFetchResult(resource = resource)
                 }
             }
             // Video mode stays on across songs, but a plain song has no video of its own, so its saved file wins.

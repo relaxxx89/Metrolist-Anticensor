@@ -6436,4 +6436,5 @@
     <string name="uncensor_desktop_render_probe_failed">Could not read the audio sample rate or duration.</string>
     <string name="audit2_offline_skipped">Skipped: not available offline</string>
     <string name="audit2_offline_paused">Paused: not available offline</string>
+    <string name="fix3_clear_history">Clear history</string>
 </resources>

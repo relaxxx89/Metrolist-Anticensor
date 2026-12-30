@@ -23,6 +23,7 @@ import com.metrolist.shared.deviceconnect.DcPlaybackCommand
 import com.metrolist.shared.deviceconnect.DcSyncError
 import com.metrolist.shared.deviceconnect.DeviceConnectManager
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.audit2_offline_paused
 import com.metrolist.shared.generated.resources.error_unknown
 import com.metrolist.shared.generated.resources.playlist_unavailable
 import com.metrolist.shared.model.RadioQueueChip
@@ -35,6 +36,7 @@ import com.metrolist.shared.playback.MusicQueueEntry
 import com.metrolist.shared.playback.MusicQueueSnapshot
 import com.metrolist.shared.playback.MusicQueueState
 import com.metrolist.shared.playback.PlaybackSeekSource
+import com.metrolist.shared.playback.PlaybackSnackbarEvents
 import com.metrolist.shared.playback.PlayerSession
 import com.metrolist.shared.playback.QUEUE_SOURCE_ADDED_MANUALLY
 import com.metrolist.shared.playback.QueueRemoval
@@ -51,6 +53,7 @@ import com.metrolist.shared.settings.ResumeOnOpenMode
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.utils.normalizePlaybackTempo
+import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -2069,6 +2072,16 @@ class PlayerConnection(
 
     fun invalidatePreloadedNextForUncensorChange() {
         musicService?.cancelNextTrackPreloadForUncensorChange()
+    }
+
+    /** Verifies original audio can play now; emits the offline notice and returns false when it cannot. */
+    suspend fun isOriginalAvailableForPlayback(song: SongItem): Boolean {
+        if (PlaybackNetworkStateStore.current.connected) return true
+        if (song.isLocal || song.id.startsWith("local_")) return true
+        val service = musicService
+        if (service != null && service.hasCachedAudioForPlayback(song)) return true
+        PlaybackSnackbarEvents.emit(getString(Res.string.audit2_offline_paused))
+        return false
     }
 
     suspend fun playQueueFromRemote(

@@ -275,7 +275,7 @@ internal object SoundCloudUncensor {
             } catch (_: Exception) {
                 null
             }
-        head?.contentLength?.takeIf { it > 0 }?.let { return it }
+        head?.let { SoundCloudValidation.probeContentLength(it.code, it.contentLength, it.contentRange) }?.let { return it }
         val rangeBuilder = Request.Builder().url(url).header("Range", "bytes=0-0")
         mediaHeaders().forEach { (name, value) -> rangeBuilder.header(name, value) }
         val ranged =
@@ -286,8 +286,7 @@ internal object SoundCloudUncensor {
             } catch (_: Exception) {
                 return null
             }
-        val total = ranged.contentRange?.substringAfterLast('/')?.toLongOrNull()
-        return total?.takeIf { it > 0 } ?: ranged.contentLength?.takeIf { it > 0 }
+        return SoundCloudValidation.probeContentLength(ranged.code, ranged.contentLength, ranged.contentRange)
     }
 
     private fun recentFailureLocked(songId: String): Boolean {
@@ -349,8 +348,8 @@ internal object SoundCloudUncensor {
             val stem = fileStem(song)
             val source = File(outputDir, ".$stem.${System.nanoTime()}.part")
             try {
-                downloadMedia(resolved, source, cached.contentLengthBytes)
-                val extension = validateDownloadedFile(source, cached.contentLengthBytes)
+                val expectedLength = downloadMedia(resolved, source)
+                val extension = validateDownloadedFile(source, expectedLength)
                 val destination = File(outputDir, "$stem.$extension")
                 if (!source.renameTo(destination)) {
                     if (destination.exists() && !destination.delete()) {
@@ -610,18 +609,19 @@ internal object SoundCloudUncensor {
     private suspend fun downloadMedia(
         resolved: ResolvedTrack,
         destination: File,
-        expectedLength: Long?,
-    ) {
+    ): Long? {
         destination.parentFile?.mkdirs()
-        if (isHls(resolved)) {
-            downloadHls(resolved.streamUrl, destination)
-        } else {
-            downloadToFile(resolved.streamUrl, destination, append = false, totalBytes = longArrayOf(0))
-        }
+        val expectedLength =
+            if (isHls(resolved)) {
+                downloadHls(resolved.streamUrl, destination)
+            } else {
+                downloadToFile(resolved.streamUrl, destination, append = false, totalBytes = longArrayOf(0)).expectedBytes
+            }
         if (!destination.isFile || destination.length() < MIN_AUDIO_BYTES) throw IOException("SoundCloud returned too little audio")
         if (expectedLength != null && destination.length() != expectedLength) {
             throw IOException("SoundCloud audio length mismatch: expected $expectedLength, got ${destination.length()}")
         }
+        return expectedLength
     }
 
     private fun isHls(resolved: ResolvedTrack): Boolean {
@@ -636,7 +636,7 @@ internal object SoundCloudUncensor {
     private suspend fun downloadHls(
         manifestUrl: String,
         destination: File,
-    ) {
+    ): Long? {
         val first = fetchText(manifestUrl, mediaHeaders(), rejectHtml = true)
         validateHlsPlaylist(first)
         val (effectiveUrl, manifest) =
@@ -689,6 +689,7 @@ internal object SoundCloudUncensor {
                 throw IOException("SoundCloud HLS length mismatch: expected $expected, got ${destination.length()}")
             }
         }
+        return expectedTotal
     }
 
     private fun firstVariantUrl(

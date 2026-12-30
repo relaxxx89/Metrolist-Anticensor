@@ -87,9 +87,10 @@ internal fun rememberUncensorMenuActions(
     val errorText = stringResource(Res.string.uncensor_menu_error)
     val nextPlayText = stringResource(Res.string.uncensor_android_next_play)
 
-    fun applySessionChoice(playOriginal: Boolean) {
+    suspend fun applySessionChoice(playOriginal: Boolean): Boolean {
         onDismiss()
         if (playOriginal) {
+            if (!playerConnection.isOriginalAvailableForPlayback(song)) return false
             AndroidLocalUncensor.excludeForSession(song.id)
         } else {
             AndroidLocalUncensor.clearSessionExclusion(song.id)
@@ -108,6 +109,11 @@ internal fun rememberUncensorMenuActions(
             Toast.makeText(context, nextPlayText, Toast.LENGTH_SHORT).show()
         }
         playerConnection.invalidatePreloadedNextForUncensorChange()
+        return true
+    }
+
+    fun launchSessionChoice(playOriginal: Boolean) {
+        scope.launch { applySessionChoice(playOriginal) }
     }
 
     fun action(block: suspend () -> Unit): () -> Unit =
@@ -136,14 +142,14 @@ internal fun rememberUncensorMenuActions(
                 icon = MetrolistIcons.Outlined.MusicNote,
                 title = stringResource(Res.string.uncensor_android_play_original),
                 description = stringResource(Res.string.uncensor_android_session_only),
-                onClick = { applySessionChoice(playOriginal = true) },
+                onClick = { launchSessionChoice(playOriginal = true) },
             )
         } else if (replacementAvailable && sessionExcluded) {
             PlayerMenuAction(
                 icon = MetrolistIcons.Outlined.PlayArrow,
                 title = stringResource(Res.string.uncensor_android_play_uncensored),
                 description = stringResource(Res.string.uncensor_android_session_only),
-                onClick = { applySessionChoice(playOriginal = false) },
+                onClick = { launchSessionChoice(playOriginal = false) },
             )
         } else {
             null

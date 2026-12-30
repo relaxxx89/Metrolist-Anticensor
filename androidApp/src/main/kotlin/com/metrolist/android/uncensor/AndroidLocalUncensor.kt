@@ -63,6 +63,7 @@ internal object AndroidLocalUncensor {
         val byTitle: Map<String, List<UncensorMatcher.Recording>>,
     ) {
         val count = byTitle.values.sumOf { it.size }
+        val snapshotHash = byTitle.hashCode()
     }
 
     private data class ScanEntry(
@@ -685,6 +686,7 @@ internal object AndroidLocalUncensor {
                 null
             }
         if (match != null) {
+            if (isExcludedForSession(song.id)) return null
             Timber.tag("AndroidLocalUncensor").d("Using local replacement for %s: %s", song.id, match.name)
             return localResource(context, song, match)
         }
@@ -700,6 +702,11 @@ internal object AndroidLocalUncensor {
             return null
         }
         val streamed = SoundCloudUncensor.streamResource(song)
+        // The session exclusion can change while the network resolution is in flight.
+        if (isExcludedForSession(song.id)) {
+            Timber.tag("AndroidLocalUncensor").d("Discarding SoundCloud replacement for %s: original chosen", song.id)
+            return null
+        }
         Timber.tag("AndroidLocalUncensor").d("SoundCloud replacement for %s: %s", song.id, streamed != null)
         return streamed
     }

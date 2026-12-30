@@ -36,6 +36,7 @@ import com.metrolist.android.uncensor.UncensorReplacementHistory
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.db.entities.toSongItem
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.fix3_clear_history
 import com.metrolist.shared.generated.resources.local_uncensor
 import com.metrolist.shared.generated.resources.local_uncensor_auto_folder
 import com.metrolist.shared.generated.resources.local_uncensor_auto_stream
@@ -103,6 +104,7 @@ import com.metrolist.shared.generated.resources.uncensor_manager_selected
 import com.metrolist.shared.generated.resources.uncensor_manager_stats
 import com.metrolist.shared.generated.resources.uncensor_manager_stats_rules
 import com.metrolist.shared.generated.resources.uncensor_manager_use
+import com.metrolist.shared.generated.resources.uncensor_rules_failed
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -115,9 +117,31 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.koinInject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
+
+private const val MAX_RULES_IMPORT_BYTES = 10 * 1024 * 1024
+
+private class RulesFileTooLargeException : Exception()
+
+private fun readBoundedRulesText(input: InputStream): String? {
+    val output = ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    var total = 0
+    while (true) {
+        val remaining = MAX_RULES_IMPORT_BYTES + 1 - total
+        if (remaining <= 0) return null
+        val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+        if (read < 0) break
+        total += read
+        if (total > MAX_RULES_IMPORT_BYTES) return null
+        output.write(buffer, 0, read)
+    }
+    return output.toString(Charsets.UTF_8.name())
+}
 
 @Composable
 internal fun UncensorSettingsSection() {
@@ -145,6 +169,7 @@ internal fun UncensorSettingsSection() {
     val updateErrorText = stringResource(Res.string.local_uncensor_update_error)
     val exportErrorText = stringResource(Res.string.uncensor_android_rules_export_error)
     val importErrorText = stringResource(Res.string.uncensor_android_rules_import_error)
+    val rulesFailedText = stringResource(Res.string.uncensor_rules_failed)
     val exportedText = stringResource(Res.string.uncensor_android_rules_exported)
     val rulesFilename = stringResource(Res.string.uncensor_android_rules_filename)
 
@@ -214,8 +239,8 @@ internal fun UncensorSettingsSection() {
                         runCatching {
                             withContext(Dispatchers.IO) {
                                 val raw =
-                                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                                        reader.readText()
+                                    context.contentResolver.openInputStream(uri)?.use { input ->
+                                        readBoundedRulesText(input) ?: throw RulesFileTooLargeException()
                                     } ?: error("No input stream")
                                 AndroidLocalUncensor.importRulesJson(raw)
                             }
@@ -229,7 +254,9 @@ internal fun UncensorSettingsSection() {
                                     getString(Res.string.uncensor_android_rules_imported, imported),
                                     Toast.LENGTH_SHORT,
                                 ).show()
-                        }.onFailure { showError(importErrorText) }
+                        }.onFailure { error ->
+                            showError(if (error is RulesFileTooLargeException) rulesFailedText else importErrorText)
+                        }
                 }
             }
         }
@@ -391,7 +418,7 @@ internal fun UncensorSettingsSection() {
     if (!enabled) return
 
     val coverageState by
-        produceState<CoverageUiState>(CoverageUiState(), catalog, folder, library, rules) {
+        produceState<CoverageUiState>(CoverageUiState(), catalog, folder, library.snapshotHash, rules) {
             value =
                 withContext(Dispatchers.IO) {
                     runCatching {
@@ -791,6 +818,8 @@ private fun VirtualCensoredSection(coverage: AndroidLocalUncensor.LibraryCoverag
 
 @Composable
 private fun ReplacementHistorySection(history: List<UncensorReplacementHistory.Entry>) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val timeFormat = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     SettingsSubScreenGroup(title = stringResource(Res.string.uncensor_android_history_title)) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -822,9 +851,23 @@ private fun ReplacementHistorySection(history: List<UncensorReplacementHistory.E
                                 wrapTitle = true,
                             ),
                         isFirst = index == 0,
-                        isLast = index == history.lastIndex,
+                        isLast = false,
                     )
                 }
+                SettingsSubScreenItemRow(
+                    item =
+                        SettingsSubScreenItem(
+                            title = stringResource(Res.string.fix3_clear_history),
+                            icon = MetrolistIcons.Outlined.Delete,
+                            onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { UncensorReplacementHistory.clear(context) }
+                                }
+                            },
+                        ),
+                    isFirst = false,
+                    isLast = true,
+                )
             }
         }
     }
