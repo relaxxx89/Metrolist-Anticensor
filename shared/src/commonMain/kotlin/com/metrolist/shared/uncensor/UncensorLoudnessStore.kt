@@ -8,7 +8,7 @@ import kotlinx.serialization.json.Json
  * Pure loudness cache for uncensored replacements whose files carry no loudness tags.
  * Callers own persistence: load a JSON text once, then write [serialize] after a [put] returns true.
  */
-internal class UncensorLoudnessStore {
+class UncensorLoudnessStore {
     @Serializable
     data class Entry(
         val key: String,
@@ -33,7 +33,13 @@ internal class UncensorLoudnessStore {
         key: String,
         size: Long,
         modified: Long,
-    ): Double? = entries.firstOrNull { it.key == key && it.matches(size, modified) }?.lufs
+    ): Double? = entry(key, size, modified)?.lufs
+
+    fun entry(
+        key: String,
+        size: Long,
+        modified: Long,
+    ): Entry? = entries.firstOrNull { it.key == key && it.matches(size, modified) }
 
     /** Returns true when the cache changed and the caller should persist [serialize]. */
     fun put(

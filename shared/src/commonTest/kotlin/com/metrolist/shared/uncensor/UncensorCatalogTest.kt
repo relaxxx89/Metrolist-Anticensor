@@ -115,4 +115,141 @@ class UncensorCatalogTest {
             }
             assertEquals("One\tSong", settings.localUncensorCatalog)
         }
+
+    private fun catalogBody(url: String): String =
+        when {
+            url.contains("Hazzz895") -> {
+                "## Tracks\n<table><tr>" +
+                    "<a href=\"https://music.yandex.ru/track/1\">Song</a>" +
+                    "<a href=\"https://music.yandex.ru/artist/2\">One</a></tr></table>"
+            }
+
+            url.contains("SpotifyLibertyDB") -> {
+                """{"tracks":{"1":{"title":"Other","artists":["Two"]}}}"""
+            }
+
+            url.endsWith("README.md") -> {
+                "| 1 | [Song](https://music.yandex.ru/track/1) | One |"
+            }
+
+            url.endsWith("catalog.json") -> {
+                """{"tracks":[{"title":"Song","artists":"One"}]}"""
+            }
+
+            else -> {
+                """{"sources":[{"tracks":{"1":{"title":"Song","artists":[{"name":"One"}]}}}]}"""
+            }
+        }
+
+    @Test
+    fun conditionalGetSendsEtagAndKeepsRowsOnNotModified() =
+        runTest {
+            val settings = Settings(MapSettings()).apply { localUncensorEnabled = true }
+            val callsByUrl = mutableMapOf<String, Int>()
+            val fetched = mutableListOf<String>()
+            val fetch: suspend (String, String?) -> UncensorCatalog.CatalogFetchResult = { url, etag ->
+                fetched += url
+                val call = (callsByUrl[url] ?: 0) + 1
+                callsByUrl[url] = call
+                if (call == 1) {
+                    UncensorCatalog.CatalogFetchResult(body = catalogBody(url), etag = "\"v1-${url.hashCode()}\"")
+                } else {
+                    assertEquals("\"v1-${url.hashCode()}\"", etag)
+                    UncensorCatalog.CatalogFetchResult(etag = etag, notModified = true)
+                }
+            }
+            UncensorCatalog.refreshConditional(settings, fetch = fetch)
+            val firstRoundUrls = fetched.toList()
+            assertEquals(5, firstRoundUrls.toSet().size)
+            assertEquals("One\tSong", settings.localUncensorCatalog)
+            val firstStatus = UncensorCatalog.status.value
+            assertTrue(firstStatus.lastRefreshMs > 0L)
+            assertEquals(1, firstStatus.totalEntries)
+            for (url in firstRoundUrls) {
+                val source = firstStatus.sources.getValue(url)
+                assertTrue(source.lastSuccessMs > 0L)
+                assertEquals(null, source.lastError)
+                assertEquals(1, source.entryCount)
+                assertEquals("\"v1-${url.hashCode()}\"", source.etag)
+            }
+
+            fetched.clear()
+            UncensorCatalog.refreshConditional(settings, fetch = fetch)
+            assertEquals(firstRoundUrls.toSet(), fetched.toSet())
+            assertEquals("One\tSong", settings.localUncensorCatalog)
+            val secondStatus = UncensorCatalog.status.value
+            assertEquals(1, secondStatus.totalEntries)
+            for (url in firstRoundUrls) {
+                val source = secondStatus.sources.getValue(url)
+                assertTrue(source.lastSuccessMs >= firstStatus.sources.getValue(url).lastSuccessMs)
+                assertEquals(null, source.lastError)
+                assertEquals(1, source.entryCount)
+                assertEquals("\"v1-${url.hashCode()}\"", source.etag)
+            }
+        }
+
+    @Test
+    fun statusRecordsSourceFailureAndPreservesLastSuccess() =
+        runTest {
+            val settings = Settings(MapSettings()).apply { localUncensorEnabled = true }
+            val targetUrl = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md"
+            var failTarget = false
+            val fetch: suspend (String, String?) -> UncensorCatalog.CatalogFetchResult = { url, _ ->
+                if (url == targetUrl && failTarget) error("mirror down")
+                UncensorCatalog.CatalogFetchResult(
+                    body = catalogBody(url),
+                    etag = if (url == targetUrl) "\"haz\"" else null,
+                )
+            }
+            UncensorCatalog.refreshConditional(settings, fetch = fetch)
+            val before =
+                UncensorCatalog.status.value.sources
+                    .getValue(targetUrl)
+            assertTrue(before.lastSuccessMs > 0L)
+            assertEquals("\"haz\"", before.etag)
+
+            failTarget = true
+            assertFailsWith<Exception> { UncensorCatalog.refreshConditional(settings, fetch = fetch) }
+            val after =
+                UncensorCatalog.status.value.sources
+                    .getValue(targetUrl)
+            assertEquals("mirror down", after.lastError)
+            assertEquals(before.lastSuccessMs, after.lastSuccessMs)
+            assertEquals(before.etag, after.etag)
+            assertEquals(before.entryCount, after.entryCount)
+            assertEquals("One\tSong", settings.localUncensorCatalog)
+        }
+
+    @Test
+    fun refreshStopsWhenTotalBytesCapIsExceeded() =
+        runTest {
+            val settings = Settings(MapSettings()).apply { localUncensorEnabled = true }
+            val firstUrl = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/README.md"
+            val secondUrl = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/README.md"
+            val firstBody = catalogBody(firstUrl)
+            val maxTotalBytes = firstBody.encodeToByteArray().size.toLong() + 4L
+            val fetched = mutableListOf<String>()
+            val fetch: suspend (String, String?) -> UncensorCatalog.CatalogFetchResult = { url, _ ->
+                fetched += url
+                UncensorCatalog.CatalogFetchResult(body = if (url == firstUrl) firstBody else catalogBody(url))
+            }
+            assertFailsWith<Exception> {
+                UncensorCatalog.refreshConditional(settings, maxTotalBytes = maxTotalBytes, fetch = fetch)
+            }
+            assertEquals(2, fetched.size)
+            assertEquals(firstUrl, fetched.first())
+            assertEquals("One\tSong", settings.localUncensorCatalog)
+            assertEquals(
+                null,
+                UncensorCatalog.status.value.sources
+                    .getValue(firstUrl)
+                    .lastError,
+            )
+            assertTrue(
+                UncensorCatalog.status.value.sources
+                    .getValue(secondUrl)
+                    .lastError
+                    ?.contains("byte cap") == true,
+            )
+        }
 }

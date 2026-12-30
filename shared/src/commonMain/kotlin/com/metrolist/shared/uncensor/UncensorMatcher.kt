@@ -11,13 +11,13 @@ package com.metrolist.shared.uncensor
 import com.metrolist.shared.model.SongItem
 import kotlin.math.abs
 
-internal data class UncensorAudioTags(
+data class UncensorAudioTags(
     val artist: String? = null,
     val title: String? = null,
     val seconds: Long? = null,
 )
 
-internal data class UncensorRecording(
+data class UncensorRecording(
     val key: String,
     val name: String,
     val identity: UncensorMatcher.Identity,
@@ -25,7 +25,7 @@ internal data class UncensorRecording(
     val seconds: Long?,
 )
 
-internal object UncensorMatcher {
+object UncensorMatcher {
     private val punctuation = Regex("""[^\p{L}\p{N}]+""")
     private val artistSeparator = Regex("""(?i)\s+(?:feat(?:uring)?|ft)\.?\s+|\s+[xх]\s+|[,;&/]""")
     private val featured = Regex("""(?i)(?:\s*[(\[]|\s+)(?:feat(?:uring)?|ft)\.?\s+[^)\]]*[)\]]?""")
