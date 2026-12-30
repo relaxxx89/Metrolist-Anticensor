@@ -426,13 +426,24 @@ class LyricsTranslationClient(
         var dailyResetMillis = 0L
     }
 
-    private val freeModelSessions = mutableMapOf<Pair<String, String>, FreeModelSession>()
+    private val freeModelSessions = linkedMapOf<Pair<String, String>, FreeModelSession>()
     private val freeModelSessionsLock = Mutex()
 
     private suspend fun freeModelSession(
         preset: AiProviderPreset,
         apiKey: String,
-    ): FreeModelSession = freeModelSessionsLock.withLock { freeModelSessions.getOrPut(preset.id to apiKey) { FreeModelSession() } }
+    ): FreeModelSession =
+        freeModelSessionsLock.withLock {
+            val key = preset.id to apiKey
+            freeModelSessions[key]?.let { return@withLock it }
+            if (freeModelSessions.size >= MAX_FREE_MODEL_SESSIONS) {
+                freeModelSessions.entries.firstOrNull { it.value.lock.tryLock() }?.let { entry ->
+                    entry.value.lock.unlock()
+                    freeModelSessions.remove(entry.key)
+                }
+            }
+            FreeModelSession().also { freeModelSessions[key] = it }
+        }
 
     private suspend fun recheckOpenRouterFreeQuota(
         preset: AiProviderPreset,
@@ -1634,6 +1645,7 @@ class LyricsTranslationClient(
     private companion object {
         // AI models can spend 30 seconds reasoning before returning content.
         const val AI_REQUEST_TIMEOUT_MS = 120_000L
+        const val MAX_FREE_MODEL_SESSIONS = 8
     }
 
     private fun languageName(code: String): String =

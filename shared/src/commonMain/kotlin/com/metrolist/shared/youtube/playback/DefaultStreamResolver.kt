@@ -520,6 +520,10 @@ class DefaultStreamResolver(
         if (owner) {
             val job =
                 resolverScope.launch {
+                    if (stateMutex.withLock { closed }) {
+                        flight.deferred.cancel(CancellationException("Stream resolver closed"))
+                        return@launch
+                    }
                     completeFlight(
                         key,
                         flight,
@@ -530,7 +534,6 @@ class DefaultStreamResolver(
                         sourceSong,
                         sessionFingerprint,
                         sessionIdentityFingerprint,
-                        nowMs,
                     )
                 }
             flight.deferred.invokeOnCompletion { job.cancel() }
@@ -560,7 +563,6 @@ class DefaultStreamResolver(
         sourceSong: SongItem?,
         sessionFingerprint: String,
         sessionIdentityFingerprint: String,
-        nowMs: Long,
     ) {
         try {
             val resource =
@@ -578,7 +580,8 @@ class DefaultStreamResolver(
                             )
                         }
                     }.copy(playbackTrackingSessionFingerprint = sessionIdentityFingerprint)
-            val expiryMs = resource.expiresAt?.toEpochMilliseconds() ?: (nowMs + FALLBACK_RESOURCE_TTL_MS)
+            val completedAtMs = Clock.System.now().toEpochMilliseconds()
+            val expiryMs = resource.expiresAt?.toEpochMilliseconds() ?: (completedAtMs + FALLBACK_RESOURCE_TTL_MS)
             stateMutex.withLock {
                 val currentSessionFingerprint = playbackSessionFingerprint()
                 val cacheKey =

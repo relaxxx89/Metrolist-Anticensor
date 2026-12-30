@@ -22,23 +22,32 @@ internal fun renewingSabrDownload(
             var needsRenewal = false
             openStream(current, sessionStartMs)
                 .transformWhile { chunk ->
-                    if (chunk.startRange > written || (!renewed && chunk.startRange != written)) {
+                    if (chunk.startRange < 0L || chunk.startRange > written || (!renewed && chunk.startRange != written)) {
                         throw IncompleteAudioDownloadException("SABR download has a gap or overlapping bytes")
                     }
-                    if (chunk.endRangeExclusive > written) {
+                    val chunkEnd =
+                        try {
+                            chunk.endRangeExclusive
+                        } catch (_: IllegalArgumentException) {
+                            throw IncompleteAudioDownloadException("SABR download has an invalid byte range")
+                        }
+                    if (chunkEnd > written) {
                         // Renewed sessions repeat initialization and may repeat the boundary segment.
-                        val overlap = (written - chunk.startRange).toInt()
+                        val overlap = written - chunk.startRange
+                        if (overlap > chunk.data.size.toLong()) {
+                            throw IncompleteAudioDownloadException("SABR download has an inconsistent overlap")
+                        }
                         val remaining =
-                            if (overlap == 0) {
+                            if (overlap == 0L) {
                                 chunk
                             } else {
                                 chunk.copy(
-                                    data = chunk.data.copyOfRange(overlap, chunk.data.size),
+                                    data = chunk.data.copyOfRange(overlap.toInt(), chunk.data.size),
                                     startRange = written,
                                 )
                             }
                         emit(remaining)
-                        written = chunk.endRangeExclusive
+                        written = chunkEnd
                         val start = chunk.startMs
                         val duration = chunk.durationMs
                         if (start != null && duration != null && start >= 0L && duration >= 0L && start <= Long.MAX_VALUE - duration) {
