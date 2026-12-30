@@ -116,7 +116,14 @@ jobs:
                 "metrolist-anticensor-bin-${version}-${numbered_previous}-x86_64.pkg.tar.zst"; do
                 grep -Fxq "$required" <<<"$numbered_assets" || missing+=("$required")
               done
-              if ! grep -Eq "^Metrolist-Anticensor-android-${version_regex}-${numbered_previous}(-debug)?\\.apk$" <<<"$numbered_assets"; then
+              android_ok=false
+              if grep -Eq "^Metrolist-Anticensor-android-${version_regex}-${numbered_previous}-debug\\.apk$" <<<"$numbered_assets"; then
+                android_ok=true
+              elif grep -Eq "^Metrolist-Anticensor-android-${version_regex}-${numbered_previous}\\.apk$" <<<"$numbered_assets" &&
+                   grep -Eq "^Metrolist-Anticensor-android-${version_regex}-${numbered_previous}-foss\\.apk$" <<<"$numbered_assets"; then
+                android_ok=true
+              fi
+              if [[ "$android_ok" != "true" ]]; then
                 missing+=("Android APK")
               fi
               if [[ ${#missing[@]} -eq 0 ]]; then
@@ -358,11 +365,23 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
+      - name: Compute fork versionCode
+        id: version_code
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_VC="$(sed -nE 's/^[[:space:]]*versionCode = (.*\?: )?([0-9]+)[[:space:]]*$/\2/p' androidApp/build.gradle.kts | head -n 1)"
+          [[ "$BASE_VC" =~ ^[0-9]+$ ]] || { echo "Could not read versionCode from androidApp/build.gradle.kts" >&2; exit 1; }
+          VC=$((BASE_VC*1000+BUILD_NUMBER))
+          echo "BASE_VC=${BASE_VC} BUILD_NUMBER=${BUILD_NUMBER} VC=${VC}"
+          echo "VC=${VC}" >> "$GITHUB_OUTPUT"
+
       - name: Build Android APK
         id: build
         shell: bash
         env:
           SIGNING_AVAILABLE: ${{ steps.signing.outputs.signing_available }}
+          VC: ${{ steps.version_code.outputs.VC }}
           KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -370,47 +389,69 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$SIGNING_AVAILABLE" == "true" ]]; then
-            variant=foss
-            apk_subdir=foss/release
-            ./gradlew :androidApp:assembleFossRelease \
+            echo "Android signing secrets are configured; building signed standard and FOSS release APKs."
+            ./gradlew :androidApp:assembleStandardRelease :androidApp:assembleFossRelease \
+              "-PforkVersionCode=$VC" \
               --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
               "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
-              -x :androidApp:lintVitalFossRelease
+              -x :androidApp:lintVitalStandardRelease -x :androidApp:lintVitalFossRelease
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "Android signing secrets are absent; building a debug APK instead."
-            variant=debug
-            apk_subdir=standard/debug
             ./gradlew :androidApp:assembleStandardDebug \
+              "-PforkVersionCode=$VC" \
               --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
               "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "variant=${variant}" >> "$GITHUB_OUTPUT"
-          echo "apk_subdir=${apk_subdir}" >> "$GITHUB_OUTPUT"
 
       - name: Collect, verify and checksum APK
         id: package
         shell: bash
         env:
-          VARIANT: ${{ steps.build.outputs.variant }}
-          APK_SUBDIR: ${{ steps.build.outputs.apk_subdir }}
+          SIGNED: ${{ steps.build.outputs.signed }}
         run: |
           set -euo pipefail
-          python3 scripts/collect_android_apks.py \
-            "androidApp/build/outputs/apk/${APK_SUBDIR}" dist "$APP_VERSION" "$VARIANT"
-          if [[ "$VARIANT" == "foss" ]]; then
-            source="dist/Metrolist-foss.apk"
-            output="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}.apk"
-          else
-            source="dist/metrolist-android-${APP_VERSION}-debug.apk"
-            output="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}-debug.apk"
-          fi
-          mv "$source" "$output"
           apksigners=("$ANDROID_HOME"/build-tools/*/apksigner)
           test -x "${apksigners[-1]}" || { echo "apksigner was not found" >&2; exit 1; }
-          "${apksigners[-1]}" verify --verbose --print-certs "$output"
-          (cd dist && sha256sum "$(basename "$output")" > "$(basename "$output").sha256")
-          echo "path=${output}" >> "$GITHUB_OUTPUT"
-          echo "checksum=${output}.sha256" >> "$GITHUB_OUTPUT"
+          built=()
+          if [[ "$SIGNED" == "true" ]]; then
+            python3 scripts/collect_android_apks.py \
+              androidApp/build/outputs/apk/standard/release dist "$APP_VERSION" release
+            python3 scripts/collect_android_apks.py \
+              androidApp/build/outputs/apk/foss/release dist "$APP_VERSION" foss
+            standard="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}.apk"
+            foss="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}-foss.apk"
+            mv dist/Metrolist.apk "$standard"
+            mv dist/Metrolist-foss.apk "$foss"
+            built+=("$standard" "$foss")
+          else
+            python3 scripts/collect_android_apks.py \
+              androidApp/build/outputs/apk/standard/debug dist "$APP_VERSION" debug
+            debug="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}-debug.apk"
+            mv "dist/metrolist-android-${APP_VERSION}-debug.apk" "$debug"
+            built+=("$debug")
+          fi
+          paths=()
+          checksums=()
+          for apk in "${built[@]}"; do
+            verify_output="$("${apksigners[-1]}" verify --verbose --print-certs "$apk")"
+            printf '%s\n' "$verify_output"
+            fingerprint="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$verify_output")"
+            test -n "$fingerprint" || { echo "apksigner did not report a signing certificate for ${apk}" >&2; exit 1; }
+            echo "Signing certificate SHA-256 fingerprint ($(basename "$apk")): ${fingerprint}"
+            (cd dist && sha256sum "$(basename "$apk")" > "$(basename "$apk").sha256")
+            paths+=("$apk")
+            checksums+=("${apk}.sha256")
+          done
+          {
+            echo "path<<EOF"
+            printf '%s\n' "${paths[@]}"
+            echo "EOF"
+            echo "checksum<<EOF"
+            printf '%s\n' "${checksums[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
