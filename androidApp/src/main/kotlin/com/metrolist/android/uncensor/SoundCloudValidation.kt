@@ -57,6 +57,17 @@ internal object SoundCloudValidation {
 
     fun exceedsHlsSegmentLimit(count: Int): Boolean = count > MAX_HLS_SEGMENTS
 
+    fun probeContentLength(
+        statusCode: Int,
+        contentLength: Long?,
+        contentRange: String?,
+    ): Long? =
+        when (statusCode) {
+            200 -> contentLength?.takeIf { it > 0L }
+            206 -> contentRange?.substringAfterLast('/')?.toLongOrNull()?.takeIf { it > 0L }
+            else -> null
+        }
+
     fun sniffAudioContainer(header: ByteArray): SoundCloudAudioContainer? {
         if (header.size >= 3 &&
             header[0] == 'I'.code.toByte() &&

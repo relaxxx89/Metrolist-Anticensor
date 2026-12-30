@@ -3332,4 +3332,5 @@
     <string name="fix3_render_overwrite_title">Перезаписать существующий файл?</string>
     <string name="fix3_render_overwrite_message">Файл уже существует: %1$s. Заменить его результатом экспорта?</string>
     <string name="fix3_render_overwrite_action">Заменить</string>
+    <string name="fix3_clear_history">Очистить историю</string>
 </resources>

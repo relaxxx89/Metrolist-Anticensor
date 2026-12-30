@@ -54,6 +54,13 @@ internal object UncensorReplacementHistory {
             parse(preferences(context).getString(KEY_ENTRIES, null))
         }
 
+    fun clear(context: Context) {
+        synchronized(lock) {
+            preferences(context).edit().remove(KEY_ENTRIES).apply()
+            _revision.value += 1L
+        }
+    }
+
     internal fun parse(raw: String?): List<Entry> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching { json.decodeFromString<List<Entry>>(raw) }

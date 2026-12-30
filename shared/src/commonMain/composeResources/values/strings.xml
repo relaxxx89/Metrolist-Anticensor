@@ -6442,4 +6442,5 @@
     <string name="fix3_render_overwrite_title">Overwrite existing file?</string>
     <string name="fix3_render_overwrite_message">A file already exists at %1$s. Replace it with the slowed + reverb render?</string>
     <string name="fix3_render_overwrite_action">Replace</string>
+    <string name="fix3_clear_history">Clear history</string>
 </resources>
