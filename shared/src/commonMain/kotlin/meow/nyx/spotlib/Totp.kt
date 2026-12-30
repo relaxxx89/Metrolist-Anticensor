@@ -11,7 +11,7 @@ internal object Totp {
 
     fun code(nowEpochMillis: Long = Clock.System.now().toEpochMilliseconds()): String {
         val bytes = SECRET.mapIndexed { index, character -> character.code xor (index % 33 + 9) }
-        val raw = bytes.joinToString("").toByteArray(Charsets.UTF_8)
+        val raw = bytes.joinToString("").encodeToByteArray()
         val key = base32Decode(base32Encode(raw))
         return hotp(key, nowEpochMillis / 1000 / PERIOD_SECONDS)
     }
