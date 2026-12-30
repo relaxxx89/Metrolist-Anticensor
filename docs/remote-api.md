@@ -1,12 +1,14 @@
 # Remote API
 
-Android and desktop can expose a local HTTP API so scripts and AI assistants can search songs, build playlists and control playback. The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) is an optional adapter on top of the same operations. Both are off by default and live in Integrations > Remote API. iOS does not offer them.
+Android, desktop and iOS can expose a local HTTP API so scripts and AI assistants can search songs, build playlists and control playback. The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) is an optional adapter on top of the same operations. Both are off by default and live in Integrations > Remote API.
 
 The server runs inside the app process while the main UI exists, so it stops when Metrolist is closed. To reach the API from another device, use your own network, VPN or SSH tunnel.
 
 ## Structure
 
 `RemoteApi` owns the operations (search, playlists, playback). `RemoteApiService` owns routing and authorization and is independent of the transport. The HTTP server only turns requests into `ApiRequest` objects. `/api/v1/*` runs operations directly, and `McpAdapter` maps MCP `tools/call` onto the same operations, so errors, limits and authorization behave the same on both.
+
+`RemoteApiServer.jvm.kt` hosts the Android and desktop transport on Ktor CIO. `RemoteApiServer.ios.kt` hosts the iOS transport on a Network.framework `NWListener`. The iOS transport supports fixed `Content-Length` and chunked request bodies, writes `Connection: close` on every response and enforces the same 4 MiB body limit and 32 KiB request-header limit.
 
 ## Enable, authenticate and disconnect
 
@@ -21,7 +23,7 @@ Credentials are kept in the secure settings (platform secret store on desktop) a
 
 ## Network access
 
-By default the server listens on `127.0.0.1` and rejects every non-loopback request. "Allow other devices" binds all IPv4 interfaces; a request from another device is then accepted only with a valid client token. The default port is 8765.
+By default the server accepts only loopback requests and rejects every non-loopback request. Android and desktop bind `127.0.0.1`; the iOS Network.framework listener binds all interfaces and relies on `RemoteApiService` to reject non-loopback peers while "Allow other devices" is off. "Allow other devices" binds all IPv4 interfaces; a request from another device is then accepted only with a valid client token. The default port is 8765.
 
 LAN access is plain HTTP. The token is sent in clear text, so do not use it over an untrusted network. Use a VPN such as WireGuard or Tailscale, or an SSH tunnel (`ssh -L 8765:127.0.0.1:8765 phone`) and keep the server on loopback.
 

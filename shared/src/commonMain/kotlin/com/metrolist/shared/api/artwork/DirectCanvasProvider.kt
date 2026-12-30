@@ -6,6 +6,8 @@ import com.metrolist.shared.network.readTextLimited
 import com.metrolist.shared.network.sharedHttpTransportHandlesFailures
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTube
+import com.metrolist.shared.uncensor.normalizeUnicodeCompatibility
+import com.metrolist.shared.utils.decomposeCanonical
 import com.metrolist.shared.youtube.logging.YtLogger
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
@@ -31,13 +33,12 @@ import meow.nyx.spotlib.LogLevel
 import meow.nyx.spotlib.SpotifyClient
 import meow.nyx.spotlib.SpotifyConfig
 import meow.nyx.spotlib.SpotifySession
-import java.text.Normalizer
-import java.util.Locale
+import kotlin.time.Clock
 
 class DirectCanvasProvider(
     client: HttpClient,
     private val session: () -> String = { Settings.shared.spotifySession },
-    private val now: () -> Long = System::currentTimeMillis,
+    private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
     private val saveSession: (String) -> Unit = { Settings.shared.spotifySession = it },
 ) {
     private val http =
@@ -54,7 +55,7 @@ class DirectCanvasProvider(
     private val json = Json { ignoreUnknownKeys = true }
     private val mutex = Mutex()
     private var anonymousSpotifySession = SpotifySession()
-    private val cache = LinkedHashMap<List<Any?>, Pair<String?, Long>>(32, 0.75f, true)
+    private val cache = LinkedHashMap<List<Any?>, Pair<String?, Long>>()
 
     suspend fun getSpotifyCanvas(
         title: String,
@@ -69,7 +70,10 @@ class DirectCanvasProvider(
         val key = listOf(title, artist, primaryArtist, duration, album, login.isNotBlank(), language)
         // shortcut: One lock serializes cold lookups; use per-key jobs if artwork throughput becomes a problem.
         return mutex.withLock {
-            cache[key]?.takeIf { it.second > now() }?.let { return@withLock it.first }
+            cache.remove(key)?.let { cached ->
+                cache[key] = cached
+                if (cached.second > now()) return@withLock cached.first
+            }
             val result = attempt { spotify(title, artist, primaryArtist, album, duration, login, language) }
             cache[key] = result to (now() + if (result == null) 60_000 else 300_000)
             while (cache.size > 32) cache.remove(cache.keys.first())
@@ -103,27 +107,27 @@ class DirectCanvasProvider(
                 .takeIf(String::isNotBlank)
                 ?.let { runCatching { json.decodeFromString<SpotifySession>(it) }.getOrNull() }
                 ?.takeIf { it.hasLoginCookie }
-        return SpotifyClient
-            .create(
+        val client =
+            SpotifyClient.create(
                 SpotifyConfig(
                     engine = http.engine,
                     logLevel = LogLevel.NONE,
                     allowAnonymous = stored == null,
                     acceptLanguage = language,
                 ),
-            ).use { client ->
-                client.attachSession(stored ?: anonymousSpotifySession)
-                try {
-                    spotifyCanvas(client, title, artist, primaryArtist, album, duration)
-                } finally {
-                    if (stored == null) {
-                        anonymousSpotifySession = client.session
-                    } else if (client.session != stored && session() == login) {
-                        // Persist refreshed tokens unless the import flow replaced or cleared the session meanwhile.
-                        saveSession(json.encodeToString(client.session))
-                    }
-                }
+            )
+        return try {
+            client.attachSession(stored ?: anonymousSpotifySession)
+            spotifyCanvas(client, title, artist, primaryArtist, album, duration)
+        } finally {
+            if (stored == null) {
+                anonymousSpotifySession = client.session
+            } else if (client.session != stored && session() == login) {
+                // Persist refreshed tokens unless the import flow replaced or cleared the session meanwhile.
+                saveSession(json.encodeToString(client.session))
             }
+            client.close()
+        }
     }
 
     private suspend fun spotifyCanvas(
@@ -274,10 +278,9 @@ class DirectCanvasProvider(
             foundPrimaryArtist: String? = null,
         ): Boolean {
             fun words(value: String?): Set<String> =
-                Normalizer
-                    .normalize(value.orEmpty(), Normalizer.Form.NFKD)
+                decomposeCanonical(normalizeUnicodeCompatibility(value.orEmpty()))
                     .replace(Regex("\\p{M}+"), "")
-                    .lowercase(Locale.ROOT)
+                    .lowercase()
                     .split(Regex("[^\\p{L}\\p{N}]+"))
                     .filter { it.isNotBlank() && it !in setOf("feat", "ft", "featuring", "official", "video", "audio") }
                     .toSet()

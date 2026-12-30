@@ -1,7 +1,11 @@
 package com.metrolist.shared.playback
 
 import com.metrolist.shared.api.artwork.CanvasPlaybackWatchdog
+import com.metrolist.shared.ui.components.PurpleDuotoneLuma
+import com.metrolist.shared.ui.components.PurpleDuotoneScale
+import com.metrolist.shared.ui.components.PurpleDuotoneShadow
 import kotlinx.cinterop.ExperimentalForeignApi
+import platform.AVFoundation.AVAsset
 import platform.AVFoundation.AVLayerVideoGravityResizeAspect
 import platform.AVFoundation.AVLayerVideoGravityResizeAspectFill
 import platform.AVFoundation.AVPlayer
@@ -11,6 +15,7 @@ import platform.AVFoundation.AVPlayerItemStatusFailed
 import platform.AVFoundation.AVPlayerItemStatusReadyToPlay
 import platform.AVFoundation.AVPlayerLayer
 import platform.AVFoundation.AVURLAsset
+import platform.AVFoundation.AVVideoComposition
 import platform.AVFoundation.cancelPendingSeeks
 import platform.AVFoundation.currentItem
 import platform.AVFoundation.currentTime
@@ -21,11 +26,16 @@ import platform.AVFoundation.rate
 import platform.AVFoundation.replaceCurrentItemWithPlayerItem
 import platform.AVFoundation.seekToTime
 import platform.AVFoundation.status
+import platform.AVFoundation.videoComposition
+import platform.AVFoundation.videoCompositionWithAsset
+import platform.CoreImage.CIFilter
+import platform.CoreImage.CIVector
 import platform.CoreMedia.CMTimeGetSeconds
 import platform.CoreMedia.CMTimeMakeWithSeconds
 import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSOperationQueue
 import platform.Foundation.NSURL
+import platform.Foundation.setValue
 import kotlin.math.abs
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -61,6 +71,9 @@ internal class IosMusicVideoSurfacePlayer(
     private val watchdogClock = TimeSource.Monotonic.markNow()
     private var failureObserver: Any? = null
     private var didFail = false
+    private var videoAsset: AVAsset? = null
+    private var videoItem: AVPlayerItem? = null
+    private var purpleGrade = false
 
     init {
         player.muted = true
@@ -74,6 +87,8 @@ internal class IosMusicVideoSurfacePlayer(
                     options = headers.takeIf { it.isNotEmpty() }?.let { mapOf("AVURLAssetHTTPHeaderFieldsKey" to it) },
                 )
             val item = AVPlayerItem(asset = asset)
+            videoAsset = asset
+            videoItem = item
             player.replaceCurrentItemWithPlayerItem(item)
             failureObserver =
                 NSNotificationCenter.defaultCenter.addObserverForName(
@@ -95,6 +110,49 @@ internal class IosMusicVideoSurfacePlayer(
     fun setFillContainer(fillContainer: Boolean) {
         if (!closed) {
             layer.videoGravity = if (fillContainer) AVLayerVideoGravityResizeAspectFill else AVLayerVideoGravityResizeAspect
+        }
+    }
+
+    fun setPurpleGrade(enabled: Boolean) {
+        if (closed || purpleGrade == enabled) return
+        purpleGrade = enabled
+        val item = videoItem ?: return
+        val asset = videoAsset ?: return
+        item.videoComposition = if (enabled) purpleVideoComposition(asset) else null
+    }
+
+    private fun purpleVideoComposition(asset: AVAsset): AVVideoComposition {
+        val scale = PurpleDuotoneScale
+        val luma = PurpleDuotoneLuma
+        val shadow = PurpleDuotoneShadow
+
+        fun channelVector(channel: Int): CIVector =
+            CIVector.vectorWithX(
+                (scale[channel] * luma[0]).toDouble(),
+                (scale[channel] * luma[1]).toDouble(),
+                (scale[channel] * luma[2]).toDouble(),
+                0.0,
+            )
+
+        val redVector = channelVector(0)
+        val greenVector = channelVector(1)
+        val blueVector = channelVector(2)
+        val alphaVector = CIVector.vectorWithX(0.0, 0.0, 0.0, 1.0)
+        val biasVector = CIVector.vectorWithX(shadow[0].toDouble(), shadow[1].toDouble(), shadow[2].toDouble(), 0.0)
+        return AVVideoComposition.videoCompositionWithAsset(asset) { request ->
+            val source = request.sourceImage
+            val filter = CIFilter.filterWithName("CIColorMatrix")
+            if (filter == null) {
+                request.finishWithImage(source, null)
+            } else {
+                filter.setValue(source, "inputImage")
+                filter.setValue(redVector, "inputRVector")
+                filter.setValue(greenVector, "inputGVector")
+                filter.setValue(blueVector, "inputBVector")
+                filter.setValue(alphaVector, "inputAVector")
+                filter.setValue(biasVector, "inputBiasVector")
+                request.finishWithImage(filter.outputImage ?: source, null)
+            }
         }
     }
 
@@ -261,6 +319,9 @@ internal class IosMusicVideoSurfacePlayer(
         userSeekPending = false
         watchdog.reset()
         player.pause()
+        videoItem?.videoComposition = null
+        videoItem = null
+        videoAsset = null
         closed = true
         failureObserver?.let { NSNotificationCenter.defaultCenter.removeObserver(it) }
         failureObserver = null
