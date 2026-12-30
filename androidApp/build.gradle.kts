@@ -369,7 +369,8 @@ android {
         applicationId = "com.metrolist.music"
         minSdk = 24
         targetSdk = 37
-        versionCode = 158
+        // Fork CI overrides this with base*1000+build via -PforkVersionCode; keep the literal fallback for local and upstream builds.
+        versionCode = providers.gradleProperty("forkVersionCode").getOrNull()?.toIntOrNull() ?: 158
         versionName = appVersion
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

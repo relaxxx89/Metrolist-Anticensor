@@ -166,6 +166,7 @@ This fork keeps the upstream Metrolist client and adds uncensored playback and a
 <p>
   <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the Metrolist Anticensor Android APK" src="assets/badges/platform/android-stable.svg"></a>
 </p>
+<p><sub>Two signed APKs are published with the same app ID <code>com.metrolist.music</code> and signing certificate, so switching between them in place keeps app data: <code>Metrolist-Anticensor-android-&lt;version&gt;-&lt;build&gt;.apk</code> (Standard, with the in-app updater) and <code>Metrolist-Anticensor-android-&lt;version&gt;-&lt;build&gt;-foss.apk</code> (FOSS, no in-app updater: update manually or with Obtainium). The signing certificate SHA-256 fingerprint is printed in the build job log. Earlier debug or differently signed upstream builds cannot be updated in place: export a backup, uninstall the old app, install this APK and restore the backup.</sub></p>
 
 <h3>iOS</h3>
 <p><sub>iPhone and iPad · iOS 15+ · sideload or re-sign with AltStore, SideStore, TrollStore or Sideloadly</sub></p>
