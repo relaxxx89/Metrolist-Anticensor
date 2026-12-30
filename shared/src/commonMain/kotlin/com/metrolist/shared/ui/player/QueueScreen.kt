@@ -52,14 +52,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -117,6 +120,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -143,6 +147,10 @@ import com.metrolist.shared.generated.resources.pause_track_by_artist
 import com.metrolist.shared.generated.resources.play
 import com.metrolist.shared.generated.resources.play_track_by_artist
 import com.metrolist.shared.generated.resources.queue
+import com.metrolist.shared.generated.resources.queue_empty_body
+import com.metrolist.shared.generated.resources.queue_empty_browse
+import com.metrolist.shared.generated.resources.queue_empty_search
+import com.metrolist.shared.generated.resources.queue_empty_title
 import com.metrolist.shared.generated.resources.queue_loading
 import com.metrolist.shared.generated.resources.queue_move_hint
 import com.metrolist.shared.generated.resources.queue_select_hint
@@ -418,6 +426,8 @@ fun QueueScreen(
     session: QueueSession? = null,
     isDesktopPanel: Boolean = false,
     hideBarsOnScroll: Boolean = false,
+    onBrowse: (() -> Unit)? = null,
+    onSearch: (() -> Unit)? = null,
     headerActions: @Composable RowScope.() -> Unit = {},
 ) {
     // Suggested tracks are a feed, so labeled songs leave them. Queued songs stay and show a badge.
@@ -468,6 +478,7 @@ fun QueueScreen(
     val showReorderHandleSpace = !isTv && isUnlocked && canControlPlayback
     val navigationBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val allTracks = remember(state.tracks, state.suggestedTracks) { state.tracks + state.suggestedTracks }
+    val isEmptyQueue = state.tracks.isEmpty() && state.suggestedTracks.isEmpty() && !state.isQueueLoading
     val queueSelectionActions =
         if (hasSelection) {
             listOfNotNull(
@@ -974,6 +985,13 @@ fun QueueScreen(
                             }
                         }
                     }
+                    if (isEmptyQueue) {
+                        EmptyQueueState(
+                            onBrowse = onBrowse,
+                            onSearch = onSearch,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
                 }
             }
         }
@@ -1031,6 +1049,53 @@ fun QueueScreen(
                             .padding(bottom = navigationBarBottomPadding + 6.dp)
                             .focusGroup(),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyQueueState(
+    onBrowse: (() -> Unit)?,
+    onSearch: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            text = stringResource(Res.string.queue_empty_title),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = stringResource(Res.string.queue_empty_body),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (onBrowse != null || onSearch != null) {
+            Spacer(Modifier.height(20.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                onBrowse?.let { browse ->
+                    FilledTonalButton(
+                        onClick = browse,
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(stringResource(Res.string.queue_empty_browse)) }
+                }
+                onSearch?.let { search ->
+                    OutlinedButton(
+                        onClick = search,
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(stringResource(Res.string.queue_empty_search)) }
+                }
             }
         }
     }
@@ -1788,6 +1853,8 @@ fun QueueScreen(
     backHandlerEnabled: Boolean = true,
     handleDismissalBack: Boolean = true,
     hideBarsOnScroll: Boolean = false,
+    onBrowse: (() -> Unit)? = null,
+    onSearch: (() -> Unit)? = null,
 ) {
     val uiState by viewModel.uiState.collectAsState()
     var selectedEntryKeys by session::selectedEntryKeys
@@ -1927,6 +1994,8 @@ fun QueueScreen(
         queueState = state,
         session = session,
         isListenTogetherGuest = isListenTogetherGuest,
+        onBrowse = onBrowse,
+        onSearch = onSearch,
         onEvent = { event ->
             if (!canControlPlayback &&
                 (

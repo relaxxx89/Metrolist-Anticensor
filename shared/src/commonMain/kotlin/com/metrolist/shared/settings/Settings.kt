@@ -218,6 +218,13 @@ import com.metrolist.shared.constants.PlaylistSongSortingsKey
 import com.metrolist.shared.constants.PodcastSeekOnSkipKey
 import com.metrolist.shared.constants.PreferWordSyncedLyricsKey
 import com.metrolist.shared.constants.PromptContinuePlaybackKey
+import com.metrolist.shared.constants.ProxyEnabledKey
+import com.metrolist.shared.constants.ProxyHostKey
+import com.metrolist.shared.constants.ProxyPasswordKey
+import com.metrolist.shared.constants.ProxyPortKey
+import com.metrolist.shared.constants.ProxyTypeKey
+import com.metrolist.shared.constants.ProxyUsernameKey
+import com.metrolist.shared.constants.PurpleGradeEnabledKey
 import com.metrolist.shared.constants.QueuedYouTubeHistoryJsonKey
 import com.metrolist.shared.constants.RecentPlayedSearchSongsJsonKey
 import com.metrolist.shared.constants.RemoteApiAllowNetworkKey
@@ -278,6 +285,7 @@ import com.metrolist.shared.constants.TealPdsUrlKey
 import com.metrolist.shared.constants.TealUseNowPlayingKey
 import com.metrolist.shared.constants.TempoPitchPresetsJsonKey
 import com.metrolist.shared.constants.TokenLoginWarningDismissedKey
+import com.metrolist.shared.constants.UncensorReplacementNoticeKey
 import com.metrolist.shared.constants.UpdateInstallMethodKey
 import com.metrolist.shared.constants.UseLegacyShuffleKey
 import com.metrolist.shared.constants.VarispeedKey
@@ -637,6 +645,18 @@ class Settings(
     var audioQuality by preference("AUTO")
     var audioNormalization by preference(true)
     var loudnessLevel by preference(LoudnessLevelKey, LoudnessLevel.BALANCED)
+
+    // BEGIN audit-shared-ui preferences
+    var purpleGradeEnabled by preference(PurpleGradeEnabledKey, true)
+    var uncensorReplacementNotice by preference(UncensorReplacementNoticeKey, true)
+    var proxyEnabled by preference(ProxyEnabledKey, false)
+    var proxyType by preference(ProxyTypeKey, "HTTP")
+    var proxyHost by preference(ProxyHostKey, "")
+    var proxyPort by preference(ProxyPortKey, 8080)
+    var proxyUsername by preference(ProxyUsernameKey, "")
+    var proxyPassword by preference(ProxyPasswordKey, "")
+    // END audit-shared-ui preferences
+
     var volume by preference(0.7f)
 
     /** False until a volume is saved, so Android keeps full volume instead of the desktop default. */
