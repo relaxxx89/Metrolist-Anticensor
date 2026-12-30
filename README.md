@@ -173,6 +173,7 @@ This fork keeps the upstream Metrolist client and adds uncensored playback and a
   <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the Metrolist Anticensor iOS IPA" src="assets/badges/platform/ios-ipa.svg"></a>
 </p>
 <p><sub>Release asset: <code>Metrolist-Anticensor-ios-&lt;version&gt;-&lt;build&gt;.ipa</code>, ad-hoc signed with app-group entitlements.</sub></p>
+<p><sub><b>AltStore / SideStore auto-update:</b> add the source URL <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json">https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json</a>, install Metrolist Anticensor from that source, and tap Update when a new release is offered. Neither tool installs new versions silently; they refresh the app's signing automatically (7-day certificates: AltStore Classic uses Background Refresh with AltServer on the same Wi-Fi, SideStore uses its on-device daemon). Keep the same Apple ID and bundle ID to update.</sub></p>
 
 <h3>Windows</h3>
 <p><sub>Windows 10+ · portable x64 ZIP · <code>Metrolist-Anticensor-windows-x64-&lt;version&gt;-&lt;build&gt;.zip</code></sub></p>

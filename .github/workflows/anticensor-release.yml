@@ -112,6 +112,7 @@ jobs:
                 "Metrolist-Anticensor-linux-x64-${version}-${numbered_previous}.AppImage" \
                 "Metrolist-Anticensor-windows-x64-${version}-${numbered_previous}.zip" \
                 "Metrolist-Anticensor-ios-${version}-${numbered_previous}.ipa" \
+                "metrolist-anticensor-altstore.json" \
                 "metrolist-anticensor-bin-${version}-${numbered_previous}-x86_64.pkg.tar.zst"; do
                 grep -Fxq "$required" <<<"$numbered_assets" || missing+=("$required")
               done
@@ -432,6 +433,7 @@ jobs:
     env:
       APP_VERSION: ${{ needs.sync.outputs.version }}
       BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      METROLIST_BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
 
@@ -589,12 +591,42 @@ jobs:
       GH_REPO: ${{ github.repository }}
 
     steps:
+      - name: Check out AltStore source generator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/generate_altstore_source.py
+          sparse-checkout-cone-mode: false
+
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: anticensor-*
           path: release-assets
           merge-multiple: true
+
+      - name: Generate AltStore source
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.sync.outputs.version }}
+          PKGREL: ${{ needs.sync.outputs.pkgrel }}
+        run: |
+          set -euo pipefail
+          ipa="release-assets/Metrolist-Anticensor-ios-${APP_VERSION}-${PKGREL}.ipa"
+          test -s "$ipa" || { echo "Missing iOS IPA: $ipa" >&2; exit 1; }
+          python3 scripts/generate_altstore_source.py \
+            relaxxx89/Metrolist-Anticensor \
+            "$APP_VERSION" \
+            "$ipa" \
+            release-assets/metrolist-anticensor-altstore.json \
+            --tag "v${APP_VERSION}-${PKGREL}" \
+            --build-version "${APP_VERSION}.${PKGREL}" \
+            --source-name "Metrolist Anticensor" \
+            --identifier "com.relaxxx89.metrolist-anticensor.source" \
+            --app-name "Metrolist Anticensor" \
+            --developer-name "relaxxx89" \
+            --description "A Material Design YouTube Music client with uncensored playback."
 
       - name: Create or update GitHub release
         shell: bash
@@ -619,6 +651,7 @@ jobs:
             echo "- Windows: \`Metrolist-Anticensor-windows-x64-${APP_VERSION}-${PKGREL}.zip\`"
             echo "- Android: APK and SHA-256 checksum next to it"
             echo "- iOS: \`Metrolist-Anticensor-ios-${APP_VERSION}-${PKGREL}.ipa\` (ad-hoc signed with app-group entitlements; sideload or re-sign with AltStore, SideStore or Sideloadly before installation)"
+            echo "- AltStore/SideStore source: https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json"
             echo
             echo "The fork adds local uncensored recording matching and SoundCloud fallback playback to the desktop app (Settings -> Storage -> Metrolist Uncensor)."
           } > "$notes"
@@ -629,6 +662,7 @@ jobs:
           shopt -s nullglob
           assets=(release-assets/*)
           test "${#assets[@]}" -gt 0 || { echo "No release assets were downloaded" >&2; exit 1; }
+          test -f release-assets/metrolist-anticensor-altstore.json || { echo "AltStore source was not generated" >&2; exit 1; }
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \

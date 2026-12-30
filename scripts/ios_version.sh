@@ -11,8 +11,16 @@ if [[ ! "$app_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-[A-Za-z0-9][A-Za-z0-9._-]*)
   exit 1
 fi
 version="${BASH_REMATCH[1]}"
+build_version="$version"
+build_number="${METROLIST_BUILD_NUMBER:-}"
+if [[ "$build_number" =~ ^[0-9]+$ ]]; then
+  build_version="${version}.${build_number}"
+fi
 if [[ $# -eq 0 ]]; then
   printf '%s\n' "$version"
 else
-  printf '#define METROLIST_VERSION %s\n' "$version" > "$1"
+  {
+    printf '#define METROLIST_VERSION %s\n' "$version"
+    printf '#define METROLIST_BUILD_VERSION %s\n' "$build_version"
+  } > "$1"
 fi

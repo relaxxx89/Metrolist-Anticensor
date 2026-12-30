@@ -21,7 +21,7 @@
     <key>MetrolistWidgetAppGroupIdentifier</key>
     <string>$(METROLIST_APP_GROUP_ID)</string>
     <key>CFBundleVersion</key>
-    <string>METROLIST_VERSION</string>
+    <string>METROLIST_BUILD_VERSION</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

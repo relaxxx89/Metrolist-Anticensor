@@ -59,6 +59,9 @@ fi
 
 marketing_version="$(bash "$root_dir/scripts/ios_version.sh")"
 build_version="$marketing_version"
+if [[ "${METROLIST_BUILD_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+  build_version="${marketing_version}.${METROLIST_BUILD_NUMBER}"
+fi
 
 echo "=================================================="
 echo " Building Metrolist iOS ($configuration - Mode: $mode)"
