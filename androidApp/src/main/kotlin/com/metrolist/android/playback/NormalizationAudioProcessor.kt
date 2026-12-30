@@ -55,7 +55,6 @@ internal class NormalizationAudioProcessor(
     private var pendingChannelCount = 0
     private var prevLiveGain = 1f
     private var framesSinceReport = 0L
-    private var provisionalReported = false
     private var scratch = ShortArray(0)
     private var limiter: LookaheadLimiter? = null
     private var limiterRate = 0
@@ -84,7 +83,6 @@ internal class NormalizationAudioProcessor(
         estimator?.reset()
         prevLiveGain = 1f
         framesSinceReport = 0L
-        provisionalReported = false
         lastEstimatorResource = target
         normalizationGain = knownGain ?: 1f
     }
@@ -256,12 +254,6 @@ internal class NormalizationAudioProcessor(
         framesSinceReport += sampleCount / estimatorChannels.coerceAtLeast(1)
         val integrated = estimator.integratedLoudnessLufs
         val measuredResource = streamResource ?: resource
-        if (!provisionalReported && integrated != null &&
-            estimator.gatedSeconds >= REPORT_PROVISIONAL_GATED_SECONDS
-        ) {
-            provisionalReported = true
-            runCatching { onMeasuredLoudness?.invoke(measuredResource, integrated) }
-        }
         if (estimator.gatedSeconds >= REPORT_MIN_GATED_SECONDS && integrated != null &&
             framesSinceReport >= REPORT_INTERVAL_SECONDS * estimatorRate
         ) {
@@ -307,9 +299,6 @@ internal class NormalizationAudioProcessor(
     }
 
     private companion object {
-        // Provisional report saves a measurement for tracks that end before the full threshold.
-        // Keep in sync with the shared loudness report thresholds once they are centralized.
-        const val REPORT_PROVISIONAL_GATED_SECONDS = 8.0
         const val REPORT_MIN_GATED_SECONDS = 20.0
         const val REPORT_INTERVAL_SECONDS = 15L
         const val PCM16_SCALE = 32768f

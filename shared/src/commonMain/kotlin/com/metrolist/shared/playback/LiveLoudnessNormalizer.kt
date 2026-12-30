@@ -246,8 +246,8 @@ class LiveLoudnessNormalizer(
     )
 
     companion object {
-        /** Gated seconds before a provisional integrated loudness estimate may be reported. */
-        const val REPORT_MIN_GATED_SECONDS = 8.0
+        /** Gated seconds before an integrated loudness estimate may be reported; early provisional reporting was reverted because short windows biased persisted values. */
+        const val REPORT_MIN_GATED_SECONDS = 20.0
 
         /** Gated seconds after which a live estimate covers the accumulated playback reliably. */
         const val REPORT_FULL_GATED_SECONDS = 20.0
@@ -262,10 +262,10 @@ class LiveLoudnessNormalizer(
         private const val ABSOLUTE_GATE_LUFS = -70.0
         private const val RELATIVE_GATE_LU = 10.0
         private const val MIN_GATED_SECONDS = 2.0
-        private const val TRUST_SECONDS = 3.0
+        private const val TRUST_SECONDS = 8.0
         private const val MIN_GAIN_DB = -15.0
         private const val MAX_GAIN_DB = NORMALIZATION_MAX_BOOST_DB
-        private const val MAX_GAIN_RISE_DB_PER_HOP = 0.15
+        private const val MAX_GAIN_RISE_DB_PER_HOP = 0.04
         private const val MAX_GAIN_FALL_DB_PER_HOP = 0.2
         private const val MIN_TARGET_LUFS = -40f
         private const val MAX_TARGET_LUFS = 0f
