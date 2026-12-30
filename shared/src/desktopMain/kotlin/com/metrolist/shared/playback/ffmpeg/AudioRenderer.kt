@@ -137,8 +137,7 @@ class AudioRenderer internal constructor(
     private val liveReportIntervalFrames = 15L * sampleRate
     private var liveNormalizer: LiveLoudnessNormalizer? = null
 
-    // Start at one interval so the first provisional report fires once gated audio reaches the minimum.
-    private var liveFramesSinceReport = liveReportIntervalFrames
+    private var liveFramesSinceReport = 0L
     private var liveSamples = ShortArray(0)
 
     @Volatile
@@ -1048,7 +1047,7 @@ class AudioRenderer internal constructor(
             estimator.processPcm16(liveSamples, count)
             liveFramesSinceReport += count / channelCount
             val integrated = estimator.integratedLoudnessLufs
-            if (estimator.gatedSeconds >= LiveLoudnessNormalizer.REPORT_MIN_GATED_SECONDS && integrated != null &&
+            if (estimator.gatedSeconds >= LiveLoudnessNormalizer.REPORT_FULL_GATED_SECONDS && integrated != null &&
                 liveFramesSinceReport >= liveReportIntervalFrames
             ) {
                 liveFramesSinceReport = 0L
@@ -1522,14 +1521,14 @@ class AudioRenderer internal constructor(
                 estimator.targetLufs = targetLufs
                 estimator.reset()
             }
-            liveFramesSinceReport = liveReportIntervalFrames
+            liveFramesSinceReport = 0L
         }
     }
 
     fun resetLiveEstimator() {
         synchronized(liveLock) {
             liveNormalizer?.reset()
-            liveFramesSinceReport = liveReportIntervalFrames
+            liveFramesSinceReport = 0L
         }
     }
 
