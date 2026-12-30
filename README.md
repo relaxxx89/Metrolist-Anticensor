@@ -1,12 +1,13 @@
 <div style="display: flex; gap: 1rem;">
   <img src="fastlane/metadata/android/en-US/images/icon.png" alt="Metrolist app icon" width="200" height="200" />
   <div>
-      <h1>Metrolist</h1>
-      <h3>A Material Design YouTube Music client for Android, iOS and desktop</h3>
+      <h1>Metrolist Anticensor</h1>
+      <h3>A Material Design YouTube Music client for Android, iOS and desktop with uncensored playback</h3>
+      <p>Fork of <a href="https://github.com/MetrolistGroup/Metrolist">MetrolistGroup/Metrolist</a> that adds uncensored playback, anti-censorship network options and playback effects.</p>
       <div style="display: flex; gap: 1rem;">
-        <a href="https://github.com/MetrolistGroup/Metrolist/releases"><img src="https://img.shields.io/github/v/release/MetrolistGroup/Metrolist?style=for-the-badge&labelColor=0d1117" alt="Latest release" /></a>
-        <a href="https://github.com/MetrolistGroup/Metrolist/blob/main/LICENSE"><img src="https://img.shields.io/github/license/MetrolistGroup/metrolist?style=for-the-badge&labelColor=0d1117" alt="License" /></a>
-        <a href="https://github.com/MetrolistGroup/Metrolist/releases"><img src="https://img.shields.io/github/downloads/MetrolistGroup/Metrolist/total?style=for-the-badge&labelColor=0d1117" alt="Downloads" /></a>
+        <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases"><img src="https://img.shields.io/github/v/release/relaxxx89/Metrolist-Anticensor?style=for-the-badge&labelColor=0d1117" alt="Latest release" /></a>
+        <a href="https://github.com/relaxxx89/Metrolist-Anticensor/blob/main/LICENSE"><img src="https://img.shields.io/github/license/relaxxx89/Metrolist-Anticensor?style=for-the-badge&labelColor=0d1117" alt="License" /></a>
+        <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases"><img src="https://img.shields.io/github/downloads/relaxxx89/Metrolist-Anticensor/total?style=for-the-badge&labelColor=0d1117" alt="Downloads" /></a>
       </div>
   </div>
 </div>
@@ -19,8 +20,9 @@
   <a href="https://sentry.io"><img src="assets/sentry-powered.svg" alt="Monitoring powered by Sentry" height="32" /></a>
   <a href="https://app.greptile.com/signup?ref=MTM4MzkwOjA5NzYwNWQ3LTcxMjEtNDFhZS04MzRkLTExOTNiNGYzYWRkYQ=="><img src="assets/greptile-powered.svg" alt="Reviews powered by Greptile" height="32" /></a>
   <br>
-  <a href="https://dsc.gg/metrolist"><img src="https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" height="32" /></a>
-  <a href="https://t.me/metrolistapp"><img src="https://img.shields.io/badge/Telegram-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram" height="32" /></a>
+  <sub>Upstream community:</sub>
+  <a href="https://dsc.gg/metrolist"><img src="https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Upstream Discord" height="32" /></a>
+  <a href="https://t.me/metrolistapp"><img src="https://img.shields.io/badge/Telegram-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white" alt="Upstream Telegram" height="32" /></a>
 </div>
 
 <br>
@@ -32,6 +34,62 @@
 > </details>
 >
 > YouTube Music is region-restricted. If the service is unavailable in your region, you need a [VPN or proxy in a supported region](https://one.one.one.one/) to use the app. [Changing your DNS](https://developers.cloudflare.com/1.1.1.1/setup/) can bypass some blocks.
+
+## Metrolist Anticensor — what is different
+
+This fork keeps the upstream Metrolist client and adds uncensored playback and anti-censorship tooling for Android, desktop and iOS. Details: [Desktop](docs/desktop.md) · [Audio processing](docs/audio-processing.md) · [iOS parity](docs/ios-parity.md) · [Remote API](docs/remote-api.md) · [AUR package](aur/anticensor/README.md).
+
+> **Коротко о форке**
+>
+> - Локальные нецензурированные замены из собственной папки с музыкой, каталоги сообщества, ручные правила и исключения, стриминг и скачивание с SoundCloud, переключение оригинал/нецензурированная версия.
+> - Эффекты Slowed + Reverb и Chopped &amp; Screwed со смарт-чопами по битам, пресетами, фиолетовым грейдом и экспортом замедленного рендера на desktop; нормализация громкости с ограничителем -1 dBFS.
+> - Прокси через переменные окружения и настройки desktop, восстановление после TLS/IPv6 таймаутов на Windows; сборки для Android, Linux (AppImage и AUR), Windows portable и iOS IPA.
+
+### Uncensor
+
+- Local uncensored recording replacements from your own music folder (**Settings → Storage → Metrolist Uncensor**)
+- Community catalogs with an optional extended catalog, plus manual rules and exclusions
+- SoundCloud fallback streaming and manual download
+- A/B uncensored/original switch: desktop player badge, Android player menu, and iOS per-session toggle in settings
+- Replacement history and diagnostics
+- Rules export and import as JSON
+
+### Playback effects
+
+- **Slowed + Reverb** and **Chopped & Screwed** one-tap modes with editable reverb, room, darkness and chop repeats
+- Beat-aware smart chops
+- Purple grade toggle
+- Undo and saved presets
+- Desktop only: synced video chops and slowed + reverb render export
+
+### Audio
+
+- Uniform loudness normalization: boost capped at +6 dB with a -1 dBFS lookahead limiter
+- Live loudness estimation when loudness metadata is missing
+
+### Network and anti-censorship
+
+- Environment proxy: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`
+- Desktop in-app proxy settings (HTTP and SOCKS5)
+- Windows TLS handshake and IPv6 timeout recovery
+- FFmpeg uses the configured environment proxy
+
+### Platforms and builds
+
+- **Android:** APK
+- **Linux:** AppImage and AUR `metrolist-anticensor-bin` ([package notes](aur/anticensor/README.md))
+- **Windows:** portable ZIP
+- **iOS:** IPA (sideload or re-sign)
+- This fork does not publish macOS builds; use upstream Metrolist for macOS.
+
+### Limitations
+
+- HTTPS proxy endpoints are not supported because credentials would be sent in plaintext; use an HTTP or SOCKS5 proxy instead.
+- Playback effects are unavailable on cast output, Listen Together and iOS HLS fallback.
+- Automix is unsupported on iOS.
+- YouTube Music Video Canvas is unavailable on desktop and iOS.
+- Encrypted HLS SoundCloud streams are rejected.
+- Uncensor catalogs are third-party community lists; a catalog entry is a hint, not proof that a recording is censored.
 
 <div align="center">
 
@@ -100,84 +158,40 @@
 
 <h1><a id="download-now"></a>Download now</h1>
 
-<p>Setup guides: <a href="docs/install/android.md">Android</a> · <a href="docs/install/ios.md">iOS</a> · <a href="docs/install/windows.md">Windows</a> · <a href="docs/install/macos.md">macOS</a> · <a href="docs/install/linux.md">Linux</a></p>
+<p>Setup guides: <a href="docs/install/android.md">Android</a> · <a href="docs/install/ios.md">iOS</a> · <a href="docs/install/windows.md">Windows</a> · <a href="docs/install/linux.md">Linux</a></p>
+<p>Fork builds are on the <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest">Metrolist Anticensor releases page</a>; release assets follow the <code>Metrolist-Anticensor-*</code> naming pattern.</p>
 
 <h3>Android</h3>
-<p><sub>Android 7+ · standard builds update in the app · <a href="docs/install/android.md#update-and-uninstall">FOSS updates</a></sub></p>
+<p><sub>Android 7+ · <code>Metrolist-Anticensor-android-&lt;version&gt;-&lt;build&gt;.apk</code> · <a href="docs/install/android.md#update-and-uninstall">update and uninstall</a></sub></p>
 <p>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest/download/Metrolist.apk"><img alt="Download the stable Android APK" src="assets/badges/platform/android-stable.svg"></a>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/download/nightly/Metrolist.apk"><img alt="Download the nightly Android APK" src="assets/badges/platform/android-nightly.svg"></a>
-</p>
-<p>
-  <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/MetrolistGroup/Metrolist/"><img alt="Add Metrolist to Obtainium" src="assets/badges/platform/store-obtainium.svg"></a>
-  <a href="https://apt.izzysoft.de/fdroid/index/apk/com.metrolist.music"><img alt="Get Metrolist from IzzyOnDroid" src="assets/badges/platform/store-izzyondroid.svg"></a>
-  <a href="https://www.openapk.net/metrolist/com.metrolist.music/"><img alt="Get Metrolist on OpenAPK" src="assets/badges/platform/store-openapk.svg"></a>
+  <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the Metrolist Anticensor Android APK" src="assets/badges/platform/android-stable.svg"></a>
 </p>
 
 <h3>iOS</h3>
-<p><sub>iPhone and iPad · iOS 15+ · sideload with AltStore, SideStore, TrollStore or Sideloadly</sub></p>
+<p><sub>iPhone and iPad · iOS 15+ · sideload or re-sign with AltStore, SideStore, TrollStore or Sideloadly</sub></p>
 <p>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest/download/Metrolist.ipa"><img alt="Download the iOS IPA" src="assets/badges/platform/ios-ipa.svg"></a>
+  <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the Metrolist Anticensor iOS IPA" src="assets/badges/platform/ios-ipa.svg"></a>
 </p>
-<p><sub>For updates, add the <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest/download/metrolist-altstore.json">AltStore and SideStore source</a></sub></p>
+<p><sub>Release asset: <code>Metrolist-Anticensor-ios-&lt;version&gt;-&lt;build&gt;.ipa</code>, ad-hoc signed with app-group entitlements.</sub></p>
 
 <h3>Windows</h3>
-<p><sub>Windows 10+</sub></p>
+<p><sub>Windows 10+ · portable x64 ZIP · <code>Metrolist-Anticensor-windows-x64-&lt;version&gt;-&lt;build&gt;.zip</code></sub></p>
 <p>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest"><img alt="Download the Windows x64 installer" src="assets/badges/platform/windows-installer.svg"></a>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest/download/Metrolist-Desktop-windows.zip"><img alt="Download the portable Windows x64 ZIP" src="assets/badges/platform/windows-portable.svg"></a>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest"><img alt="Download the portable Windows ARM64 ZIP" src="assets/badges/platform/windows-arm64.svg"></a>
+  <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the portable Windows x64 ZIP" src="assets/badges/platform/windows-portable.svg"></a>
 </p>
-<p><b>Scoop</b></p>
-
-```powershell
-scoop bucket add metrolist https://github.com/MetrolistGroup/scoop-bucket
-scoop install metrolist/metrolist
-```
 
 <h3>macOS</h3>
-<p><sub>macOS 15+ · unsigned, so you need to trust it on first launch</sub></p>
-<p>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest"><img alt="Download the macOS DMG for Apple silicon" src="assets/badges/platform/macos-apple-silicon.svg"></a>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest"><img alt="Download the macOS DMG for Intel" src="assets/badges/platform/macos-intel.svg"></a>
-</p>
-<p><b>Homebrew</b></p>
-
-```sh
-brew trust metrolistgroup/tap
-brew install --cask metrolistgroup/tap/metrolist
-brew install metrolistgroup/tap/metrolist
-```
+<p><sub>This fork does not publish macOS builds; use the upstream <a href="https://github.com/MetrolistGroup/Metrolist">Metrolist</a> project (<a href="docs/install/macos.md">macOS install guide</a>).</sub></p>
 
 <h3>Linux</h3>
-<p><sub>glibc · x86_64 and ARM64</sub></p>
+<p><sub>glibc · x86_64 · <code>Metrolist-Anticensor-linux-x64-&lt;version&gt;-&lt;build&gt;.AppImage</code></sub></p>
 <p>
-  <a href="https://github.com/MetrolistGroup/Metrolist/releases/latest"><img alt="Download the Linux AppImage" src="assets/badges/platform/linux-appimage.svg"></a>
+  <a href="https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest"><img alt="Download the Metrolist Anticensor Linux AppImage" src="assets/badges/platform/linux-appimage.svg"></a>
 </p>
-<p><b>Flatpak</b> <sub>from <a href="https://flatpark.org/apps/com.metrolist.desktop/">flatpark</a></sub></p>
+<p><b>Arch Linux</b> <sub><a href="https://aur.archlinux.org/packages/metrolist-anticensor-bin">AUR package</a> <code>metrolist-anticensor-bin</code>, x86_64 only · <a href="aur/anticensor/README.md">package notes</a></sub></p>
 
 ```sh
-flatpak install https://dl.flatpark.org/com.metrolist.desktop.flatpakref
-```
-
-<p><b>Arch Linux</b> <sub>community <a href="https://aur.archlinux.org/packages/metrolist-desktop-bin">AUR package</a>, x86_64 only</sub></p>
-
-```sh
-yay -S metrolist-desktop-bin
-```
-
-<p><b>Nix</b></p>
-
-```sh
-nix profile install github:MetrolistGroup/Metrolist
-```
-
-<p><b>Homebrew</b></p>
-
-```sh
-brew trust metrolistgroup/tap
-brew install --cask metrolistgroup/tap/metrolist
-brew install metrolistgroup/tap/metrolist
+yay -S metrolist-anticensor-bin
 ```
 
 </div>
@@ -188,7 +202,7 @@ brew install metrolistgroup/tap/metrolist
 
 <h1><a id="support-the-project"></a>Support the project</h1>
 
-Metrolist is free and open-source. Donations support its development.
+Metrolist is free and open-source. Donations support its development. The links below go to the upstream Metrolist maintainers.
 
 <p>
   <a href="https://github.com/sponsors/nyxiereal"><img src="https://img.shields.io/badge/Sponsor-nyxiereal-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor nyxiereal" /></a>
@@ -279,13 +293,15 @@ Metrolist uses these projects and services.
 > <h2>Legal disclaimer</h2>
 > <p>This project is not affiliated with, funded, authorized or endorsed by YouTube, Google LLC, MetroList MLS, or their affiliates and subsidiaries.</p>
 >
+> <p>Metrolist Anticensor is an unofficial fork of Metrolist and is not affiliated with or endorsed by the upstream Metrolist project.</p>
+>
 > <p>All trademarks, service marks, and intellectual property rights referenced in this project belong to their respective owners.</p>
 
 <br/>
 
 <div align="center">
 
-**Developed by [the Metrolist development team](https://github.com/MetrolistGroup)**
+**Fork maintained by [relaxxx89](https://github.com/relaxxx89). Upstream developed by [the Metrolist development team](https://github.com/MetrolistGroup).**
 
 **This project stands with Palestine 🇵🇸**
 
