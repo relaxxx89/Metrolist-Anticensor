@@ -10,6 +10,7 @@ package com.metrolist.desktop.storage
 import com.metrolist.desktop.utils.AppLogger
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.network.desktopOkHttpClient
+import com.metrolist.shared.playback.ffmpeg.soundCloudMediaClient
 import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
@@ -45,6 +46,7 @@ import kotlin.time.Duration.Companion.seconds
 
 internal object SoundCloudUncensor {
     const val PROFILE_ID = "soundcloud-uncensor"
+    private const val HLS_MIME = "application/vnd.apple.mpegurl"
     private const val API_URL = "https://api-v2.soundcloud.com"
     private const val SITE_URL = "https://soundcloud.com"
     private const val USER_AGENT =
@@ -220,13 +222,17 @@ internal object SoundCloudUncensor {
             expiresAt = Clock.System.now() + 4.minutes,
             perceptualLoudnessDb = resolved.track.id?.let { LocalUncensor.streamLoudness(it) },
             loudnessIdentity = resolved.track.id?.let { "track:$it" },
-            contentLengthBytes = cached.contentLengthBytes,
+            contentLengthBytes = if (hls) null else cached.contentLengthBytes,
             mimeType =
-                resolved.transcoding.format
-                    ?.mime_type
-                    ?.substringBefore(';')
-                    ?.trim()
-                    ?.takeIf(String::isNotBlank),
+                if (hls) {
+                    HLS_MIME
+                } else {
+                    resolved.transcoding.format
+                        ?.mime_type
+                        ?.substringBefore(';')
+                        ?.trim()
+                        ?.takeIf(String::isNotBlank)
+                },
             durationSeconds = durationSeconds,
             clientName = "soundcloud",
             profileId = PROFILE_ID,
@@ -260,7 +266,12 @@ internal object SoundCloudUncensor {
     }
 
     private suspend fun probeContentLength(url: String): Long? {
-        val headBuilder = Request.Builder().url(url).head()
+        val headBuilder =
+            Request
+                .Builder()
+                .url(url)
+                .head()
+                .header("Accept-Encoding", "identity")
         mediaHeaders().forEach { (name, value) -> headBuilder.header(name, value) }
         val head =
             try {
@@ -270,8 +281,17 @@ internal object SoundCloudUncensor {
             } catch (_: Exception) {
                 null
             }
-        head?.contentLength?.takeIf { it > 0 }?.let { return it }
-        val rangeBuilder = Request.Builder().url(url).header("Range", "bytes=0-0")
+        head
+            ?.takeIf { it.code in 200..299 }
+            ?.contentLength
+            ?.takeIf { it > 0L }
+            ?.let { return it }
+        val rangeBuilder =
+            Request
+                .Builder()
+                .url(url)
+                .header("Range", "bytes=0-0")
+                .header("Accept-Encoding", "identity")
         mediaHeaders().forEach { (name, value) -> rangeBuilder.header(name, value) }
         val ranged =
             try {
@@ -279,10 +299,15 @@ internal object SoundCloudUncensor {
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                return null
+                null
             }
-        val total = ranged.contentRange?.substringAfterLast('/')?.toLongOrNull()
-        return total?.takeIf { it > 0 } ?: ranged.contentLength?.takeIf { it > 0 }
+        return soundCloudProbeContentLength(
+            headCode = head?.code,
+            headContentLength = head?.contentLength,
+            rangeCode = ranged?.code,
+            rangeContentRange = ranged?.contentRange,
+            rangeContentLength = ranged?.contentLength,
+        )
     }
 
     private fun recentFailureLocked(songId: String): Boolean {
@@ -658,14 +683,12 @@ internal object SoundCloudUncensor {
         if (!accepted) throw IOException("SoundCloud media response has unsupported content type")
     }
 
-    private fun isHls(resolved: ResolvedTrack): Boolean {
-        val mime =
-            resolved.transcoding.format
-                ?.mime_type
-                .orEmpty()
-        return mime.contains("mpegurl", ignoreCase = true) ||
-            resolved.streamUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
-    }
+    private fun isHls(resolved: ResolvedTrack): Boolean =
+        isSoundCloudHlsStream(
+            protocol = resolved.transcoding.format?.protocol,
+            mimeType = resolved.transcoding.format?.mime_type,
+            streamUrl = resolved.streamUrl,
+        )
 
     private suspend fun downloadHls(
         manifestUrl: String,
@@ -864,7 +887,7 @@ internal object SoundCloudUncensor {
 
     private suspend fun executeHeaders(request: Request): HttpResult =
         suspendCancellableCoroutine { continuation ->
-            val call = desktopOkHttpClient.newCall(request)
+            val call = soundCloudMediaClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -995,5 +1018,51 @@ internal object SoundCloudUncensor {
             }
         }
         return null
+    }
+}
+
+internal fun isSoundCloudHlsStream(
+    protocol: String?,
+    mimeType: String?,
+    streamUrl: String,
+): Boolean =
+    protocol.equals("hls", ignoreCase = true) ||
+        mimeType.orEmpty().contains("mpegurl", ignoreCase = true) ||
+        streamUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+
+internal fun soundCloudProbeContentLength(
+    headCode: Int?,
+    headContentLength: Long?,
+    rangeCode: Int?,
+    rangeContentRange: String?,
+    rangeContentLength: Long?,
+): Long? {
+    if (headCode != null && headCode in 200..299) {
+        headContentLength?.takeIf { it > 0L }?.let { return it }
+    }
+    return when (rangeCode) {
+        200 -> {
+            rangeContentLength?.takeIf { it > 0L }
+        }
+
+        206 -> {
+            rangeContentRange
+                ?.substringAfterLast('/')
+                ?.trim()
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+        }
+
+        416 -> {
+            rangeContentRange
+                ?.substringAfterLast('/')
+                ?.trim()
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+        }
+
+        else -> {
+            null
+        }
     }
 }

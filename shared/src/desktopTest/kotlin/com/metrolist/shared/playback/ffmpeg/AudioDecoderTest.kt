@@ -5,19 +5,25 @@ import com.metrolist.shared.playback.opus.OpusMp4Remuxer
 import com.metrolist.shared.storage.FRAGMENTED_MP4_HEADER_BYTES
 import com.metrolist.shared.storage.hasOpusMp4SampleEntry
 import com.sun.net.httpserver.HttpServer
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.sqrt
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -130,6 +136,174 @@ class AudioDecoderTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test(timeout = 30_000)
+    fun decodesSoundCloudProgressiveThroughProxyAwareRangeInput() {
+        val audio = javaClass.getResourceAsStream("/ffmpeg/aac-140.m4a")!!.use { it.readBytes() }
+        val ranges = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/progressive") { exchange ->
+            exchange.use {
+                val range = exchange.requestHeaders.getFirst("Range").orEmpty()
+                ranges += range
+                exchange.responseHeaders.add("Content-Type", "audio/mp4")
+                if (range.isEmpty()) {
+                    exchange.sendResponseHeaders(200, audio.size.toLong())
+                    exchange.responseBody.write(audio)
+                } else {
+                    val values = range.removePrefix("bytes=").split("-")
+                    val start = values[0].toInt()
+                    val end = minOf(values[1].toIntOrNull() ?: (audio.size - 1), audio.size - 1)
+                    exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${audio.size}")
+                    exchange.sendResponseHeaders(206, (end - start + 1).toLong())
+                    exchange.responseBody.write(audio, start, end - start + 1)
+                }
+            }
+        }
+        server.start()
+        try {
+            val client = soundCloudMediaHttpClient { it.host == "127.0.0.1" }
+            val stream =
+                HttpRangeInputStream(
+                    httpClient = client,
+                    url = "http://127.0.0.1:${server.address.port}/progressive",
+                    requestHeaders = emptyMap(),
+                    mediaSize = audio.size.toLong(),
+                    chunkSize = 16_384,
+                    prefetchAhead = true,
+                )
+            assertPcm("soundcloud-progressive", AudioDecoder(stream, audio.size), 44_100)
+            assertTrue(ranges.isNotEmpty())
+            assertTrue(ranges.all { it.startsWith("bytes=") })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun decodesSoundCloudHlsThroughProxyAwareInputAndSeeks() {
+        val playlist = javaClass.getResourceAsStream("/ffmpeg/hls.m3u8")!!.use { it.readBytes().decodeToString() }
+        val segments =
+            (0..2).associateWith { index ->
+                javaClass.getResourceAsStream("/ffmpeg/hls-$index.ts")!!.use { it.readBytes() }
+            }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                when (exchange.requestURI.path) {
+                    "/hls/master.m3u8" -> {
+                        exchange.responseHeaders.add("Location", "/cdn/master.m3u8")
+                        exchange.sendResponseHeaders(302, -1)
+                        return@use
+                    }
+
+                    "/cdn/master.m3u8" -> {
+                        val body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nvariant.m3u8\n".encodeToByteArray()
+                        exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                        exchange.sendResponseHeaders(200, body.size.toLong())
+                        exchange.responseBody.write(body)
+                        return@use
+                    }
+
+                    "/cdn/variant.m3u8" -> {
+                        val body = playlist.encodeToByteArray()
+                        exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                        exchange.sendResponseHeaders(200, body.size.toLong())
+                        exchange.responseBody.write(body)
+                        return@use
+                    }
+                }
+                val path = exchange.requestURI.path
+                if (!path.startsWith("/cdn/hls-")) {
+                    exchange.sendResponseHeaders(404, -1)
+                    return@use
+                }
+                val index = path.removePrefix("/cdn/hls-").removeSuffix(".ts").toIntOrNull()
+                val bytes = index?.let(segments::get) ?: error("Unexpected path $path")
+                exchange.responseHeaders.add("Content-Type", "video/mp2t")
+                if (exchange.requestMethod == "HEAD") {
+                    // Force the proxy-aware HLS probe through its one-byte Range fallback.
+                    exchange.sendResponseHeaders(405, -1)
+                    return@use
+                }
+                if (exchange.requestHeaders.getFirst("Range") == "bytes=0-0") {
+                    exchange.responseHeaders.add("Content-Range", "bytes 0-0/${bytes.size}")
+                    exchange.sendResponseHeaders(206, 1)
+                    exchange.responseBody.write(bytes[0].toInt())
+                    return@use
+                }
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.write(bytes)
+            }
+        }
+        server.start()
+        try {
+            val client = soundCloudMediaHttpClient { it.host == "127.0.0.1" }
+            val url = "http://127.0.0.1:${server.address.port}/hls/master.m3u8"
+            val stream = SoundCloudHlsInputStream(url, emptyMap(), client)
+            assertPcm("soundcloud-hls", AudioDecoder(stream, Int.MAX_VALUE - 8), 44_100)
+
+            val seekStream = SoundCloudHlsInputStream(url, emptyMap(), client)
+            val seekDecoder = AudioDecoder(seekStream, Int.MAX_VALUE - 8)
+            try {
+                assertEquals(44_100, seekDecoder.sampleRate)
+                repeat(10) { assertTrue(seekDecoder.readPCMFrame() != null) }
+                val beforeSeekMs = seekDecoder.getCurrentPosition()
+                seekDecoder.seekTo(1_200)
+                val seekPositionMs = seekDecoder.getCurrentPosition()
+                var samples = 0L
+                while (true) {
+                    val pcm = seekDecoder.readPCMFrame() ?: break
+                    samples += pcm.size / (Short.SIZE_BYTES * seekDecoder.audioChannels)
+                }
+                val seconds = samples.toDouble() / seekDecoder.sampleRate
+                assertTrue(seekPositionMs > beforeSeekMs, "SoundCloud HLS seek did not advance: $beforeSeekMs -> $seekPositionMs")
+                assertTrue(seconds in 0.6..1.0, "SoundCloud HLS seek decoded $seconds seconds instead of about 0.8")
+            } finally {
+                seekDecoder.close()
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun soundCloudMediaClientRejectsUntrustedRedirect() {
+        val secretHits = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                if (exchange.requestURI.path == "/start") {
+                    exchange.responseHeaders.add("Location", "http://localhost:${server.address.port}/secret")
+                    exchange.sendResponseHeaders(302, -1)
+                } else {
+                    secretHits.incrementAndGet()
+                    exchange.sendResponseHeaders(200, 0)
+                }
+            }
+        }
+        server.start()
+        try {
+            val client = soundCloudMediaHttpClient { it.host == "127.0.0.1" }
+            val request = Request.Builder().url("http://127.0.0.1:${server.address.port}/start").build()
+            assertFailsWith<IOException> { client.newCall(request).execute().use {} }
+            assertEquals(0, secretHits.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun soundCloudEndpointValidationOnlyTrustsSoundCloudHttpsHosts() {
+        assertTrue(isTrustedSoundCloudMediaEndpoint("https://cf-media.sndcdn.com/stream".toHttpUrl()))
+        assertTrue(isTrustedSoundCloudMediaEndpoint("https://cf-hls-media.sndcdn.com/playlist/abc/playlist.m3u8".toHttpUrl()))
+        assertTrue(isTrustedSoundCloudMediaEndpoint("https://api-v2.soundcloud.com/media/abc".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("http://cf-media.sndcdn.com/stream".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://cf-media.sndcdn.com.evil.example/stream".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://evilsndcdn.com/stream".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://user@cf-media.sndcdn.com/stream".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://cf-media.sndcdn.com:8443/stream".toHttpUrl()))
     }
 
     private fun assertPcm(

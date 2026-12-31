@@ -44,7 +44,8 @@ private fun isRemoteMediaInputStream(stream: InputStream): Boolean =
     stream is HttpRangeInputStream ||
         stream is SabrInputStream ||
         stream is ProxyMediaStreamInput ||
-        stream is LoopingVideoInput
+        stream is LoopingVideoInput ||
+        stream is SoundCloudHlsInputStream
 
 /**
  * Opens remote media through the proxy-aware OkHttp client when the built-in proxy is enabled or
@@ -118,7 +119,11 @@ internal fun openDesktopProxyMediaInput(
 
 private fun proxyMediaHttpClient(url: String): OkHttpClient {
     val httpUrl = url.toHttpUrlOrNull() ?: return sharedOkHttpClient
-    return if (isTrustedDirectMediaEndpoint(httpUrl)) directMediaHttpClient else sharedOkHttpClient
+    return when {
+        isTrustedDirectMediaEndpoint(httpUrl) -> directMediaHttpClient
+        isTrustedSoundCloudMediaEndpoint(httpUrl) -> soundCloudMediaClient
+        else -> sharedOkHttpClient
+    }
 }
 
 private fun isHlsMediaUrl(url: String): Boolean {
