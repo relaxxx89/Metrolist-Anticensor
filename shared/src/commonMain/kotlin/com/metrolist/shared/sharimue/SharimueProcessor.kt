@@ -74,7 +74,7 @@ private const val TRACK_ENV_RELEASE_SECONDS = 0.25f
 private const val OVERLAY_ENV_ATTACK_SECONDS = 0.005f
 private const val OVERLAY_ENV_RELEASE_SECONDS = 0.15f
 private const val OVERLAY_LIMIT_RELEASE_SECONDS = 0.20f
-private const val OVERLAY_TRACK_RATIO = 0.7f
+private const val OVERLAY_TRACK_RATIO = 1.1f
 private const val OVERLAY_TRACK_RATIO_SQ = OVERLAY_TRACK_RATIO * OVERLAY_TRACK_RATIO
 private val MIN_TRACK_ENERGY = dbToLinear(-50f).let { it * it }
 private const val ENERGY_EPS = 1e-12f
@@ -1174,7 +1174,7 @@ class SharimueProcessor {
         val rmsDb = sample.def.rmsDb
         var gain = if (rmsDb.isFinite()) dbToLinear(targetDb - rmsDb) else 1f
         if (!gain.isFinite()) gain = 1f
-        gain = gain.coerceIn(0.01f, 4f)
+        gain = gain.coerceIn(0.01f, 8f)
         if (category == SharimueSampleCategory.HIT) {
             val peak = sample.peak
             if (peak > 0.01f) {
