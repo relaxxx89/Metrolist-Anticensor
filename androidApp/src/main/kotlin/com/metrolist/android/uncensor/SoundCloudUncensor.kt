@@ -539,8 +539,8 @@ internal object SoundCloudUncensor {
                 compareByDescending<ScTrack> { track -> track.media.transcodings.any { isPlayableTranscoding(it) && !it.snipped } }
                     .thenByDescending { durationTier(it, expectedMs) }
                     .thenByDescending { allowReupload && UncensorMatcher.hasUncensoredTag(it.title.orEmpty()) }
-                    .thenByDescending { it.playback_count ?: 0 }
-                    .thenByDescending { it.likes_count ?: 0 },
+                    .thenByDescending { it.playback_count ?: 0L }
+                    .thenByDescending { it.likes_count ?: 0L },
             )
     }
 
