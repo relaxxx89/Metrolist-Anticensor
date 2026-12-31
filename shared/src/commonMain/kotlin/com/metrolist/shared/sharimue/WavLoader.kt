@@ -7,9 +7,7 @@
 
 package com.metrolist.shared.sharimue
 
-import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.utils.Logger
-import kotlinx.coroutines.CancellationException
 
 class SharimueLoadedSample(
     val def: SharimueSampleDef,
@@ -90,16 +88,10 @@ fun parseWavPcm16(
     return SharimueLoadedSample(def = def, samples = samples, sampleRate = sampleRate, peak = peak)
 }
 
-suspend fun loadSharimueSample(def: SharimueSampleDef): SharimueLoadedSample? {
-    val bytes =
-        try {
-            Res.readBytes(def.file)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            Logger.w("Sharimue", "Cannot read ${def.file}", error)
-            return null
-        }
+fun loadSharimueSample(
+    def: SharimueSampleDef,
+    bytes: ByteArray,
+): SharimueLoadedSample? {
     val sample = parseWavPcm16(bytes, def)
     if (sample == null) Logger.w("Sharimue", "Invalid PCM16 sample: ${def.file}")
     return sample

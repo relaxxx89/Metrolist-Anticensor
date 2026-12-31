@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Pack Sharimue WAV samples into one resource file and verify the package.
+
+The manifest order in SharimueBankManifest.kt defines the order of the samples in
+bank.bin and in the generated SharimueBankIndex.kt. Running without arguments packs
+WAVs from shared/src/commonMain/composeResources/files/sharimue/ into bank.bin and
+regenerates the index. --verify checks the index, bank size, per-sample checksums
+against source WAVs when present (or an unpack/repack round trip when they are not),
+and --unpack restores the WAVs from bank.bin into the given directory.
+"""
+
+import argparse
+import hashlib
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "shared/src/commonMain/kotlin/com/metrolist/shared/sharimue/SharimueBankManifest.kt"
+INDEX = ROOT / "shared/src/commonMain/kotlin/com/metrolist/shared/sharimue/SharimueBankIndex.kt"
+RESOURCE_DIR = ROOT / "shared/src/commonMain/composeResources/files/sharimue"
+BANK = RESOURCE_DIR / "bank.bin"
+RESOURCE_PREFIX = "files/sharimue/"
+
+SAMPLE_PATTERN = re.compile(
+    r'SharimueSampleDef\(\s*"([^"]+)"\s*,\s*SharimueSampleCategory\.([A-Z_]+)\s*,\s*(-?\d+(?:\.\d+)?)f\s*,?\s*\)'
+)
+INDEX_SIZE_PATTERN = re.compile(r"const val BANK_SIZE: Int = (\d+)")
+INDEX_SHA_PATTERN = re.compile(r'const val BANK_SHA256: String = "([0-9a-f]{64})"')
+INDEX_ARRAY_PATTERN = r"val {name}: IntArray =\s*intArrayOf\(([^)]*)\)"
+
+
+class PackError(Exception):
+    pass
+
+
+def display_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
+def parse_manifest() -> list[str]:
+    if not MANIFEST.is_file():
+        raise PackError(f"missing manifest: {display_path(MANIFEST)}")
+    text = MANIFEST.read_text(encoding="utf-8")
+    match = re.search(r"object\s+SharimueBankManifest\s*\{", text)
+    if not match:
+        raise PackError(f"cannot find SharimueBankManifest object in {display_path(MANIFEST)}")
+    body = text[match.end() :]
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body)
+    entries = SAMPLE_PATTERN.findall(body)
+    declarations = body.count("SharimueSampleDef(")
+    if not entries:
+        raise PackError("SharimueBankManifest has no SharimueSampleDef entries")
+    if len(entries) != declarations:
+        raise PackError(
+            f"could not parse every SharimueSampleDef in manifest: {declarations} declarations, "
+            f"{len(entries)} parsed"
+        )
+    names = []
+    seen = set()
+    for path, _category, _rms in entries:
+        if not path.startswith(RESOURCE_PREFIX) or not path.endswith(".wav"):
+            raise PackError(f"manifest sample is not a WAV under {RESOURCE_PREFIX}: {path}")
+        name = path[len(RESOURCE_PREFIX) :]
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise PackError(f"manifest sample must be a flat WAV file name under {RESOURCE_PREFIX}: {path}")
+        if name in seen:
+            raise PackError(f"duplicate manifest sample: {path}")
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def wav_length(data: bytes, name: str) -> int:
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise PackError(f"not a RIFF/WAVE file: {name}")
+    declared = int.from_bytes(data[4:8], "little") + 8
+    if declared != len(data):
+        raise PackError(f"WAV RIFF size mismatch in {name}: header says {declared}, file has {len(data)} bytes")
+    return len(data)
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def build_bank_from_wavs(directory: Path, names: list[str]) -> tuple[bytes, list[int], list[int]]:
+    if not directory.is_dir():
+        raise PackError(f"missing WAV directory: {display_path(directory)}")
+    present = {path.name for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".wav"}
+    expected = set(names)
+    missing = sorted(expected - present)
+    extra = sorted(present - expected)
+    if missing:
+        raise PackError(f"missing WAV files in {display_path(directory)}: {', '.join(missing[:5])}"
+                        + (f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""))
+    if extra:
+        raise PackError(f"WAV files not listed in manifest: {', '.join(extra[:5])}"
+                        + (f" (+{len(extra) - 5} more)" if len(extra) > 5 else ""))
+    chunks = []
+    offsets = []
+    lengths = []
+    total = 0
+    for name in names:
+        data = (directory / name).read_bytes()
+        length = wav_length(data, name)
+        offsets.append(total)
+        lengths.append(length)
+        chunks.append(data)
+        total += length
+    return b"".join(chunks), offsets, lengths
+
+
+def render_index(offsets: list[int], lengths: list[int], bank_sha: str) -> str:
+    lines = [
+        "// Generated by scripts/pack_sharimue_bank.py. Do not edit by hand.",
+        "package com.metrolist.shared.sharimue",
+        "",
+        "internal object SharimueBankIndex {",
+        f"    const val BANK_SIZE: Int = {sum(lengths)}",
+        f'    const val BANK_SHA256: String = "{bank_sha}"',
+        "    val offsets: IntArray =",
+        "        intArrayOf(",
+    ]
+    lines.extend(f"            {offset}," for offset in offsets)
+    lines.extend(["        )", "    val lengths: IntArray =", "        intArrayOf("])
+    lines.extend(f"            {length}," for length in lengths)
+    lines.extend(["        )", "}", ""])
+    return "\n".join(lines)
+
+
+def parse_index() -> tuple[int, str, list[int], list[int]]:
+    if not INDEX.is_file():
+        raise PackError(f"missing generated index: {display_path(INDEX)}")
+    text = INDEX.read_text(encoding="utf-8")
+    size_match = INDEX_SIZE_PATTERN.search(text)
+    sha_match = INDEX_SHA_PATTERN.search(text)
+    offsets_match = re.search(INDEX_ARRAY_PATTERN.format(name="offsets"), text, re.S)
+    lengths_match = re.search(INDEX_ARRAY_PATTERN.format(name="lengths"), text, re.S)
+    if not (size_match and sha_match and offsets_match and lengths_match):
+        raise PackError(f"cannot parse {display_path(INDEX)}")
+    bank_size = int(size_match.group(1))
+    bank_sha = sha_match.group(1)
+    offsets = [int(value) for value in re.findall(r"-?\d+", offsets_match.group(1))]
+    lengths = [int(value) for value in re.findall(r"-?\d+", lengths_match.group(1))]
+    expected = render_index(offsets, lengths, bank_sha)
+    if text != expected:
+        raise PackError(f"{display_path(INDEX)} is out of date; run python3 scripts/pack_sharimue_bank.py")
+    return bank_size, bank_sha, offsets, lengths
+
+
+def validate_index(
+    names: list[str],
+    bank_size: int,
+    bank_sha: str,
+    offsets: list[int],
+    lengths: list[int],
+    bank: bytes,
+) -> None:
+    if len(offsets) != len(names) or len(lengths) != len(names):
+        raise PackError(
+            f"index count does not match manifest: offsets={len(offsets)}, lengths={len(lengths)}, "
+            f"manifest={len(names)}"
+        )
+    expected_offset = 0
+    for index, (offset, length) in enumerate(zip(offsets, lengths)):
+        if offset != expected_offset:
+            raise PackError(
+                f"index offset mismatch for {names[index]}: index has {offset}, expected {expected_offset}"
+            )
+        if length <= 0:
+            raise PackError(f"index length must be positive for {names[index]}: {length}")
+        expected_offset += length
+    if expected_offset != bank_size:
+        raise PackError(f"index lengths sum to {expected_offset}, BANK_SIZE is {bank_size}")
+    if len(bank) != bank_size:
+        raise PackError(f"bank.bin is {len(bank)} bytes, index expects {bank_size}")
+    if sha256(bank) != bank_sha:
+        raise PackError(f"bank.bin sha256 does not match BANK_SHA256 in {display_path(INDEX)}")
+
+
+def scan_bank_slices(bank: bytes) -> tuple[list[int], list[int]]:
+    offsets = []
+    lengths = []
+    position = 0
+    while position < len(bank):
+        remaining = len(bank) - position
+        if remaining < 12 or bank[position : position + 4] != b"RIFF" or bank[position + 8 : position + 12] != b"WAVE":
+            raise PackError(f"bank.bin has no RIFF/WAVE sample header at offset {position}")
+        length = int.from_bytes(bank[position + 4 : position + 8], "little") + 8
+        if length < 12 or position + length > len(bank):
+            raise PackError(f"bank.bin sample at offset {position} declares {length} bytes, bank has {remaining}")
+        offsets.append(position)
+        lengths.append(length)
+        position += length
+    return offsets, lengths
+
+
+def pack() -> None:
+    names = parse_manifest()
+    bank, offsets, lengths = build_bank_from_wavs(RESOURCE_DIR, names)
+    bank_sha = sha256(bank)
+    index_text = render_index(offsets, lengths, bank_sha)
+    BANK.write_bytes(bank)
+    INDEX.write_text(index_text, encoding="utf-8")
+    print(
+        f"Packed {len(names)} samples into {display_path(BANK)} "
+        f"({len(bank)} bytes, sha256 {bank_sha})"
+    )
+
+
+def verify() -> None:
+    names = parse_manifest()
+    bank_size, bank_sha, offsets, lengths = parse_index()
+    if not BANK.is_file():
+        raise PackError(f"missing bank: {display_path(BANK)}")
+    bank = BANK.read_bytes()
+    validate_index(names, bank_size, bank_sha, offsets, lengths, bank)
+    scanned_offsets, scanned_lengths = scan_bank_slices(bank)
+    if scanned_offsets != offsets or scanned_lengths != lengths:
+        raise PackError("bank.bin sample boundaries do not match SharimueBankIndex")
+    if len(scanned_offsets) != len(names):
+        raise PackError(f"bank.bin contains {len(scanned_offsets)} samples, manifest lists {len(names)}")
+
+    source_wavs = sorted(path.name for path in RESOURCE_DIR.iterdir() if path.is_file() and path.suffix.lower() == ".wav")
+    if source_wavs:
+        rebuilt, expected_offsets, expected_lengths = build_bank_from_wavs(RESOURCE_DIR, names)
+        if expected_offsets != offsets or expected_lengths != lengths:
+            raise PackError("SharimueBankIndex offsets/lengths do not match source WAV files")
+        if sha256(rebuilt) != bank_sha or rebuilt != bank:
+            raise PackError("bank.bin does not match the source WAV files")
+        for name, offset, length in zip(names, offsets, lengths):
+            wav = (RESOURCE_DIR / name).read_bytes()
+            if sha256(wav) != sha256(bank[offset : offset + length]):
+                raise PackError(f"sample checksum mismatch against source WAV: {name}")
+        print(f"Verified {len(names)} samples against source WAVs ({len(bank)} bytes, sha256 {bank_sha})")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sharimue-verify-") as directory:
+        root = Path(directory)
+        for name, offset, length in zip(names, offsets, lengths):
+            (root / name).write_bytes(bank[offset : offset + length])
+        rebuilt, expected_offsets, expected_lengths = build_bank_from_wavs(root, names)
+        if expected_offsets != offsets or expected_lengths != lengths:
+            raise PackError("unpacked WAV lengths do not match SharimueBankIndex")
+        if len(rebuilt) != bank_size or sha256(rebuilt) != bank_sha or rebuilt != bank:
+            raise PackError("repacked bank does not match bank.bin")
+        for name, offset, length in zip(names, offsets, lengths):
+            unpacked = (root / name).read_bytes()
+            if sha256(unpacked) != sha256(bank[offset : offset + length]):
+                raise PackError(f"sample checksum mismatch after unpack: {name}")
+        if render_index(expected_offsets, expected_lengths, sha256(rebuilt)) != INDEX.read_text(encoding="utf-8"):
+            raise PackError(f"{display_path(INDEX)} does not match the repacked bank")
+    print(f"Verified {len(names)} samples by unpack/repack ({len(bank)} bytes, sha256 {bank_sha})")
+
+
+def unpack(directory: Path) -> None:
+    names = parse_manifest()
+    bank_size, bank_sha, offsets, lengths = parse_index()
+    if not BANK.is_file():
+        raise PackError(f"missing bank: {display_path(BANK)}")
+    bank = BANK.read_bytes()
+    validate_index(names, bank_size, bank_sha, offsets, lengths, bank)
+    scanned_offsets, scanned_lengths = scan_bank_slices(bank)
+    if scanned_offsets != offsets or scanned_lengths != lengths or len(scanned_offsets) != len(names):
+        raise PackError("bank.bin sample boundaries do not match SharimueBankIndex")
+    targets = [(directory / name, bank[offset : offset + length]) for name, offset, length in zip(names, offsets, lengths)]
+    existing = [path for path, _data in targets if path.exists()]
+    if existing:
+        raise PackError(f"refusing to overwrite existing file: {display_path(existing[0])}")
+    directory.mkdir(parents=True, exist_ok=True)
+    for path, data in targets:
+        path.write_bytes(data)
+    print(f"Unpacked {len(targets)} samples ({len(bank)} bytes) into {display_path(directory)}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="verify bank.bin and SharimueBankIndex.kt")
+    mode.add_argument("--unpack", metavar="DIR", help="restore WAV samples from bank.bin into DIR")
+    args = parser.parse_args()
+    try:
+        if args.verify:
+            verify()
+        elif args.unpack:
+            unpack(Path(args.unpack))
+        else:
+            pack()
+    except PackError as error:
+        print(f"error: {error}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
