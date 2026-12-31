@@ -36,7 +36,9 @@ import com.metrolist.android.uncensor.UncensorReplacementHistory
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.db.entities.toSongItem
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.advanced
 import com.metrolist.shared.generated.resources.fix3_clear_history
+import com.metrolist.shared.generated.resources.loading
 import com.metrolist.shared.generated.resources.local_uncensor
 import com.metrolist.shared.generated.resources.local_uncensor_auto_folder
 import com.metrolist.shared.generated.resources.local_uncensor_auto_stream
@@ -90,12 +92,11 @@ import com.metrolist.shared.generated.resources.uncensor_android_virtual_downloa
 import com.metrolist.shared.generated.resources.uncensor_android_virtual_empty
 import com.metrolist.shared.generated.resources.uncensor_android_virtual_progress
 import com.metrolist.shared.generated.resources.uncensor_android_virtual_title
+import com.metrolist.shared.generated.resources.uncensor_diag_sources
 import com.metrolist.shared.generated.resources.uncensor_manager_duration
 import com.metrolist.shared.generated.resources.uncensor_manager_excluded
 import com.metrolist.shared.generated.resources.uncensor_manager_matches_title
 import com.metrolist.shared.generated.resources.uncensor_manager_no_matches
-import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_local
-import com.metrolist.shared.generated.resources.uncensor_manager_now_playing_stream
 import com.metrolist.shared.generated.resources.uncensor_manager_reset_action
 import com.metrolist.shared.generated.resources.uncensor_manager_rules_empty
 import com.metrolist.shared.generated.resources.uncensor_manager_rules_title
@@ -108,6 +109,7 @@ import com.metrolist.shared.generated.resources.uncensor_rules_failed
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.settings.uncensorPlaybackLabel
 import com.metrolist.shared.uncensor.UncensorCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -261,56 +263,9 @@ internal fun UncensorSettingsSection() {
             }
         }
     var boundBusy by remember { mutableStateOf(false) }
-
-    SettingsSubScreenGroup(title = stringResource(Res.string.uncensor_android_setup_title)) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            val folderReady = folder.isNotBlank() || library.count > 0
-            val catalogReady = catalogCount > 0
-            val indexedReady = library.count > 0
-            SettingsSubScreenItemRow(
-                item =
-                    SettingsSubScreenItem(
-                        title =
-                            if (folderReady) {
-                                stringResource(Res.string.uncensor_android_setup_folder_ok, folderLabel)
-                            } else {
-                                stringResource(Res.string.uncensor_android_setup_folder_missing)
-                            },
-                        icon = if (folderReady) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Warning,
-                    ),
-                isFirst = true,
-                isLast = false,
-            )
-            SettingsSubScreenItemRow(
-                item =
-                    SettingsSubScreenItem(
-                        title =
-                            if (catalogReady) {
-                                stringResource(Res.string.uncensor_android_setup_catalog_ok, catalogCount)
-                            } else {
-                                stringResource(Res.string.uncensor_android_setup_catalog_missing)
-                            },
-                        icon = if (catalogReady) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Warning,
-                    ),
-                isFirst = false,
-                isLast = false,
-            )
-            SettingsSubScreenItemRow(
-                item =
-                    SettingsSubScreenItem(
-                        title =
-                            if (indexedReady) {
-                                stringResource(Res.string.uncensor_android_setup_indexed_ok, library.count)
-                            } else {
-                                stringResource(Res.string.uncensor_android_setup_indexed_missing)
-                            },
-                        icon = if (indexedReady) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Warning,
-                    ),
-                isFirst = false,
-                isLast = true,
-            )
-        }
-    }
+    var advancedExpanded by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
 
     SettingsSubScreenGroup(title = stringResource(Res.string.local_uncensor)) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -323,93 +278,23 @@ internal fun UncensorSettingsSection() {
                 )
             SettingsSubScreenItemRow(item = enableItem, isFirst = true, isLast = !enabled)
             if (enabled) {
-                val streamItem =
-                    switchSettingsItem(
-                        title = stringResource(Res.string.local_uncensor_auto_stream),
-                        description = stringResource(Res.string.local_uncensor_auto_stream_desc),
-                        checked = autoStream,
-                        onCheckedChange = { settings.localUncensorAutoStream = it },
-                    )
-                SettingsSubScreenItemRow(item = streamItem, isFirst = false, isLast = false)
-                SettingsSubScreenItemRow(
-                    item =
-                        switchSettingsItem(
-                            title = stringResource(Res.string.local_uncensor_extended),
-                            description = stringResource(Res.string.local_uncensor_extended_desc),
-                            checked = settings.localUncensorExtended,
-                            onCheckedChange = { settings.localUncensorExtended = it },
-                        ),
-                    isFirst = false,
-                    isLast = false,
-                )
+                val source = uncensorPlaybackLabel(currentResource, currentSong?.id, AndroidLocalUncensor.PROFILE_ID)
                 SettingsSubScreenItemRow(
                     item =
                         SettingsSubScreenItem(
-                            title = stringResource(Res.string.local_uncensor_folder),
+                            title = source ?: stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
                             description =
-                                stringResource(
-                                    Res.string.local_uncensor_folder_hint,
-                                    folderLabel,
-                                    library.count,
-                                ),
-                            onClick = { folderPicker.launch(null) },
-                        ),
-                    isFirst = false,
-                    isLast = folder.isBlank(),
-                )
-                if (folder.isNotBlank()) {
-                    SettingsSubScreenItemRow(
-                        item =
-                            SettingsSubScreenItem(
-                                title = stringResource(Res.string.local_uncensor_auto_folder),
-                                onClick = {
-                                    settings.localUncensorFolder = ""
-                                    AndroidLocalUncensor.requestRescan()
-                                },
-                            ),
-                        isFirst = false,
-                        isLast = false,
-                    )
-                }
-                SettingsSubScreenItemRow(
-                    item =
-                        SettingsSubScreenItem(
-                            title = stringResource(Res.string.local_uncensor_update),
-                            description =
-                                if (catalogCount == 0) {
-                                    stringResource(Res.string.local_uncensor_empty)
+                                if (source !=
+                                    null
+                                ) {
+                                    currentSong?.title
                                 } else {
-                                    stringResource(Res.string.local_uncensor_count, catalogCount)
+                                    stringResource(Res.string.uncensor_manager_stats_rules, manualCount, excludedCount)
                                 },
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        UncensorCatalog.refresh()
-                                        AndroidLocalUncensor.requestRescan()
-                                    } catch (error: CancellationException) {
-                                        throw error
-                                    } catch (_: Exception) {
-                                        showError(updateErrorText)
-                                    }
-                                }
-                            },
+                            wrapTitle = true,
                         ),
                     isFirst = false,
-                    isLast = false,
-                )
-                SettingsSubScreenItemRow(
-                    item =
-                        SettingsSubScreenItem(
-                            title = stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
-                            description =
-                                stringResource(
-                                    Res.string.uncensor_manager_stats_rules,
-                                    manualCount,
-                                    excludedCount,
-                                ),
-                        ),
-                    isFirst = false,
-                    isLast = currentSong == null,
+                    isLast = true,
                 )
             }
         }
@@ -417,61 +302,93 @@ internal fun UncensorSettingsSection() {
 
     if (!enabled) return
 
-    val coverageState by
-        produceState<CoverageUiState>(CoverageUiState(), catalog, folder, library.snapshotHash, rules) {
-            value =
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val songs =
-                            database
-                                .dao()
-                                .songsByRowIdAsc()
-                                .first()
-                                .map { it.toSongItem() }
-                        AndroidLocalUncensor.coverage(context, songs)
-                    }.fold(
-                        onSuccess = { CoverageUiState(loaded = true, coverage = it) },
-                        onFailure = { CoverageUiState(loaded = true, coverage = null) },
-                    )
-                }
-        }
-    val historyRevision by UncensorReplacementHistory.revision.collectAsState()
-    val history by
-        produceState<List<UncensorReplacementHistory.Entry>>(emptyList(), historyRevision) {
-            value = withContext(Dispatchers.IO) { UncensorReplacementHistory.entries(context) }
-        }
-
-    DiagnosticsSection(
-        coverageState = coverageState,
-        catalogCount = catalogCount,
-        library = library,
-        manualCount = manualCount,
-        excludedCount = excludedCount,
-    )
-    coverageState.coverage?.let { coverage -> VirtualCensoredSection(coverage) }
-
-    currentSong?.let { song ->
-        val isReplacement = currentResource?.let { AndroidLocalUncensor.isReplacement(it) && it.videoId == song.id } == true
-        if (isReplacement) {
-            SettingsSubScreenGroup {
+    SettingsSubScreenGroup(title = stringResource(Res.string.uncensor_diag_sources)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SettingsSubScreenItemRow(
+                item =
+                    switchSettingsItem(
+                        title = stringResource(Res.string.local_uncensor_auto_stream),
+                        description = stringResource(Res.string.local_uncensor_auto_stream_desc),
+                        checked = autoStream,
+                        onCheckedChange = { settings.localUncensorAutoStream = it },
+                    ),
+                isFirst = true,
+                isLast = false,
+            )
+            SettingsSubScreenItemRow(
+                item =
+                    SettingsSubScreenItem(
+                        title = stringResource(Res.string.local_uncensor_folder),
+                        description =
+                            stringResource(
+                                Res.string.local_uncensor_folder_hint,
+                                folderLabel,
+                                library.count,
+                            ),
+                        onClick = { folderPicker.launch(null) },
+                    ),
+                isFirst = false,
+                isLast = false,
+            )
+            if (folder.isNotBlank()) {
                 SettingsSubScreenItemRow(
                     item =
                         SettingsSubScreenItem(
-                            title = stringResource(Res.string.now_playing),
-                            description =
-                                stringResource(
-                                    if (currentResource?.profileId == AndroidLocalUncensor.PROFILE_ID) {
-                                        Res.string.uncensor_manager_now_playing_local
-                                    } else {
-                                        Res.string.uncensor_manager_now_playing_stream
-                                    },
-                                ),
+                            title = stringResource(Res.string.local_uncensor_auto_folder),
+                            onClick = {
+                                settings.localUncensorFolder = ""
+                                AndroidLocalUncensor.requestRescan()
+                            },
                         ),
-                    isFirst = true,
-                    isLast = true,
+                    isFirst = false,
+                    isLast = false,
                 )
             }
+            SettingsSubScreenItemRow(
+                item =
+                    SettingsSubScreenItem(
+                        title = stringResource(if (refreshing) Res.string.loading else Res.string.local_uncensor_update),
+                        enabled = !refreshing,
+                        description =
+                            if (catalogCount == 0) {
+                                stringResource(Res.string.local_uncensor_empty)
+                            } else {
+                                stringResource(Res.string.local_uncensor_count, catalogCount)
+                            },
+                        onClick = {
+                            refreshing = true
+                            scope.launch {
+                                try {
+                                    UncensorCatalog.refresh()
+                                    AndroidLocalUncensor.requestRescan()
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    showError(updateErrorText)
+                                } finally {
+                                    refreshing = false
+                                }
+                            }
+                        },
+                    ),
+                isFirst = false,
+                isLast = false,
+            )
+            SettingsSubScreenItemRow(
+                item =
+                    switchSettingsItem(
+                        title = stringResource(Res.string.local_uncensor_extended),
+                        description = stringResource(Res.string.local_uncensor_extended_desc),
+                        checked = settings.localUncensorExtended,
+                        onCheckedChange = { settings.localUncensorExtended = it },
+                    ),
+                isFirst = false,
+                isLast = true,
+            )
         }
+    }
+
+    currentSong?.let { song ->
         val rulePath = rules[song.id]
         val excluded = song.id in rules && rulePath == null
         val match by
@@ -493,7 +410,7 @@ internal fun UncensorSettingsSection() {
                     }
             }
         val ruleLabelText = ruleLabel
-        SettingsSubScreenGroup(title = stringResource(Res.string.local_uncensor)) {
+        SettingsSubScreenGroup(title = stringResource(Res.string.now_playing)) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 SettingsSubScreenItemRow(
                     item =
@@ -597,8 +514,111 @@ internal fun UncensorSettingsSection() {
         CloseMatchesSection(song, library, rules, boundBusy)
     }
 
-    ReplacementHistorySection(history)
+    SettingsSubScreenGroup {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            SettingsSubScreenItemRow(
+                item =
+                    SettingsSubScreenItem(
+                        title = stringResource(Res.string.advanced),
+                        description = stringResource(Res.string.uncensor_manager_rules_title),
+                        enabled = !downloading,
+                        icon =
+                            if (advancedExpanded) {
+                                MetrolistIcons.Outlined.KeyboardArrowUp
+                            } else {
+                                MetrolistIcons.Outlined.KeyboardArrowDown
+                            },
+                        onClick = { advancedExpanded = !advancedExpanded },
+                    ),
+                isFirst = true,
+                isLast = true,
+            )
+        }
+    }
 
+    if (!advancedExpanded) return
+
+    SettingsSubScreenGroup(title = stringResource(Res.string.uncensor_android_setup_title)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val folderReady = folder.isNotBlank() || library.count > 0
+            val catalogReady = catalogCount > 0
+            val indexedReady = library.count > 0
+            SettingsSubScreenItemRow(
+                item =
+                    SettingsSubScreenItem(
+                        title =
+                            if (folderReady) {
+                                stringResource(Res.string.uncensor_android_setup_folder_ok, folderLabel)
+                            } else {
+                                stringResource(Res.string.uncensor_android_setup_folder_missing)
+                            },
+                        icon = if (folderReady) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Warning,
+                    ),
+                isFirst = true,
+                isLast = false,
+            )
+            SettingsSubScreenItemRow(
+                item =
+                    SettingsSubScreenItem(
+                        title =
+                            if (catalogReady) {
+                                stringResource(Res.string.uncensor_android_setup_catalog_ok, catalogCount)
+                            } else {
+                                stringResource(Res.string.uncensor_android_setup_catalog_missing)
+                            },
+                        icon = if (catalogReady) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Warning,
+                    ),
+                isFirst = false,
+                isLast = false,
+            )
+            SettingsSubScreenItemRow(
+                item =
+                    SettingsSubScreenItem(
+                        title =
+                            if (indexedReady) {
+                                stringResource(Res.string.uncensor_android_setup_indexed_ok, library.count)
+                            } else {
+                                stringResource(Res.string.uncensor_android_setup_indexed_missing)
+                            },
+                        icon = if (indexedReady) MetrolistIcons.Outlined.CheckCircle else MetrolistIcons.Outlined.Warning,
+                    ),
+                isFirst = false,
+                isLast = true,
+            )
+        }
+    }
+
+    val coverageState by
+        produceState<CoverageUiState>(CoverageUiState(), catalog, folder, library.snapshotHash, rules) {
+            value =
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val songs =
+                            database
+                                .dao()
+                                .songsByRowIdAsc()
+                                .first()
+                                .map { it.toSongItem() }
+                        AndroidLocalUncensor.coverage(context, songs)
+                    }.fold(
+                        onSuccess = { CoverageUiState(loaded = true, coverage = it) },
+                        onFailure = { CoverageUiState(loaded = true, coverage = null) },
+                    )
+                }
+        }
+    val historyRevision by UncensorReplacementHistory.revision.collectAsState()
+    val history by
+        produceState<List<UncensorReplacementHistory.Entry>>(emptyList(), historyRevision) {
+            value = withContext(Dispatchers.IO) { UncensorReplacementHistory.entries(context) }
+        }
+
+    DiagnosticsSection(
+        coverageState = coverageState,
+        catalogCount = catalogCount,
+        library = library,
+        manualCount = manualCount,
+        excludedCount = excludedCount,
+    )
     RulesSection(
         rules = rules,
         currentSongId = currentSong?.id,
@@ -612,6 +632,8 @@ internal fun UncensorSettingsSection() {
         onExport = { exportRulesLauncher.launch(rulesFilename) },
         onImport = { importRulesLauncher.launch(arrayOf("application/json", "text/plain")) },
     )
+    coverageState.coverage?.let { coverage -> VirtualCensoredSection(coverage) { downloading = it } }
+    ReplacementHistorySection(history)
 }
 
 private data class CoverageUiState(
@@ -696,7 +718,10 @@ private fun DiagnosticsSection(
 }
 
 @Composable
-private fun VirtualCensoredSection(coverage: AndroidLocalUncensor.LibraryCoverage) {
+private fun VirtualCensoredSection(
+    coverage: AndroidLocalUncensor.LibraryCoverage,
+    onDownloading: (Boolean) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val missing = coverage.missingSongs
@@ -757,6 +782,7 @@ private fun VirtualCensoredSection(coverage: AndroidLocalUncensor.LibraryCoverag
                                         val targets = missing
                                         downloadState = VirtualDownloadState(1, targets.size, targets.first().title)
                                         scope.launch {
+                                            onDownloading(true)
                                             var succeeded = 0
                                             try {
                                                 for ((index, song) in targets.withIndex()) {
@@ -778,6 +804,7 @@ private fun VirtualCensoredSection(coverage: AndroidLocalUncensor.LibraryCoverag
                                                 }
                                             } finally {
                                                 downloadState = null
+                                                onDownloading(false)
                                             }
                                             AndroidLocalUncensor.requestRescan()
                                             Toast

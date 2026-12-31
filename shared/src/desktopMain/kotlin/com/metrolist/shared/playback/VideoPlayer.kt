@@ -6,7 +6,9 @@ import com.metrolist.shared.playback.ffmpeg.Frame
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
 import com.metrolist.shared.playback.ffmpeg.LoopingVideoInput
 import com.metrolist.shared.playback.ffmpeg.PlaybackPositionInput
+import com.metrolist.shared.playback.ffmpeg.desktopProxyRequiresOkHttpMedia
 import com.metrolist.shared.playback.ffmpeg.isTrustedDirectMediaEndpoint
+import com.metrolist.shared.playback.ffmpeg.openDesktopProxyMediaInput
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLevel
@@ -644,10 +646,31 @@ actual class VideoPlayer actual constructor(
     private fun createUrlFallbackGrabber(
         url: String,
         headers: Map<String, String>,
-    ): FFmpegFrameGrabber =
-        FFmpegFrameGrabber(url).apply {
-            configureVideoDecoder()
-            if (url.startsWith("http://") || url.startsWith("https://")) {
+    ): FFmpegFrameGrabber {
+        val remote = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+        if (remote && desktopProxyRequiresOkHttpMedia()) {
+            val input =
+                openDesktopProxyMediaInput(
+                    url = url,
+                    headers = headers,
+                    chunkSize = 4 * 1024 * 1024,
+                    prefetchAhead = true,
+                )
+            val maximumSize = if (input.seekable) Int.MAX_VALUE - 8 else 0
+            return try {
+                FFmpegFrameGrabber(input.stream, maximumSize).apply {
+                    configureVideoDecoder()
+                    options["probesize"] = "500000"
+                    options["analyzeduration"] = "500000"
+                }
+            } catch (error: Throwable) {
+                val _ = runCatching { input.stream.close() }
+                throw error
+            }
+        }
+        if (remote) {
+            return FFmpegFrameGrabber(url).apply {
+                configureVideoDecoder()
                 options["reconnect"] = "1"
                 options["reconnect_streamed"] = "1"
                 options["reconnect_delay_max"] = "5"
@@ -662,12 +685,13 @@ actual class VideoPlayer actual constructor(
                     ?.entries
                     ?.joinToString(separator = "\r\n", postfix = "\r\n") { "${it.key}: ${it.value}" }
                     ?.let { options["headers"] = it }
-
                 options["probesize"] = "500000"
                 options["analyzeduration"] = "500000"
                 applyEnvProxyOptions(options, url)
             }
         }
+        return FFmpegFrameGrabber(url).apply { configureVideoDecoder() }
+    }
 
     actual fun load(
         source: SeekableMediaSource,
@@ -747,6 +771,24 @@ actual class VideoPlayer actual constructor(
         var preparedGrabber: FFmpegFrameGrabber? = null
         return try {
             val g = createGrabber()?.also { preparedGrabber = it } ?: return false
+            if (source == null) {
+                val attached = g.mediaInputStream as? SeekableMediaSource
+                if (attached != null) {
+                    val attachedToCurrentAttempt =
+                        synchronized(lifecycleLock) {
+                            if (loadJobId == currentLoadJobId) {
+                                seekableSource = attached
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    if (!attachedToCurrentAttempt) {
+                        val _ = runCatching { attached.close() }
+                        return false
+                    }
+                }
+            }
             if (loadJobId != currentLoadJobId) return false
             g.apply {
                 pixelFormat = AV_PIX_FMT_BGRA

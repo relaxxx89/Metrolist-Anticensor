@@ -59,6 +59,7 @@ internal class IosMusicVideoSurfacePlayer(
         private set
     private var latestTargetPositionMs = 0L
     private var latestTargetUpdatedAt: TimeMark? = null
+    private var latestPlaybackSpeed = 1f
     private var userSeekPending = false
     val positionSynchronized: Boolean
         get() = seekLifecycle.positionSynchronized
@@ -196,12 +197,25 @@ internal class IosMusicVideoSurfacePlayer(
             userSeekPending = true
             seekLifecycle.markUnsynchronized()
         }
+        latestPlaybackSpeed = playbackSpeed
         latestTargetPositionMs = targetPositionMs
         latestTargetUpdatedAt = TimeSource.Monotonic.markNow()
         applyPendingSeek()
-        if (playing && player.rate != playbackSpeed) {
-            player.rate = playbackSpeed
-        } else if (!playing && player.rate != 0f) {
+        updatePlaybackRate(playing, playbackSpeed)
+    }
+
+    private fun updatePlaybackRate(
+        playing: Boolean,
+        playbackSpeed: Float,
+    ) {
+        if (closed) return
+        val canPlay =
+            playing &&
+                player.currentItem?.status == AVPlayerItemStatusReadyToPlay &&
+                seekLifecycle.positionSynchronized
+        if (canPlay) {
+            if (player.rate != playbackSpeed) player.rate = playbackSpeed
+        } else if (player.rate != 0f) {
             player.pause()
         }
     }
@@ -229,7 +243,7 @@ internal class IosMusicVideoSurfacePlayer(
 
     fun applyPendingSeek() {
         val itemReady = player.currentItem?.status == AVPlayerItemStatusReadyToPlay
-        if (closed || !itemReady || !foreground) return
+        if (closed || !itemReady || !foreground || latestTargetUpdatedAt == null) return
         if (seekLifecycle.seekInFlight) return
         val sinceLastSeekMs = seekCooldownStartedAt?.elapsedNow()?.inWholeMilliseconds
         if (sinceLastSeekMs != null && sinceLastSeekMs < SEEK_RETRY_COOLDOWN_MS && !userSeekPending) return
@@ -239,6 +253,7 @@ internal class IosMusicVideoSurfacePlayer(
         if (abs(currentMs - targetPositionMs) <= driftToleranceMs) {
             userSeekPending = false
             seekLifecycle.markSynchronized()
+            updatePlaybackRate(expectingProgress, latestPlaybackSpeed)
             return
         }
         if (!driftRetryPolicy.shouldRetry(userSeekPending)) {
@@ -248,9 +263,9 @@ internal class IosMusicVideoSurfacePlayer(
         userSeekPending = false
         val currentSeekGeneration = seekLifecycle.beginSeek() ?: return
         val target = CMTimeMakeWithSeconds(targetPositionMs / 1000.0, 600)
-        val zero = CMTimeMakeWithSeconds(0.0, 600)
+        val tolerance = CMTimeMakeWithSeconds(SEEK_TOLERANCE_MS / 1000.0, 600)
         val seekStartedAt = TimeSource.Monotonic.markNow()
-        player.seekToTime(target, toleranceBefore = zero, toleranceAfter = zero) { finished ->
+        player.seekToTime(target, toleranceBefore = tolerance, toleranceAfter = tolerance) { finished ->
             if (!seekLifecycle.isCurrentSeek(currentSeekGeneration)) return@seekToTime
             val seekDurationMs = seekStartedAt.elapsedNow().inWholeMilliseconds
             val currentPositionMs = (CMTimeGetSeconds(player.currentTime()) * 1000.0).toLong()
@@ -281,6 +296,8 @@ internal class IosMusicVideoSurfacePlayer(
                     driftRecoveryFailed = true
                     return@seekToTime
                 }
+            } else {
+                updatePlaybackRate(expectingProgress, latestPlaybackSpeed)
             }
             if (userSeekPending) {
                 seekCooldownStartedAt = null
@@ -344,6 +361,7 @@ internal class IosMusicVideoSurfacePlayer(
         const val SEEK_POST_SEEK_DRIFT_TOLERANCE_MS = 1_500L
         const val SEEK_USER_TARGET_CHANGE_TOLERANCE_MS = 1_500L
         const val SEEK_RETRY_COOLDOWN_MS = 2_000L
+        const val SEEK_TOLERANCE_MS = 250L
         const val MAX_SLOW_SEEK_CORRECTIONS = 2
     }
 

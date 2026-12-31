@@ -70,8 +70,6 @@ import com.metrolist.shared.generated.resources.uncensor_manager_rules_empty
 import com.metrolist.shared.generated.resources.uncensor_manager_rules_title
 import com.metrolist.shared.generated.resources.uncensor_manager_search_hint
 import com.metrolist.shared.generated.resources.uncensor_manager_selected
-import com.metrolist.shared.generated.resources.uncensor_manager_stats
-import com.metrolist.shared.generated.resources.uncensor_manager_stats_rules
 import com.metrolist.shared.generated.resources.uncensor_manager_stop_preview
 import com.metrolist.shared.generated.resources.uncensor_manager_use
 import com.metrolist.shared.model.SongItem
@@ -104,7 +102,10 @@ private data class DownloadAllProgress(
 )
 
 @Composable
-private fun LocalUncensorVirtualLibrary(busy: Boolean) {
+private fun LocalUncensorVirtualLibrary(
+    busy: Boolean,
+    onDownloading: (Boolean) -> Unit,
+) {
     val settings = Settings.shared
     val library by LocalUncensor.library.collectAsState()
     val catalog = settings.localUncensorCatalog
@@ -167,23 +168,28 @@ private fun LocalUncensorVirtualLibrary(busy: Boolean) {
             if (!busy && activeProgress == null) {
                 summary = null
                 scope.launch {
-                    var done = 0
-                    var failed = 0
-                    for ((index, song) in missing.withIndex()) {
-                        progress = DownloadAllProgress(index, missing.size, song.title)
-                        val file =
-                            try {
-                                SoundCloudUncensor.download(song, LocalUncensor.downloadDir)
-                            } catch (error: CancellationException) {
-                                throw error
-                            } catch (_: Exception) {
-                                null
-                            }
-                        if (file != null) done++ else failed++
+                    onDownloading(true)
+                    try {
+                        var done = 0
+                        var failed = 0
+                        for ((index, song) in missing.withIndex()) {
+                            progress = DownloadAllProgress(index, missing.size, song.title)
+                            val file =
+                                try {
+                                    SoundCloudUncensor.download(song, LocalUncensor.downloadDir)
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            if (file != null) done++ else failed++
+                        }
+                        summary = done to failed
+                        revision++
+                    } finally {
+                        progress = null
+                        onDownloading(false)
                     }
-                    progress = null
-                    summary = done to failed
-                    revision++
                 }
             }
         },
@@ -223,27 +229,10 @@ internal fun LocalUncensorManager(
     song: SongItem?,
     busy: Boolean,
     perform: (StringResource, suspend () -> Unit) -> Unit,
+    onDownloading: (Boolean) -> Unit,
 ) {
     val settings = Settings.shared
-    val library by LocalUncensor.library.collectAsState()
     val rules = remember(settings.localUncensorRules) { LocalUncensor.rules() }
-    val manualCount = rules.values.count { it != null }
-    val excludedCount = rules.values.count { it == null }
-
-    // Switching songs or leaving settings always releases any preview output.
-    DisposableEffect(song?.id) {
-        onDispose { LocalUncensorPreviewPlayer.stop() }
-    }
-    // Preview may only sound while the main player is paused.
-    LaunchedEffect(PlayerState.isPlaying) {
-        if (PlayerState.isPlaying) LocalUncensorPreviewPlayer.stop()
-    }
-
-    StorageSettingRow(
-        title = stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
-        subtitle = stringResource(Res.string.uncensor_manager_stats_rules, manualCount, excludedCount),
-        isLast = false,
-    )
 
     var query by remember { mutableStateOf("") }
     val visibleRules =
@@ -335,11 +324,7 @@ internal fun LocalUncensorManager(
         }
     }
 
-    if (song != null) {
-        LocalUncensorMatches(song, library, rules, busy, perform)
-    }
-
-    LocalUncensorVirtualLibrary(busy)
+    LocalUncensorVirtualLibrary(busy, onDownloading)
 
     val journal by LocalUncensorJournal.entries.collectAsState()
     StorageSettingRow(
@@ -355,23 +340,33 @@ internal fun LocalUncensorManager(
             remember {
                 DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withLocale(Locale.getDefault())
             }
+        val entries = journal.drop(1).take(4)
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 180.dp)) {
-            items(journal.drop(1).take(4), key = { "${it.title}-${it.playedAtMs}" }) { entry ->
+            items(entries.size) { index ->
+                val entry = entries[index]
                 val time = formatter.format(Instant.ofEpochMilli(entry.playedAtMs).atZone(ZoneId.systemDefault()))
-                StorageSettingRow(title = entry.title, subtitle = time)
+                StorageSettingRow(title = entry.title, subtitle = time, isLast = index == entries.lastIndex)
             }
         }
     }
 }
 
 @Composable
-private fun LocalUncensorMatches(
+internal fun LocalUncensorMatches(
     song: SongItem,
     library: LocalUncensor.Library,
     rules: Map<String, String?>,
     busy: Boolean,
     perform: (StringResource, suspend () -> Unit) -> Unit,
 ) {
+    // Switching songs or leaving settings always releases any preview output.
+    DisposableEffect(song.id) {
+        onDispose { LocalUncensorPreviewPlayer.stop() }
+    }
+    // Preview may only sound while the main player is paused.
+    LaunchedEffect(PlayerState.isPlaying) {
+        if (PlayerState.isPlaying) LocalUncensorPreviewPlayer.stop()
+    }
     val songDuration = song.duration
     val matches by produceState<List<CloseMatch>>(emptyList(), song.id, library) {
         value =
@@ -424,7 +419,7 @@ private fun LocalUncensorMatches(
         StorageSettingRow(title = stringResource(Res.string.uncensor_manager_preview_unavailable))
     }
     if (matches.isEmpty()) {
-        StorageSettingRow(title = stringResource(Res.string.uncensor_manager_no_matches), isLast = false)
+        StorageSettingRow(title = stringResource(Res.string.uncensor_manager_no_matches), isLast = true)
         return
     }
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {

@@ -123,6 +123,7 @@ import com.metrolist.shared.ui.menu.blockArtistMenuAction
 import com.metrolist.shared.ui.menu.dislikeMenuAction
 import com.metrolist.shared.ui.menu.equalizerMenuAction
 import com.metrolist.shared.ui.menu.rememberDeleteUploadAction
+import com.metrolist.shared.ui.menu.rememberSharimueAction
 import com.metrolist.shared.ui.menu.songPrimaryActions
 import com.metrolist.shared.ui.menu.suggestToHostMenuAction
 import com.metrolist.shared.ui.menu.tempoPitchMenuAction
@@ -199,6 +200,15 @@ fun PlayerMenu(
     val isTv = LocalIsTv.current
     val menuSheetState = rememberModalSheetState()
     var showPlaybackSpeed by remember { mutableStateOf(false) }
+    val sharimueAction =
+        rememberSharimueAction(
+            available =
+                playerConnection
+                    ?.castState
+                    ?.collectAsState()
+                    ?.value
+                    ?.isConnected != true && onPlaybackPitchChange != null,
+        )
     var showEqualizer by remember { mutableStateOf(false) }
     val playerSession = LocalPlayerSession.current
     var showSleepTimer by remember { mutableStateOf(false) }
@@ -599,6 +609,7 @@ fun PlayerMenu(
                                                 }
                                             }),
                                             tempoPitchMenuAction(Settings.shared.varispeed) { showPlaybackSpeed = true },
+                                            sharimueAction,
                                             playerSession?.takeUnless { isGuest || hasSleepTimerButton }?.let {
                                                 PlayerMenuAction(
                                                     icon = MetrolistIcons.Outlined.Bedtime,

@@ -34,6 +34,7 @@ import com.metrolist.shared.playback.InstantSilenceDetector
 import com.metrolist.shared.playback.PlaybackSeekSource
 import com.metrolist.shared.playback.instantSilenceSeekTarget
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.sharimue.SharimueProcessor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -62,7 +63,9 @@ internal class SilenceSkippingSupport(
 ) {
     @Volatile var audioOffloadPreferences: AudioOffloadPreferences = AudioOffloadPreferences.DEFAULT
     private val mixing get() = splice?.mixing == true
-    private val skipSilence get() = !mixing && Settings.shared.skipSilence
+
+    // Silence skipping and instant detection cannot read sharimue output: silence cuts and replays look like gaps.
+    private val skipSilence get() = !mixing && Settings.shared.skipSilence && !Settings.shared.sharimueEnabled
 
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private val detector = SilenceDetectorAudioProcessor()
@@ -75,6 +78,11 @@ internal class SilenceSkippingSupport(
 
     @Volatile private var playbackEffects: PlaybackEffectAudioProcessor? = null
 
+    @Volatile private var sharimue: SharimueAudioProcessor? = null
+
+    // Owned here so track changes can reach it before the audio sink is built.
+    val sharimueProcessor: SharimueProcessor = SharimueProcessor()
+
     @Volatile
     var audioOutputDetails: Map<String, String> = emptyMap()
         private set
@@ -82,7 +90,11 @@ internal class SilenceSkippingSupport(
     fun pollPlaybackHead(): PlaybackHeadSample? = audioPositionDiagnostics.pollPlaybackHead()
 
     fun audioDiagnosticDetails(): Map<String, String> =
-        positionDiagnostics + audioOutputDetails + equalizer?.diagnosticDetails().orEmpty() + playbackEffects?.diagnosticDetails().orEmpty()
+        positionDiagnostics +
+            audioOutputDetails +
+            equalizer?.diagnosticDetails().orEmpty() +
+            playbackEffects?.diagnosticDetails().orEmpty() +
+            sharimue?.diagnosticDetails().orEmpty()
 
     val renderersFactory =
         object : DefaultRenderersFactory(context) {
@@ -94,13 +106,15 @@ internal class SilenceSkippingSupport(
                 val equalizer = EqualizerAudioProcessor().also { this@SilenceSkippingSupport.equalizer = it }
                 val playbackEffects =
                     PlaybackEffectAudioProcessor().also { this@SilenceSkippingSupport.playbackEffects = it }
+                val sharimue =
+                    SharimueAudioProcessor(this@SilenceSkippingSupport.sharimueProcessor).also { this@SilenceSkippingSupport.sharimue = it }
                 val sink =
                     pitchSafeAudioSink(
                         context,
                         enableAudioOutputPlaybackParams,
                         playoutTracker.wrap(
                             musicAudioProcessorChain(
-                                *listOfNotNull(splice, splice?.resampler, equalizer, playbackEffects).toTypedArray(),
+                                *listOfNotNull(splice, splice?.resampler, equalizer, sharimue, playbackEffects).toTypedArray(),
                                 *extraProcessors,
                                 detector,
                             ),

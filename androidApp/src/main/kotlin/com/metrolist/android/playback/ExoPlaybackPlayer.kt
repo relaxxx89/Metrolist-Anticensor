@@ -491,6 +491,7 @@ class ExoPlaybackPlayer(
                         val persistable =
                             EqualizerProfiles.configuration.isIdentity &&
                                 !Settings.shared.playbackEffectConfig.isActive &&
+                                !Settings.shared.sharimueEnabled &&
                                 Settings.shared.audioBoostDb == 0f &&
                                 Settings.shared.playbackSpeed == 1f &&
                                 Settings.shared.playbackPitch == 1f
@@ -1020,6 +1021,8 @@ class ExoPlaybackPlayer(
                     currentInstance = instanceCounter.incrementAndGet()
                     eofInstance = currentInstance
                     lastEofInstance = 0L
+                    // Repeat-one keeps the same media period, unlike a normal item transition.
+                    silenceSupport[source]?.sharimueProcessor?.onTrackStarted(currentResource?.videoId)
                     minimumPositionMs = newPosition.positionMs.coerceAtLeast(0L)
                     _currentPosition.value = minimumPositionMs
                     _bufferedPosition.value = exo.bufferedPosition.coerceAtLeast(0L)
@@ -1204,7 +1207,7 @@ class ExoPlaybackPlayer(
                     Triple(
                         Settings.shared.audioNormalization,
                         Settings.shared.loudnessLevel,
-                        Settings.shared.playbackEffectConfig,
+                        Settings.shared.playbackEffectConfig to Settings.shared.sharimueEnabled,
                     ),
                 )
             }.combine(AudioSpectrumMeter.hasConsumers) { _, _ -> Unit }
@@ -2473,6 +2476,7 @@ class ExoPlaybackPlayer(
                     audioResourceAvailable = resource != null,
                     outputFailed = offloadFailed,
                     playbackEffectsActive = Settings.shared.playbackEffectConfig.isActive,
+                    sharimueEnabled = Settings.shared.sharimueEnabled,
                 ).canOffload
         val requireGapless =
             nextPlaylistIndex != C.INDEX_UNSET &&

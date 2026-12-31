@@ -457,32 +457,37 @@ fun TempoPitchControls(
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             ) {
-                Row(
+                Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = stringResource(Res.string.tempo_pitch_mode_applied, modeLabel),
                         style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    TextButton(
-                        onClick = {
-                            val snapshot = applied.snapshot
-                            onSpeedChange(snapshot.speed)
-                            onPitchChange?.invoke(snapshot.pitch)
-                            Settings.shared.applyPlaybackEffectConfig(snapshot.effects)
-                            appliedMode = null
-                        },
-                        shapes = ButtonDefaults.shapes(),
-                    ) { Text(stringResource(Res.string.tempo_pitch_mode_undo)) }
-                    TextButton(
-                        onClick = {
-                            presetName.setTextAndPlaceCursorAtEnd("")
-                            savingPreset = true
-                        },
-                        shapes = ButtonDefaults.shapes(),
-                    ) { Text(stringResource(Res.string.tempo_pitch_save_preset)) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val snapshot = applied.snapshot
+                                onSpeedChange(snapshot.speed)
+                                onPitchChange?.invoke(snapshot.pitch)
+                                Settings.shared.applyPlaybackEffectConfig(snapshot.effects)
+                                appliedMode = null
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                        ) { Text(stringResource(Res.string.tempo_pitch_mode_undo)) }
+                        TextButton(
+                            onClick = {
+                                presetName.setTextAndPlaceCursorAtEnd("")
+                                savingPreset = true
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                        ) { Text(stringResource(Res.string.tempo_pitch_save_preset)) }
+                    }
                 }
             }
         }

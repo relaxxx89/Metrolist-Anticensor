@@ -30,6 +30,15 @@ class LiveLoudnessNormalizer(
     val integratedLoudnessLufs: Double?
         get() = if (gatedSeconds >= MIN_GATED_SECONDS) integratedLufs else null
 
+    // The integrated history still contains the remix after the user turns it off.
+    private var containsRemix = false
+    val originalLoudnessLufs: Double?
+        get() = if (containsRemix) null else integratedLoudnessLufs
+
+    fun markRemixed() {
+        containsRemix = true
+    }
+
     /** Seconds of audio from blocks that passed the absolute gate. */
     var gatedSeconds: Double = 0.0
         private set
@@ -96,6 +105,7 @@ class LiveLoudnessNormalizer(
     }
 
     fun reset() {
+        containsRemix = false
         shelfX1.fill(0f)
         shelfX2.fill(0f)
         shelfY1.fill(0f)

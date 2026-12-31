@@ -17,7 +17,7 @@ import com.metrolist.shared.constants.DesktopProxyType
 import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.fix3_proxy_https_unsupported
 import com.metrolist.shared.generated.resources.fix3_proxy_socks_no_auth
-import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_enable
+import com.metrolist.shared.generated.resources.network_proxy_enable
 import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_enable_desc
 import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_host
 import com.metrolist.shared.generated.resources.uncensor_desktop_proxy_invalid
@@ -57,7 +57,7 @@ internal fun DesktopProxySettings(busy: Boolean) {
     }
     DesktopStorageSection(stringResource(Res.string.uncensor_desktop_proxy_title), listOf("proxy", "network", "http", "socks")) {
         StorageSettingRow(
-            title = stringResource(Res.string.uncensor_desktop_proxy_enable),
+            title = stringResource(Res.string.network_proxy_enable),
             subtitle = stringResource(Res.string.uncensor_desktop_proxy_enable_desc),
             isFirst = true,
             isLast = !enabled,

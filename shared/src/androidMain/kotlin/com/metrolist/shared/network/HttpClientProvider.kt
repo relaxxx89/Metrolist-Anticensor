@@ -12,6 +12,8 @@ internal actual fun apiOkHttpClient(): OkHttpClient =
         .cache(Cache(File(System.getProperty("java.io.tmpdir"), "http_cache"), 50L * 1024L * 1024L))
         .build()
 
+internal actual fun configuredDesktopProxy(): ProxyEndpoint? = null
+
 internal actual fun platformTrustManager(): X509TrustManager? = null
 
 internal actual fun systemProxyAuthenticator(): Authenticator = Authenticator.NONE

@@ -298,17 +298,20 @@ internal class EnvProxyAuthenticator(
     }
 }
 
-/** Answers proxy 407 challenges with explicit Basic credentials from desktop settings. */
+/** Answers proxy 407 challenges for the configured desktop proxy, never for another route. */
 internal class BasicProxyAuthenticator(
-    private val authorization: String,
+    private val endpoint: ProxyEndpoint,
     private val fallback: Authenticator = Authenticator.NONE,
 ) : Authenticator {
     override fun authenticate(
         route: Route?,
         response: Response,
     ): Request? {
+        val proxy = route?.proxy
+        if (proxy == null || !endpoint.matches(proxy)) return null
         if (response.code != 407) return fallback.authenticate(route, response)
         if (response.request.header(PROXY_AUTHORIZATION) != null) return null
+        val authorization = endpoint.basicAuthorization ?: return fallback.authenticate(route, response)
         return response.request
             .newBuilder()
             .header(PROXY_AUTHORIZATION, authorization)

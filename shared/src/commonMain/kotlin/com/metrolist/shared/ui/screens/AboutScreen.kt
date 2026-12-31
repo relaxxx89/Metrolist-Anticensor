@@ -96,6 +96,9 @@ import com.metrolist.shared.utils.getAppArchitecture
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 
+/** Appends the fork suffix to unmodified upstream version strings before display. */
+fun displayForkVersion(version: String): String = if (version.contains("Anticensor")) version else "$version-Anticensor"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutScreen(
@@ -381,7 +384,7 @@ private fun AppHeaderCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 InfoBadge(
-                    version,
+                    displayForkVersion(version),
                     colorScheme.surfaceContainerHighest,
                     colorScheme.onSurfaceVariant,
                 )

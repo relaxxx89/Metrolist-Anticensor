@@ -110,7 +110,7 @@ Finish current song arms an end-of-song stop when the countdown expires and canc
 
 ## Network monitoring and casting
 
-Desktop samples interface addresses, JVM proxy properties and the playback host every five seconds while the main window is shown or network playback is requested. These samples do no DNS lookup or route probing. A changed sample triggers a full DNS and UDP route snapshot; otherwise an expired snapshot (after 120 seconds) runs on the next poll. Interface and explicit JVM proxy switches trigger a probe on the next sample. Routing-only VPN changes reach a full probe within 125 seconds plus snapshot execution time. DNS resolution retains the JVM cache policy.
+Desktop samples interface addresses, JVM proxy properties and the playback host every five seconds while the main window is shown or network playback is requested. While the built-in desktop proxy is active, the sampled host is only the proxy host instead of the playback host. These samples do no DNS lookup or route probing. A changed sample triggers a full DNS and UDP route snapshot; otherwise an expired snapshot (after 120 seconds) runs on the next poll. Interface and explicit JVM proxy switches trigger a probe on the next sample. Routing-only VPN changes reach a full probe within 125 seconds plus snapshot execution time. DNS resolution retains the JVM cache policy.
 
 When the current media host has no usable route, desktop checks the YouTube Music API host before marking the network offline. This lets playback request a fresh stream URL after a CDN DNS failure. Explicit JVM proxies still determine connectivity through their own hosts.
 

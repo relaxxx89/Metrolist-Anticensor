@@ -7,6 +7,7 @@ package com.metrolist.desktop.utils
 
 import com.metrolist.desktop.crash.DesktopCrashRecovery
 import com.metrolist.shared.BuildConfig
+import com.metrolist.shared.network.desktopNetworkProxy
 import com.metrolist.shared.playback.PlaybackClientStats
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.utils.PLAYBACK_CLIENT_STATS_MESSAGE
@@ -20,6 +21,9 @@ import io.sentry.Sentry
 import io.sentry.SentryLevel
 import io.sentry.SentryOptions
 import io.sentry.protocol.SentryId
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 
 internal fun desktopSentryRelease(version: String): String = "com.metrolist.desktop@$version"
 
@@ -49,12 +53,20 @@ object SentryManager {
             return
         }
         if (isEnabled) return
+        val proxy =
+            try {
+                desktopSentryProxy()
+            } catch (_: IOException) {
+                AppLogger.warning("Sentry", "Invalid desktop proxy configuration; crash reporting disabled")
+                return
+            }
 
         Sentry.init { options ->
             configureDesktopSentry(
                 options = options,
                 release = desktopSentryRelease(BuildConfig.APP_VERSION),
                 environment = System.getenv("SENTRY_ENVIRONMENT") ?: "production",
+                proxy = proxy,
             )
         }
         isEnabled = Sentry.isEnabled()
@@ -78,6 +90,15 @@ object SentryManager {
         isEnabled = false
         Sentry.endSession()
         Sentry.close()
+    }
+
+    private fun desktopSentryProxy(): SentryOptions.Proxy? {
+        val proxy = desktopNetworkProxy() ?: return null
+        val address = proxy.address() as? InetSocketAddress ?: throw IOException("Invalid desktop proxy address")
+        if (address.port !in 1..65535) throw IOException("Invalid desktop proxy port")
+        val type = proxy.type()
+        if (type != Proxy.Type.HTTP && type != Proxy.Type.SOCKS) throw IOException("Unsupported desktop proxy type")
+        return SentryOptions.Proxy(address.hostString, address.port.toString(), type)
     }
 
     private fun isPackagedApplication(): Boolean {
@@ -106,8 +127,10 @@ internal fun configureDesktopSentry(
     options: SentryOptions,
     release: String,
     environment: String,
+    proxy: SentryOptions.Proxy? = null,
 ) {
     options.dsn = "https://fe4474514a54a507252b26c60e229016@o4511744603193344.ingest.de.sentry.io/4511744608436304"
+    options.proxy = proxy
     options.sampleRate = 1.0
     options.tracesSampleRate = 0.0
     options.isDebug = System.getenv("SENTRY_DEBUG").toBoolean()

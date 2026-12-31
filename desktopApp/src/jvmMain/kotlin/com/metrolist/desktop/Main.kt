@@ -160,12 +160,14 @@ import com.metrolist.desktop.utils.WindowsAppIdentity
 import com.metrolist.desktop.utils.allowMainQueueInAwtRunLoop
 import com.metrolist.desktop.utils.configureDesktopJvmErrorFile
 import com.metrolist.desktop.utils.configureLinuxWebKitRenderer
+import com.metrolist.desktop.utils.configureLinuxWebViewProxyEnvironment
 import com.metrolist.desktop.utils.desktopRenderApiOverride
 import com.metrolist.desktop.utils.desktopRestartCommand
 import com.metrolist.desktop.utils.isDesktopPlatformSupported
 import com.metrolist.desktop.utils.isOmarchy
 import com.metrolist.desktop.utils.openStopOmarchy
 import com.metrolist.desktop.utils.prepareDesktopRelaunch
+import com.metrolist.desktop.web.DesktopWebViewAvailability
 import com.metrolist.desktop.window.DesktopContentVisibility
 import com.metrolist.desktop.window.DesktopWindow
 import com.metrolist.desktop.window.DesktopWindowScope
@@ -271,6 +273,7 @@ import com.metrolist.shared.utils.XdgUtils
 import com.metrolist.shared.utils.isCrashReportingAvailable
 import com.metrolist.shared.youtube.di.sharedModule
 import dev.nucleusframework.core.runtime.NucleusApp
+import io.github.kdroidfilter.webview.wry.WebViewException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -1108,6 +1111,13 @@ private fun runDesktopApp(args: Array<String>) {
     DesktopBackupRestoreManager
         .applyPendingRestore(Settings.shared)
     val settings = Settings.shared
+    // WebKitGTK's default proxy resolver reads these variables when a Wry view starts.
+    if (isLinux && !configureLinuxWebViewProxyEnvironment()) {
+        System.err.println("[Main] WebView proxy environment could not be configured")
+        DesktopWebViewAvailability.shared.reportCreationFailure(
+            WebViewException.Internal("WebView proxy environment could not be configured"),
+        )
+    }
     desktopRenderApiOverride(
         choice = settings.desktopRenderBackend,
         osName = OsUtil.name,

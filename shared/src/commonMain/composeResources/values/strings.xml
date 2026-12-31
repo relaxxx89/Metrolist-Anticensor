@@ -6347,6 +6347,24 @@
     <string name="network_proxy_restart_note">Restart playback or the app to apply proxy changes.</string>
     <string name="loudness_current_gain">Current gain: %1$s dB</string>
     <string name="loudness_limiter_active">Limiter active</string>
+    <string name="sharimue_enabled">Sharimue</string>
+    <string name="sharimue_skip_paused">Paused while Sharimue is on. Turn it off in the player menu to resume.</string>
+    <string name="sharimue_enabled_description">Pick a level to remix playback live. The original file stays unchanged.</string>
+    <string name="sharimue_level_title">%1$d · %2$s</string>
+    <string name="sharimue_level_1_hint">Occasional sirens</string>
+    <string name="sharimue_level_2_hint">Sirens, horns and voices</string>
+    <string name="sharimue_level_3_hint">Adds memes and stutters</string>
+    <string name="sharimue_level_4_hint">Frequent glitches, loops and reverses</string>
+    <string name="sharimue_level_5_hint">Stacked effects, cuts and jumps</string>
+    <string name="sharimue_unavailable">Live remix is unavailable for this stream or output.</string>
+    <string name="sharimue_bank_incomplete">Loaded %1$d of %2$d sounds. Some effects are unavailable.</string>
+    <string name="sharimue_level_1">SGU Glimpses</string>
+    <string name="sharimue_level_2">Sharimue</string>
+    <string name="sharimue_level_3">Absurdity</string>
+    <string name="sharimue_level_4">PIZDETS</string>
+    <string name="sharimue_level_5">TOTAL PIZDOS</string>
+    <string name="sharimue_seed_random">Otherwise, each play gets a new mix.</string>
+    <string name="sharimue_seed_per_track">Same mix for each replay</string>
     <!-- Android uncensor settings, history, diagnostics, virtual list, rules transfer and session A/B actions. -->
     <string name="uncensor_android_setup_title">Setup checklist</string>
     <string name="uncensor_android_setup_folder_ok">Music folder: %1$s</string>
@@ -6410,8 +6428,8 @@
     <string name="uncensor_desktop_rules_export_error">Could not export rules.</string>
     <string name="uncensor_desktop_rules_import_error">Could not import rules. Choose a valid rules JSON file.</string>
     <string name="uncensor_desktop_proxy_title">Network proxy</string>
-    <string name="uncensor_desktop_proxy_enable">Use HTTP proxy</string>
-    <string name="uncensor_desktop_proxy_enable_desc">Send app HTTP requests through this proxy after restart.</string>
+    <string name="uncensor_desktop_proxy_enable">Use proxy</string>
+    <string name="uncensor_desktop_proxy_enable_desc">Send app network requests through this proxy after restart.</string>
     <string name="uncensor_desktop_proxy_type">Proxy type</string>
     <string name="uncensor_desktop_proxy_type_http">HTTP</string>
     <string name="uncensor_desktop_proxy_type_https">HTTPS</string>
@@ -6436,7 +6454,7 @@
     <string name="uncensor_desktop_render_probe_failed">Could not read the audio sample rate or duration.</string>
     <string name="audit2_offline_skipped">Skipped: not available offline</string>
     <string name="audit2_offline_paused">Paused: not available offline</string>
-    <string name="fix3_proxy_https_unsupported">HTTPS proxy endpoints are not supported and are ignored. Choose HTTP or SOCKS5.</string>
+    <string name="fix3_proxy_https_unsupported">HTTPS proxy endpoints are not supported and block external requests. Choose HTTP or SOCKS5.</string>
     <string name="fix3_proxy_socks_no_auth">Username and password are not used with SOCKS5 proxies.</string>
     <string name="fix3_render_invalid_destination">Choose a destination file that is different from the source file.</string>
     <string name="fix3_render_overwrite_title">Overwrite existing file?</string>

@@ -61,6 +61,15 @@ internal fun isMaterialMusicVideoTargetChange(
     toleranceMs: Long,
 ): Boolean = kotlin.math.abs(targetDeltaMs - expectedPlaybackAdvanceMs) > toleranceMs
 
+internal const val MUSIC_VIDEO_RESOLVE_TIMEOUT_MS = 10_000L
+internal const val MUSIC_VIDEO_FIRST_FRAME_TIMEOUT_MS = 10_000L
+
+internal fun isMusicVideoFirstFrameTimedOut(
+    elapsedMs: Long,
+    firstFrameRendered: Boolean,
+    timeoutMs: Long = MUSIC_VIDEO_FIRST_FRAME_TIMEOUT_MS,
+): Boolean = !firstFrameRendered && elapsedMs >= timeoutMs
+
 internal class MusicVideoDriftRetryPolicy(
     private val slowSeekThresholdMs: Long,
     private val maximumSlowSeeks: Int,

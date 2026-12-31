@@ -8,6 +8,7 @@ import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.metrolist.shared.playback.LiveLoudnessNormalizer
 import com.metrolist.shared.playback.LookaheadLimiter
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
@@ -236,6 +237,7 @@ internal class NormalizationAudioProcessor(
         }
         inputBuffer.position(inputBuffer.limit())
         estimator.targetLufs = liveTargetLufs()
+        if (Settings.shared.sharimueEnabled) estimator.markRemixed()
         estimator.processPcm16(scratch, sampleCount)
         val from = prevLiveGain
         val to = estimator.gain
@@ -252,7 +254,7 @@ internal class NormalizationAudioProcessor(
         prevLiveGain = to
         normalizationGain = to
         framesSinceReport += sampleCount / estimatorChannels.coerceAtLeast(1)
-        val integrated = estimator.integratedLoudnessLufs
+        val integrated = estimator.originalLoudnessLufs
         val measuredResource = streamResource ?: resource
         if (estimator.gatedSeconds >= REPORT_MIN_GATED_SECONDS && integrated != null &&
             framesSinceReport >= REPORT_INTERVAL_SECONDS * estimatorRate

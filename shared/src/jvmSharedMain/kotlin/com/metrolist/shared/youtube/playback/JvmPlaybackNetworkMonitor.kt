@@ -1,5 +1,6 @@
 package com.metrolist.shared.youtube.playback
 
+import com.metrolist.shared.network.configuredDesktopProxy
 import com.metrolist.shared.network.envProxyEndpoints
 import com.metrolist.shared.utils.Logger
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -130,6 +132,21 @@ private fun snapshotNetworkSignal(playbackUrl: String?): PlaybackNetworkSignal {
             ?.toList()
             .orEmpty()
             .filter { network -> runCatching { network.isUp }.getOrDefault(false) }
+    val addresses = interfaces.flatMap { network -> network.inetAddresses.toList().map { it to network.name } }.toMap()
+    val desktopProxy =
+        try {
+            configuredDesktopProxy()
+        } catch (_: IOException) {
+            return PlaybackNetworkSignal(emptyList(), addresses, "invalid")
+        }
+    if (desktopProxy != null) {
+        // Only the proxy host is probed; CDN and API names stay unresolved while the proxy is active.
+        return PlaybackNetworkSignal(
+            listOf(desktopProxy.host),
+            addresses,
+            desktopProxy.url(includeCredentials = false),
+        )
+    }
     val systemProxies =
         listOf("https", "http", "socks").mapNotNull { scheme ->
             System.getProperty("$scheme.proxyHost")?.takeIf(String::isNotBlank)?.let { host ->
@@ -142,7 +159,6 @@ private fun snapshotNetworkSignal(playbackUrl: String?): PlaybackNetworkSignal {
         proxies.map { it.first }.distinct().ifEmpty {
             listOf(runCatching { playbackUrl?.let(::URI)?.host }.getOrNull() ?: YOUTUBE_MUSIC_HOST)
         }
-    val addresses = interfaces.flatMap { network -> network.inetAddresses.toList().map { it to network.name } }.toMap()
     return PlaybackNetworkSignal(hosts, addresses, proxies.joinToString())
 }
 
