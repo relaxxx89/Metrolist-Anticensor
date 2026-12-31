@@ -2179,30 +2179,75 @@ object PlayerState {
                     budget = player.recoveryBudget ?: budget
                     val nextResource = resolvedResource ?: continue
 
+                    // A successful recovery replaces the failed player, so it must also finish or discard the pending resume/seek.
+                    val recoveryPending = pendingResumePosition
+                    val recoveryPlayerPositionMs = player.currentPlaybackPositionMs()
+                    val recoveryPendingPositionMs =
+                        desktopRecoveryPendingPositionMs(recoveryPending, videoId, recoveryPlayerPositionMs)
                     var prepareFailure: Throwable? = null
+                    var recoveredPlaybackInstanceId: Long? = null
                     val recovered =
                         withContext(Dispatchers.IO) {
-                            player.playRecovered(
-                                song = track,
-                                resource = nextResource,
-                                positionMs = player.currentPlaybackPositionMs(),
-                                resumePlayback = player.wantsPlayback,
-                                handoffPosition = { it },
-                                shouldCommit = {
-                                    isCurrentPlaybackTransition(generation) &&
-                                        player.currentPlaybackInstanceId == failedPlaybackInstanceId &&
-                                        currentTrack?.id == videoId
-                                },
-                                onPrepareFailure = { prepareFailure = it },
-                                retainFallback = true,
-                                recoveryPlaybackInstanceId = failedPlaybackInstanceId,
-                                warmReplacement =
-                                    !nextResource.isLive &&
-                                        (PlaybackNetworkRecovery.handles(failure, category) || resource?.isSabr == true),
-                            )
+                            player
+                                .playRecovered(
+                                    song = track,
+                                    resource = nextResource,
+                                    positionMs = recoveryPendingPositionMs ?: recoveryPlayerPositionMs,
+                                    resumePlayback =
+                                        if (recoveryPendingPositionMs != null) {
+                                            playbackTransitions.playbackIntent(desiredPlayback.value)
+                                        } else {
+                                            player.wantsPlayback
+                                        },
+                                    handoffPosition = { position -> recoveryPendingPositionMs ?: position },
+                                    shouldCommit = {
+                                        isCurrentPlaybackTransition(generation) &&
+                                            player.currentPlaybackInstanceId == failedPlaybackInstanceId &&
+                                            currentTrack?.id == videoId
+                                    },
+                                    onPrepareFailure = { prepareFailure = it },
+                                    retainFallback = true,
+                                    recoveryPlaybackInstanceId = failedPlaybackInstanceId,
+                                    warmReplacement =
+                                        !nextResource.isLive && recoveryPendingPositionMs == null &&
+                                            (PlaybackNetworkRecovery.handles(failure, category) || resource?.isSabr == true),
+                                ).also { if (it) recoveredPlaybackInstanceId = player.currentPlaybackInstanceId }
                         }
                     if (recovered) {
-                        showPlayerError = false
+                        if (isCurrentPlaybackTransition(generation) && currentTrack?.id == videoId) {
+                            showPlayerError = false
+                            val recoveredInstanceId = recoveredPlaybackInstanceId
+                            if (player.currentPlaybackInstanceId == recoveredInstanceId) {
+                                val currentPending = pendingResumePosition
+                                if (currentPending != null && currentPending.first == videoId) {
+                                    val pendingChanged = currentPending != recoveryPending
+                                    val pendingPositionMs =
+                                        if (pendingChanged) {
+                                            currentPending.second.coerceAtLeast(0L)
+                                        } else {
+                                            recoveryPendingPositionMs
+                                        }
+                                    if (pendingPositionMs == null) {
+                                        pendingResumePosition = null
+                                    } else if (
+                                        completeDesktopPlaybackResume(
+                                            positionMs = pendingPositionMs,
+                                            prepared = player.playbackReady,
+                                            currentTransition =
+                                                isCurrentPlaybackTransition(generation) && currentTrack?.id == videoId &&
+                                                    player.currentPlaybackInstanceId == recoveredInstanceId,
+                                            desiredPlaying = { playbackTransitions.playbackIntent(desiredPlayback.value) },
+                                            seek = { target ->
+                                                if (pendingChanged || target != recoveryPendingPositionMs) player.seekTo(target)
+                                            },
+                                            setPlaying = player::setPlaying,
+                                        )
+                                    ) {
+                                        pendingResumePosition = null
+                                    }
+                                }
+                            }
+                        }
                         return@collect
                     }
                     resource = nextResource

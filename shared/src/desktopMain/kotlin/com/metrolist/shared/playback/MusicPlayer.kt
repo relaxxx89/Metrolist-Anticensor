@@ -22,8 +22,12 @@ import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.Frame
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
 import com.metrolist.shared.playback.ffmpeg.SabrInputStream
+import com.metrolist.shared.playback.ffmpeg.SoundCloudHlsInputStream
 import com.metrolist.shared.playback.ffmpeg.directMediaHttpClient
 import com.metrolist.shared.playback.ffmpeg.isAudioOutputUnavailable
+import com.metrolist.shared.playback.ffmpeg.isSoundCloudHls
+import com.metrolist.shared.playback.ffmpeg.isSoundCloudMedia
+import com.metrolist.shared.playback.ffmpeg.soundCloudMediaClient
 import com.metrolist.shared.playback.playbackFailureCategoryFromSabr
 import com.metrolist.shared.playback.sponsorblock.SponsorBlockClient
 import com.metrolist.shared.playback.sponsorblock.SponsorBlockSegment
@@ -2894,6 +2898,9 @@ class MusicPlayer(
             activeDirectRenewals.remove(this)
         }
         val seedKey = resource.videoId
+        if (resource.isSoundCloudMedia()) {
+            return prepareSoundCloudResource(resource, startPaused, outputFormat, seedKey)
+        }
         return playbackCompleteStream(resource)?.let { input ->
             prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat, seedKey)
         } ?: resource.sabrInputStream()?.let { input ->
@@ -2901,6 +2908,38 @@ class MusicPlayer(
         } ?: resource.httpRangeInputStream(song, this, state)?.let { input ->
             prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat, seedKey)
         } ?: prepareFile(resource.url, resource.headers, startPaused, outputFormat, seedKey)
+    }
+
+    private fun AudioPlayer.prepareSoundCloudResource(
+        resource: PlaybackResource,
+        startPaused: Boolean,
+        outputFormat: AudioOutputFormat?,
+        seedKey: String,
+    ): Boolean {
+        if (resource.isSoundCloudHls()) {
+            val input = SoundCloudHlsInputStream(resource.url, resource.headers, soundCloudMediaClient)
+            return prepareStream(input, Int.MAX_VALUE - 8, startPaused, outputFormat, seedKey)
+        }
+        if (!resource.url.startsWith("http://", ignoreCase = true) &&
+            !resource.url.startsWith("https://", ignoreCase = true)
+        ) {
+            return false
+        }
+        val input =
+            HttpRangeInputStream(
+                httpClient = soundCloudMediaClient,
+                url = resource.url,
+                requestHeaders = resource.headers,
+                mediaSize = resource.contentLengthBytes?.takeIf { it > 0L } ?: 0L,
+                chunkSize =
+                    (
+                        resource.rangeChunkSizeBytes
+                            .takeIf { it > 0L }
+                            ?: DEFAULT_HTTP_RANGE_CHUNK_BYTES
+                    ).coerceIn(1L, HTTP_AUDIO_READ_AHEAD_CHUNK_BYTES).toInt(),
+                prefetchAhead = true,
+            )
+        return prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat, seedKey)
     }
 
     private fun PlaybackResource.httpRangeInputStream(

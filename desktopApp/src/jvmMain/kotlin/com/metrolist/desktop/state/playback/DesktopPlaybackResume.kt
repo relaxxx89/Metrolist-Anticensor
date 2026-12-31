@@ -16,6 +16,17 @@ internal fun completeDesktopPlaybackResume(
     return true
 }
 
+internal fun desktopRecoveryPendingPositionMs(
+    pendingResumePosition: Pair<String, Long>?,
+    songId: String,
+    playerPositionMs: Long,
+): Long? {
+    val pending = pendingResumePosition?.takeIf { it.first == songId } ?: return null
+    val positionMs = pending.second.coerceAtLeast(0L)
+    // A zero pending position is stale once playback has a real position to use instead.
+    return positionMs.takeIf { it > 0L || playerPositionMs <= 0L }
+}
+
 internal fun desktopPreviousRestartPosition(
     pendingResumePosition: Pair<String, Long>?,
     positionMs: Long,

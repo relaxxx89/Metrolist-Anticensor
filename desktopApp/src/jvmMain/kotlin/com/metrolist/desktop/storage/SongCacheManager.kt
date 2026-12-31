@@ -133,6 +133,8 @@ internal fun cacheEvictionCount(
     return oldestEntrySizes.size
 }
 
+private fun PlaybackResource.isSoundCloudMediaStream(): Boolean = clientName == "soundcloud" || profileId == SoundCloudUncensor.PROFILE_ID
+
 object SongCacheManager {
     private val database: MusicDatabase? by lazy { KoinPlatform.getKoinOrNull()?.getOrNull<MusicDatabase>() }
     private const val DEFAULT_MAX_CACHE_SIZE_MB = 1024L
@@ -494,6 +496,7 @@ object SongCacheManager {
         }
 
     fun capturePlayback(resource: PlaybackResource): DirectPlaybackCache.Capture? {
+        if (resource.isSoundCloudMediaStream()) return null
         if (!sessionCachingAllowed()) return null
         val budget = sessionCaptureBudget()
         if (budget < 1024L) return null
@@ -504,6 +507,7 @@ object SongCacheManager {
     }
 
     fun openCapturedPlayback(resource: PlaybackResource): CapturedPlaybackStream? {
+        if (resource.isSoundCloudMediaStream()) return null
         if (!sessionCachingAllowed()) return null
         return DirectPlaybackCache.openComplete(resource)
     }
@@ -533,7 +537,7 @@ object SongCacheManager {
         audioQuality: AudioQuality? = playbackAudioQuality(),
     ): Boolean {
         return try {
-            if (!sessionCachingAllowed() || !resource.isDirectFile) return false
+            if (resource.isSoundCloudMediaStream() || !sessionCachingAllowed() || !resource.isDirectFile) return false
             val targetSongId = resource.musicVideoId ?: resource.videoId
             if (DownloadManager.isDownloaded(targetSongId) || cachedEntry(targetSongId) != null) return true
             if (DirectPlaybackCache.hasComplete(resource)) return true
@@ -633,6 +637,7 @@ object SongCacheManager {
         resource: PlaybackResource? = null,
         awaitReady: suspend () -> Unit = {},
     ) {
+        if (resource?.isSoundCloudMediaStream() == true) return
         if (resource != null && !resource.isDirectFile && !resource.isSabr) return
         if (resource?.isMuxedProgressive == true || resource?.clientName == "local") return
         val mvId = resource?.musicVideoId
