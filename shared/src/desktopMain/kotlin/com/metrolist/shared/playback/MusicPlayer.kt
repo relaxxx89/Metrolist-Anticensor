@@ -27,6 +27,7 @@ import com.metrolist.shared.playback.ffmpeg.directMediaHttpClient
 import com.metrolist.shared.playback.ffmpeg.isAudioOutputUnavailable
 import com.metrolist.shared.playback.ffmpeg.isSoundCloudHls
 import com.metrolist.shared.playback.ffmpeg.isSoundCloudMedia
+import com.metrolist.shared.playback.ffmpeg.isTrustedSoundCloudMediaUrl
 import com.metrolist.shared.playback.ffmpeg.soundCloudMediaClient
 import com.metrolist.shared.playback.playbackFailureCategoryFromSabr
 import com.metrolist.shared.playback.sponsorblock.SponsorBlockClient
@@ -2916,14 +2917,10 @@ class MusicPlayer(
         outputFormat: AudioOutputFormat?,
         seedKey: String,
     ): Boolean {
+        if (!isTrustedSoundCloudMediaUrl(resource.url)) return false
         if (resource.isSoundCloudHls()) {
             val input = SoundCloudHlsInputStream(resource.url, resource.headers, soundCloudMediaClient)
             return prepareStream(input, Int.MAX_VALUE - 8, startPaused, outputFormat, seedKey)
-        }
-        if (!resource.url.startsWith("http://", ignoreCase = true) &&
-            !resource.url.startsWith("https://", ignoreCase = true)
-        ) {
-            return false
         }
         val input =
             HttpRangeInputStream(

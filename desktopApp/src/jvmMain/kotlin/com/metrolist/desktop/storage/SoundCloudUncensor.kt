@@ -10,6 +10,7 @@ package com.metrolist.desktop.storage
 import com.metrolist.desktop.utils.AppLogger
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.network.desktopOkHttpClient
+import com.metrolist.shared.playback.ffmpeg.isTrustedSoundCloudMediaUrl
 import com.metrolist.shared.playback.ffmpeg.soundCloudMediaClient
 import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -497,7 +498,16 @@ internal object SoundCloudUncensor {
                 } catch (_: Exception) {
                     continue
                 }
-            if (streamUrl.isNotBlank()) return ResolvedTrack(track, transcoding, streamUrl)
+            if (streamUrl.isBlank()) continue
+            if (!isTrustedSoundCloudMediaUrl(streamUrl)) {
+                val protocol = transcoding.format?.protocol?.lowercase(Locale.ROOT) ?: "unknown"
+                AppLogger.warning(
+                    "SoundCloudUncensor",
+                    "Skipped a SoundCloud $protocol transcoding because its stream endpoint is not trusted",
+                )
+                continue
+            }
+            return ResolvedTrack(track, transcoding, streamUrl)
         }
         return null
     }
@@ -559,8 +569,8 @@ internal object SoundCloudUncensor {
                 compareByDescending<ScTrack> { track -> track.media.transcodings.any { isPlayableTranscoding(it) && !it.snipped } }
                     .thenByDescending { durationTier(it, expectedMs) }
                     .thenByDescending { allowReupload && UncensorMatcher.hasUncensoredTag(it.title.orEmpty()) }
-                    .thenByDescending { it.playback_count ?: 0 }
-                    .thenByDescending { it.likes_count ?: 0 },
+                    .thenByDescending { it.playback_count ?: 0L }
+                    .thenByDescending { it.likes_count ?: 0L },
             )
     }
 
