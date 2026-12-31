@@ -292,7 +292,9 @@ jobs:
         run: |
           set -euo pipefail
           # Use the Maven Bytedeco FFmpeg natives on Windows instead of compiling FFmpeg from sources.
+          # Bind the app, manifest and updater to the exact fork release instead of the upstream base version.
           env -u CI ./gradlew :desktopApp:assembleWindowsRelease \
+            "-PappVersion=${APP_VERSION}-${BUILD_NUMBER}" \
             -Pmetrolist.debug=false \
             -Pmetrolist.verifyPackaging=false \
             -Pmetrolist.desktop.arch=x86_64 \
@@ -333,8 +335,7 @@ jobs:
     permissions:
       contents: read
     env:
-      APP_VERSION: ${{ needs.sync.outputs.version }}
-      BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      RELEASE_VERSION: ${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}
       INSTALLER: metrolist-installer-windows-x64-${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}.exe
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_NOLOGO: 1
@@ -353,6 +354,16 @@ jobs:
           ref: aa7e43b2123dc151ce1f5b17fd2f162c4c6f0cca
           path: manager-source
           persist-credentials: false
+
+      - name: Apply Anticensor patch to pinned MetrolistManager
+        shell: pwsh
+        run: |
+          # The patch binds the manager to the fork repository, exact release tag and ZIP asset; pin updates must update it.
+          $patch = "../.github/patches/metrolist-manager-anticensor.patch"
+          git -C manager-source apply --ignore-whitespace --check "$patch"
+          if ($LASTEXITCODE -ne 0) { throw "MetrolistManager patch does not apply to the pinned commit" }
+          git -C manager-source apply --ignore-whitespace "$patch"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to apply the MetrolistManager patch" }
 
       - name: Download Windows portable ZIP
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -375,14 +386,14 @@ jobs:
 
       - name: Validate portable payload
         shell: pwsh
-        run: dotnet run --project manager-source/tools/ValidatePayload -- "$env:PORTABLE_PAYLOAD" "$env:APP_VERSION" x64
+        run: dotnet run --project manager-source/tools/ValidatePayload -- "$env:PORTABLE_PAYLOAD" "$env:RELEASE_VERSION" x64
 
       - name: Build Windows installer
         shell: pwsh
         run: |
           $icon = (Resolve-Path desktopApp/src/desktopMain/resources/logo.ico).Path
           dotnet publish manager-source/src/MetrolistManager -c Release -r win-x64 -o publish `
-            "-p:MetrolistVersion=$env:APP_VERSION" "-p:MetrolistIcon=$icon"
+            "-p:MetrolistVersion=$env:RELEASE_VERSION" "-p:MetrolistIcon=$icon"
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
           $files = @(Get-ChildItem publish -File)
           if ($files.Count -ne 1 -or $files[0].Name -ne 'MetrolistManager.exe') {
@@ -395,7 +406,7 @@ jobs:
           $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4).ToString('X4')
           if ($machine -ne '8664') { throw "$env:INSTALLER targets PE machine $machine, expected 8664" }
           $info = $file.VersionInfo
-          if ($info.ProductName -cne 'Metrolist' -or $info.ProductVersion -cne $env:APP_VERSION) {
+          if ($info.ProductName -cne 'Metrolist' -or $info.ProductVersion -cne $env:RELEASE_VERSION) {
             throw "Unexpected product metadata: $($info.ProductName) $($info.ProductVersion)"
           }
           $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
@@ -407,7 +418,7 @@ jobs:
         run: |
           $env:METROLIST_MANAGER_E2E_BINARY = (Resolve-Path "dist/$env:INSTALLER").Path
           $env:METROLIST_MANAGER_E2E_PAYLOAD = $env:PORTABLE_PAYLOAD
-          $env:METROLIST_MANAGER_E2E_VERSION = $env:APP_VERSION
+          $env:METROLIST_MANAGER_E2E_VERSION = $env:RELEASE_VERSION
           # dotnet test reads global.json, which selects Microsoft.Testing.Platform, from the working directory.
           Set-Location manager-source
           dotnet test --project tests/MetrolistManager.Tests
