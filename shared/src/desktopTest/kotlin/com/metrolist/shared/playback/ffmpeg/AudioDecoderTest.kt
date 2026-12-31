@@ -268,6 +268,63 @@ class AudioDecoderTest {
         }
     }
 
+    @Test(timeout = 30_000)
+    fun decodesSoundCloudFmp4HlsThroughInitMapAndSegments() {
+        fun resourceBytes(name: String): ByteArray = javaClass.getResourceAsStream("/ffmpeg/$name")!!.use { it.readBytes() }
+        val playlist = resourceBytes("hls-fmp4.m3u8").decodeToString()
+        val parts =
+            mapOf(
+                "/hls-fmp4-init.mp4" to resourceBytes("hls-fmp4-init.mp4"),
+                "/hls-fmp4-0.m4s" to resourceBytes("hls-fmp4-0.m4s"),
+                "/hls-fmp4-1.m4s" to resourceBytes("hls-fmp4-1.m4s"),
+                "/hls-fmp4-2.m4s" to resourceBytes("hls-fmp4-2.m4s"),
+            )
+        val requested = CopyOnWriteArrayList<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                val path = exchange.requestURI.path
+                if (path == "/hls-fmp4.m3u8") {
+                    val body = playlist.encodeToByteArray()
+                    exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    exchange.sendResponseHeaders(200, body.size.toLong())
+                    exchange.responseBody.write(body)
+                    return@use
+                }
+                val bytes = parts[path]
+                if (bytes == null) {
+                    exchange.sendResponseHeaders(404, -1)
+                    return@use
+                }
+                requested += path
+                exchange.responseHeaders.add("Content-Type", "audio/mp4")
+                if (exchange.requestMethod == "HEAD") {
+                    exchange.responseHeaders.add("Content-Length", bytes.size.toString())
+                    exchange.sendResponseHeaders(200, -1)
+                    return@use
+                }
+                if (exchange.requestHeaders.getFirst("Range") == "bytes=0-0") {
+                    exchange.responseHeaders.add("Content-Range", "bytes 0-0/${bytes.size}")
+                    exchange.sendResponseHeaders(206, 1)
+                    exchange.responseBody.write(bytes[0].toInt())
+                    return@use
+                }
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.write(bytes)
+            }
+        }
+        server.start()
+        try {
+            val client = soundCloudMediaHttpClient { it.host == "127.0.0.1" }
+            val url = "http://127.0.0.1:${server.address.port}/hls-fmp4.m3u8"
+            val stream = SoundCloudHlsInputStream(url, emptyMap(), client)
+            assertPcm("soundcloud-hls-fmp4", AudioDecoder(stream, Int.MAX_VALUE - 8), 44_100)
+            assertTrue(requested.containsAll(parts.keys))
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test
     fun soundCloudMediaClientRejectsUntrustedRedirect() {
         val secretHits = AtomicInteger()
@@ -286,6 +343,8 @@ class AudioDecoderTest {
         server.start()
         try {
             val client = soundCloudMediaHttpClient { it.host == "127.0.0.1" }
+            val untrustedSource = Request.Builder().url("https://untrusted.example/start").build()
+            assertFailsWith<IOException> { client.newCall(untrustedSource).execute().use {} }
             val request = Request.Builder().url("http://127.0.0.1:${server.address.port}/start").build()
             assertFailsWith<IOException> { client.newCall(request).execute().use {} }
             assertEquals(0, secretHits.get())
@@ -299,11 +358,29 @@ class AudioDecoderTest {
         assertTrue(isTrustedSoundCloudMediaEndpoint("https://cf-media.sndcdn.com/stream".toHttpUrl()))
         assertTrue(isTrustedSoundCloudMediaEndpoint("https://cf-hls-media.sndcdn.com/playlist/abc/playlist.m3u8".toHttpUrl()))
         assertTrue(isTrustedSoundCloudMediaEndpoint("https://api-v2.soundcloud.com/media/abc".toHttpUrl()))
+        val aacHls = "https://playback.media-streaming.soundcloud.cloud/playlist/abc/playlist.m3u8?token=1"
+        assertTrue(isTrustedSoundCloudMediaEndpoint(aacHls.toHttpUrl()))
+        assertTrue(isTrustedSoundCloudMediaUrl(aacHls))
         assertFalse(isTrustedSoundCloudMediaEndpoint("http://cf-media.sndcdn.com/stream".toHttpUrl()))
         assertFalse(isTrustedSoundCloudMediaEndpoint("https://cf-media.sndcdn.com.evil.example/stream".toHttpUrl()))
         assertFalse(isTrustedSoundCloudMediaEndpoint("https://evilsndcdn.com/stream".toHttpUrl()))
         assertFalse(isTrustedSoundCloudMediaEndpoint("https://user@cf-media.sndcdn.com/stream".toHttpUrl()))
         assertFalse(isTrustedSoundCloudMediaEndpoint("https://cf-media.sndcdn.com:8443/stream".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("http://playback.media-streaming.soundcloud.cloud/playlist/abc.m3u8".toHttpUrl()))
+        assertFalse(
+            isTrustedSoundCloudMediaEndpoint("https://user@playback.media-streaming.soundcloud.cloud/playlist/abc.m3u8".toHttpUrl()),
+        )
+        assertFalse(
+            isTrustedSoundCloudMediaEndpoint("https://playback.media-streaming.soundcloud.cloud:8443/playlist/abc.m3u8".toHttpUrl()),
+        )
+        assertFalse(
+            isTrustedSoundCloudMediaEndpoint("https://playback.media-streaming.soundcloud.cloud.evil.example/playlist.m3u8".toHttpUrl()),
+        )
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://evil.playback.media-streaming.soundcloud.cloud/playlist.m3u8".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://media-streaming.soundcloud.cloud/playlist.m3u8".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://soundcloud.cloud/playlist.m3u8".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaEndpoint("https://random.soundcloud.cloud/playlist.m3u8".toHttpUrl()))
+        assertFalse(isTrustedSoundCloudMediaUrl("https://random.soundcloud.cloud/playlist.m3u8"))
     }
 
     private fun assertPcm(

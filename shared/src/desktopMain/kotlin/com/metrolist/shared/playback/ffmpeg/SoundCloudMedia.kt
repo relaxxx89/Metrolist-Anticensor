@@ -4,6 +4,7 @@ import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import okhttp3.Call
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -15,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 internal const val SOUND_CLOUD_CLIENT_NAME = "soundcloud"
+private const val SOUND_CLOUD_AAC_HLS_HOST = "playback.media-streaming.soundcloud.cloud"
 
 internal fun PlaybackResource.isSoundCloudMedia(): Boolean = clientName == SOUND_CLOUD_CLIENT_NAME
 
@@ -29,8 +31,11 @@ internal fun isTrustedSoundCloudMediaEndpoint(url: HttpUrl): Boolean =
     url.isHttps && url.port == 443 && url.username.isEmpty() && url.password.isEmpty() &&
         (
             url.host == "soundcloud.com" || url.host.endsWith(".soundcloud.com") ||
-                url.host == "sndcdn.com" || url.host.endsWith(".sndcdn.com")
+                url.host == "sndcdn.com" || url.host.endsWith(".sndcdn.com") ||
+                url.host == SOUND_CLOUD_AAC_HLS_HOST
         )
+
+fun isTrustedSoundCloudMediaUrl(url: String): Boolean = url.toHttpUrlOrNull()?.let(::isTrustedSoundCloudMediaEndpoint) == true
 
 internal fun soundCloudMediaHttpClient(accepts: (HttpUrl) -> Boolean = ::isTrustedSoundCloudMediaEndpoint): OkHttpClient =
     sharedOkHttpClient
@@ -315,7 +320,14 @@ internal class SoundCloudHlsInputStream(
                     throw IOException("Byte-range SoundCloud HLS is not supported")
                 }
                 if (line.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
-                    extractUriAttribute(line)?.let { initUrl = resolveHlsUrl(playlistUrl, it) }
+                    if (line.contains("BYTERANGE=", ignoreCase = true)) {
+                        throw IOException("Byte-range SoundCloud HLS is not supported")
+                    }
+                    val uri =
+                        extractUriAttribute(line)
+                            ?: throw IOException("SoundCloud HLS init segment has no URI")
+                    if (initUrl != null) throw IOException("SoundCloud HLS playlist has multiple init segments")
+                    initUrl = resolveHlsUrl(playlistUrl, uri)
                 }
                 continue
             }
