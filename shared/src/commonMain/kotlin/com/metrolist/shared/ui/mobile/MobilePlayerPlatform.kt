@@ -55,6 +55,7 @@ import com.metrolist.shared.ui.menu.MediaMenuSheet
 import com.metrolist.shared.ui.menu.equalizerMenuAction
 import com.metrolist.shared.ui.menu.listenTogetherMenuAction
 import com.metrolist.shared.ui.menu.rememberDeleteUploadAction
+import com.metrolist.shared.ui.menu.rememberSharimueAction
 import com.metrolist.shared.ui.menu.songMediaMenuModel
 import com.metrolist.shared.ui.menu.tempoPitchMenuAction
 import com.metrolist.shared.ui.playback.LocalPlaybackController
@@ -177,6 +178,7 @@ internal class MobilePlayerPlatform(
         val menuSheetState = rememberModalSheetState()
         var showEqualizer by remember { mutableStateOf(false) }
         var showTempoPitch by remember { mutableStateOf(false) }
+        val sharimueAction = rememberSharimueAction(available = playbackState.isAudioProcessingAvailable)
         if (showEqualizer) {
             EqualizerDialog(
                 onDismiss = onDismiss,
@@ -307,6 +309,7 @@ internal class MobilePlayerPlatform(
                                     showDescription = false,
                                 ),
                                 tempoPitchMenuAction(varispeed = Settings.shared.varispeed) { showTempoPitch = true },
+                                sharimueAction,
                                 playerSession?.takeIf { canUseSleepTimer }?.let {
                                     PlayerMenuAction(
                                         icon = MetrolistIcons.Outlined.Bedtime,

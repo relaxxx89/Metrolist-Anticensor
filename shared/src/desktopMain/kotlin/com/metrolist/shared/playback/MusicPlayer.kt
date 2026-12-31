@@ -1670,6 +1670,7 @@ class MusicPlayer(
             val persistable =
                 EqualizerProfiles.configuration.isIdentity &&
                     !Settings.shared.playbackEffectConfig.isActive &&
+                    !Settings.shared.sharimueEnabled &&
                     Settings.shared.audioBoostDb == 0f &&
                     Settings.shared.playbackSpeed == 1f &&
                     Settings.shared.playbackPitch == 1f
@@ -2892,13 +2893,14 @@ class MusicPlayer(
             pendingRecoveryResources.remove(this)
             activeDirectRenewals.remove(this)
         }
+        val seedKey = resource.videoId
         return playbackCompleteStream(resource)?.let { input ->
-            prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat)
+            prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat, seedKey)
         } ?: resource.sabrInputStream()?.let { input ->
-            prepareStream(input, resource.maximumSabrInputSize(), startPaused, outputFormat)
+            prepareStream(input, resource.maximumSabrInputSize(), startPaused, outputFormat, seedKey)
         } ?: resource.httpRangeInputStream(song, this, state)?.let { input ->
-            prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat)
-        } ?: prepareFile(resource.url, resource.headers, startPaused, outputFormat)
+            prepareStream(input, resource.maximumDirectInputSize(), startPaused, outputFormat, seedKey)
+        } ?: prepareFile(resource.url, resource.headers, startPaused, outputFormat, seedKey)
     }
 
     private fun PlaybackResource.httpRangeInputStream(

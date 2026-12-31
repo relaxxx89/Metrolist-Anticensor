@@ -28,36 +28,16 @@ class AudioDecoder private constructor(
                 frameGrabber.videoStream = if (value) -1 else -2
             }
         }
+    private constructor(
+        opened: OpenedAudioUrlInput,
+        outputFormat: AudioOutputFormat?,
+    ) : this(opened.frameGrabber, opened.inputStream, outputFormat)
+
     constructor(
         path: String,
         headers: Map<String, String> = emptyMap(),
         outputFormat: AudioOutputFormat? = null,
-    ) : this(
-        FFmpegFrameGrabber(path).apply {
-            if (path.startsWith("http://") || path.startsWith("https://")) {
-                options["probesize"] = "262144"
-                options["analyzeduration"] = "500000"
-                options["reconnect"] = "1"
-                options["reconnect_streamed"] = "1"
-                options["reconnect_delay_max"] = "5"
-                options["timeout"] = "15000000"
-                options["rw_timeout"] = "15000000"
-                val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
-                if (!ua.isNullOrBlank()) {
-                    options["user_agent"] = ua
-                }
-                headers
-                    .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
-                    .takeIf { it.isNotEmpty() }
-                    ?.entries
-                    ?.joinToString(separator = "\r\n", postfix = "\r\n") { "${it.key}: ${it.value}" }
-                    ?.let { options["headers"] = it }
-                applyEnvProxyOptions(options, path)
-            }
-        },
-        null,
-        outputFormat,
-    )
+    ) : this(openAudioUrlInput(path, headers), outputFormat)
 
     internal constructor(
         inputStream: InputStream,
@@ -170,6 +150,64 @@ class AudioDecoder private constructor(
     }
 
     private fun frameGrabberInputStream(): InputStream? = frameGrabber.mediaInputStream
+}
+
+private data class OpenedAudioUrlInput(
+    val frameGrabber: FFmpegFrameGrabber,
+    val inputStream: InputStream?,
+)
+
+private fun openAudioUrlInput(
+    path: String,
+    headers: Map<String, String>,
+): OpenedAudioUrlInput {
+    val remote = path.startsWith("http://", ignoreCase = true) || path.startsWith("https://", ignoreCase = true)
+    if (!remote) {
+        return OpenedAudioUrlInput(FFmpegFrameGrabber(path), null)
+    }
+    if (desktopProxyRequiresOkHttpMedia()) {
+        val input =
+            openDesktopProxyMediaInput(
+                url = path,
+                headers = headers,
+                chunkSize = 512 * 1024,
+                prefetchAhead = true,
+            )
+        val maximumSize = if (input.seekable) Int.MAX_VALUE - 8 else 0
+        return try {
+            val grabber =
+                FFmpegFrameGrabber(input.stream, maximumSize).apply {
+                    options["probesize"] = "262144"
+                    options["analyzeduration"] = "500000"
+                }
+            OpenedAudioUrlInput(grabber, input.stream)
+        } catch (error: Throwable) {
+            val _ = runCatching { input.stream.close() }
+            throw error
+        }
+    }
+    val grabber =
+        FFmpegFrameGrabber(path).apply {
+            options["probesize"] = "262144"
+            options["analyzeduration"] = "500000"
+            options["reconnect"] = "1"
+            options["reconnect_streamed"] = "1"
+            options["reconnect_delay_max"] = "5"
+            options["timeout"] = "15000000"
+            options["rw_timeout"] = "15000000"
+            val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            if (!ua.isNullOrBlank()) {
+                options["user_agent"] = ua
+            }
+            headers
+                .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+                .takeIf { it.isNotEmpty() }
+                ?.entries
+                ?.joinToString(separator = "\r\n", postfix = "\r\n") { "${it.key}: ${it.value}" }
+                ?.let { options["headers"] = it }
+            applyEnvProxyOptions(options, path)
+        }
+    return OpenedAudioUrlInput(grabber, null)
 }
 
 internal fun copyPcmSamples(buffer: Buffer?): ByteArray? =

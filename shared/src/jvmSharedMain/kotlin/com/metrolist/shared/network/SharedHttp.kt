@@ -1,5 +1,6 @@
 package com.metrolist.shared.network
 
+import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.youtube.playback.ExtractionHttpCooldown
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
@@ -30,15 +31,29 @@ actual val sharedHttpTransportHandlesFailures = true
 actual fun Throwable.isHttpTransportException(): Boolean = this is IOException
 
 val sharedOkHttpClient: OkHttpClient by lazy {
-    // Explicit JVM proxy properties stay authoritative; otherwise honor the environment like other CLI tools.
-    val explicitProxyProps =
-        System.getProperty("http.proxyHost") != null || System.getProperty("https.proxyHost") != null
+    // The built-in desktop proxy takes precedence over environment and JVM proxy settings.
+    var desktopProxy: ProxyEndpoint? = null
+    var desktopProxyInvalid = false
+    try {
+        desktopProxy = configuredDesktopProxy()
+    } catch (error: IOException) {
+        desktopProxyInvalid = true
+        Logger.w("HttpClientProvider", "Desktop proxy settings invalid; blocking non-local connections: ${error.message}")
+    }
+    val builtInProxyActive = desktopProxy != null || desktopProxyInvalid
     val envSelector =
-        proxySelectorForEnv(
-            env = System.getenv().orEmpty(),
-            explicitPropsSet = explicitProxyProps,
-            delegate = ProxySelector.getDefault(),
-        )
+        if (builtInProxyActive) {
+            null
+        } else {
+            // Explicit JVM proxy properties stay authoritative; otherwise honor the environment like other CLI tools.
+            val explicitProxyProps =
+                System.getProperty("http.proxyHost") != null || System.getProperty("https.proxyHost") != null
+            proxySelectorForEnv(
+                env = System.getenv().orEmpty(),
+                explicitPropsSet = explicitProxyProps,
+                delegate = ProxySelector.getDefault(),
+            )
+        }
     OkHttpClient
         .Builder()
         // A blackholed TLS handshake (e.g. an IPv6 route that drops the ClientHello) must time out so
@@ -53,9 +68,17 @@ val sharedOkHttpClient: OkHttpClient by lazy {
                 val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), null) }
                 sslSocketFactory(context.socketFactory, trustManager)
             }
-        }.apply { envSelector?.let { proxySelector(it) } }
-        .proxyAuthenticator(EnvProxyAuthenticator(envSelector, systemProxyAuthenticator()))
-        .eventListenerFactory {
+        }.apply {
+            if (builtInProxyActive) {
+                proxySelector(DesktopProxySelector(desktopProxy))
+                desktopProxy?.let { addNetworkInterceptor(DesktopProxyAuthLeakInterceptor(it)) }
+            } else {
+                envSelector?.let { proxySelector(it) }
+            }
+        }.proxyAuthenticator(
+            desktopProxy?.let { BasicProxyAuthenticator(it, systemProxyAuthenticator()) }
+                ?: if (builtInProxyActive) Authenticator.NONE else EnvProxyAuthenticator(envSelector, systemProxyAuthenticator()),
+        ).eventListenerFactory {
             object : EventListener() {
                 override fun callFailed(
                     call: Call,

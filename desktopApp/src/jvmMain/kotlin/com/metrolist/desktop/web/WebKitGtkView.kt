@@ -7,15 +7,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import com.metrolist.desktop.utils.linuxWebViewLocalProxyExceptions
+import com.metrolist.desktop.utils.linuxWebViewProxyUri
+import com.metrolist.shared.network.desktopNetworkProxy
 import com.sun.jna.Callback
 import com.sun.jna.Library
 import com.sun.jna.Native
 import com.sun.jna.Pointer
+import com.sun.jna.StringArray
 import com.sun.jna.ptr.PointerByReference
 import dev.nucleusframework.window.tao.NativeView
 import dev.nucleusframework.window.tao.nucleusGtkPlatformView
+import io.github.kdroidfilter.webview.wry.WebViewException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
+import java.io.IOException
 
 /**
  * A WebKitGTK view for native Wayland windows, where wry cannot attach to an X11 parent.
@@ -36,6 +42,7 @@ internal class WebKitGtkView(
         private set
 
     private val cookieManager: Pointer
+    private val proxyConfigured: Boolean
     val widget: Pointer
 
     // JNA callbacks must stay reachable for as long as GLib may call them.
@@ -62,6 +69,7 @@ internal class WebKitGtkView(
                     null,
                 )
             }
+        proxyConfigured = applyNetworkProxy(manager)
         val context = WebKit.lib.webkit_web_context_new_with_website_data_manager(manager)
         cookieManager = WebKit.lib.webkit_web_context_get_cookie_manager(context)
         if (dataDirectory != null) {
@@ -87,7 +95,45 @@ internal class WebKitGtkView(
         Gtk.lib.gtk_widget_show(widget)
     }
 
+    private fun applyNetworkProxy(manager: Pointer): Boolean {
+        val proxy =
+            try {
+                desktopNetworkProxy()
+            } catch (_: IOException) {
+                reportProxyFailure("Desktop proxy configuration is invalid")
+                return false
+            } ?: return true
+        val proxyUri =
+            linuxWebViewProxyUri(proxy)
+                ?: run {
+                    reportProxyFailure("Desktop proxy configuration is invalid")
+                    return false
+                }
+        val ignoreHosts = StringArray(linuxWebViewLocalProxyExceptions.toTypedArray())
+        val settings =
+            WebKit.lib.webkit_network_proxy_settings_new(proxyUri, ignoreHosts)
+                ?: run {
+                    reportProxyFailure("WebView proxy settings could not be created")
+                    return false
+                }
+        try {
+            WebKit.lib.webkit_website_data_manager_set_network_proxy_settings(
+                manager,
+                NETWORK_PROXY_MODE_CUSTOM,
+                settings,
+            )
+        } finally {
+            WebKit.lib.webkit_network_proxy_settings_free(settings)
+        }
+        return true
+    }
+
+    private fun reportProxyFailure(message: String) {
+        DesktopWebViewAvailability.shared.reportCreationFailure(WebViewException.Internal(message))
+    }
+
     fun loadUrl(url: String) {
+        if (!proxyConfigured) return
         finishedUrl = null
         isLoading = true
         WebKit.lib.webkit_web_view_load_uri(widget, url)
@@ -236,6 +282,19 @@ internal class WebKitGtkView(
         fun webkit_website_data_manager_new(vararg properties: Any?): Pointer
 
         fun webkit_website_data_manager_new_ephemeral(): Pointer
+
+        fun webkit_network_proxy_settings_new(
+            defaultProxyUri: String?,
+            ignoreHosts: Pointer?,
+        ): Pointer?
+
+        fun webkit_network_proxy_settings_free(proxySettings: Pointer)
+
+        fun webkit_website_data_manager_set_network_proxy_settings(
+            manager: Pointer,
+            proxyMode: Int,
+            proxySettings: Pointer?,
+        )
 
         fun webkit_web_context_new_with_website_data_manager(manager: Pointer): Pointer
 
@@ -398,6 +457,7 @@ internal class WebKitGtkView(
 
     companion object {
         private const val LOAD_FINISHED = 3
+        private const val NETWORK_PROXY_MODE_CUSTOM = 2
         private const val POLICY_NAVIGATION_ACTION = 0
         private const val POLICY_NEW_WINDOW_ACTION = 1
         private const val COOKIE_STORAGE_SQLITE = 1

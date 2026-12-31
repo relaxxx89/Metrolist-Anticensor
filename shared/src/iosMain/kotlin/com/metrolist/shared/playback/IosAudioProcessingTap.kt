@@ -8,6 +8,7 @@ import com.metrolist.shared.equalizer.MIN_AUDIO_PREAMP_DB
 import com.metrolist.shared.equalizer.ParametricEqualizer
 import com.metrolist.shared.equalizer.PlaybackEffectProcessor
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.sharimue.SharimueProcessor
 import com.metrolist.shared.utils.Logger
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
@@ -34,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import platform.AVFoundation.AVAsset
 import platform.AVFoundation.AVAssetTrack
@@ -71,7 +73,31 @@ internal class IosAudioTapState(
     val pitch: StateFlow<Float>,
     val pitchAvailable: MutableStateFlow<Boolean>,
     private val onLiveLoudnessMeasured: ((Double) -> Unit)?,
+    val trackId: String,
+    private val playIntro: Boolean,
 ) {
+    val sharimueProcessor = SharimueProcessor()
+
+    private var lastSeededTrackId: String? = null
+
+    @Volatile private var sharimueConfig = Settings.shared.sharimueConfig
+    private val sharimueConfigurationJob =
+        scope.launch {
+            snapshotFlow { Settings.shared.sharimueConfig }.collect {
+                sharimueConfig = it
+            }
+        }
+
+    fun handleSharimueStartOfStream() {
+        if (lastSeededTrackId != trackId) {
+            lastSeededTrackId = trackId
+            applySharimueConfiguration()
+            sharimueProcessor.onTrackStarted(trackId, playIntro)
+        } else {
+            sharimueProcessor.resetForSeek()
+        }
+    }
+
     @Volatile private var configuration = EqualizerProfiles.configuration
     private val configurationJob =
         scope.launch {
@@ -251,11 +277,18 @@ internal class IosAudioTapState(
         framesSinceReport = 0L
     }
 
+    fun applySharimueConfiguration(): Boolean {
+        val config = sharimueConfig
+        sharimueProcessor.update(config)
+        return config.enabled
+    }
+
     fun process(
         sampleCount: Int,
         gain: Float,
         gainDb: Double,
         live: Boolean,
+        sharimueEnabled: Boolean,
     ) {
         val eq = equalizer ?: return
         if (!live) {
@@ -265,6 +298,7 @@ internal class IosAudioTapState(
             }
         }
         eq.processPcmFloat(samples, sampleCount, gainDb)
+        if (sharimueEnabled) sharimueProcessor.processPcmFloat(samples, sampleCount)
         val effects = playbackEffects
         if (effects != null) {
             val effectsConfig = effectsConfiguration
@@ -272,6 +306,7 @@ internal class IosAudioTapState(
             if (effectsConfig.isActive) effects.processPcmFloat(samples, sampleCount)
         }
         if (live) {
+            if (sharimueEnabled) liveNormalizer?.markRemixed()
             processLiveNormalization(sampleCount)
         } else if (gain > 1f) {
             for (index in 0 until sampleCount) samples[index] *= gain
@@ -295,7 +330,7 @@ internal class IosAudioTapState(
         limiter?.processPcmFloat(samples, sampleCount)
         prevLiveGain = to
         framesSinceReport += (sampleCount / channelCount.coerceAtLeast(1)).toLong()
-        val integrated = normalizer.integratedLoudnessLufs
+        val integrated = normalizer.originalLoudnessLufs
         if (normalizer.gatedSeconds >= REPORT_MIN_GATED_SECONDS && integrated != null &&
             framesSinceReport >= REPORT_INTERVAL_SECONDS * sampleRate
         ) {
@@ -307,6 +342,7 @@ internal class IosAudioTapState(
     fun close() {
         configurationJob.cancel()
         effectsConfigurationJob.cancel()
+        sharimueConfigurationJob.cancel()
         pitchJob.cancel()
         releasePitchUnit()
     }
@@ -326,6 +362,8 @@ internal fun installIosAudioProcessingTap(
     liveNormalization: StateFlow<Boolean>,
     pitch: StateFlow<Float>,
     pitchAvailable: MutableStateFlow<Boolean>,
+    trackId: String,
+    playIntro: Boolean = true,
     onLiveLoudnessMeasured: ((Double) -> Unit)? = null,
     onReady: (Boolean) -> Unit,
 ) {
@@ -348,7 +386,16 @@ internal fun installIosAudioProcessingTap(
             return@loadTracksWithMediaType
         }
         val tap =
-            createIosAudioProcessingTap(scope, normalizationGain, liveNormalization, pitch, pitchAvailable, onLiveLoudnessMeasured) ?: run {
+            createIosAudioProcessingTap(
+                scope,
+                normalizationGain,
+                liveNormalization,
+                pitch,
+                pitchAvailable,
+                onLiveLoudnessMeasured,
+                trackId,
+                playIntro,
+            ) ?: run {
                 PlaybackEventLog.error(
                     PlaybackEventKind.PLAYER,
                     "AVFoundation could not create an audio processing tap",
@@ -375,8 +422,11 @@ private fun createIosAudioProcessingTap(
     pitch: StateFlow<Float>,
     pitchAvailable: MutableStateFlow<Boolean>,
     onLiveLoudnessMeasured: ((Double) -> Unit)?,
+    trackId: String,
+    playIntro: Boolean,
 ): MTAudioProcessingTapRef? {
-    val state = IosAudioTapState(scope, normalizationGain, liveNormalization, pitch, pitchAvailable, onLiveLoudnessMeasured)
+    val state =
+        IosAudioTapState(scope, normalizationGain, liveNormalization, pitch, pitchAvailable, onLiveLoudnessMeasured, trackId, playIntro)
     val stableState = StableRef.create(state)
     return memScoped {
         val callbacks = alloc<MTAudioProcessingTapCallbacks>()
@@ -439,6 +489,7 @@ private fun prepareIosAudioTap(
     state.samples = FloatArray(frames * channels)
     state.equalizer = ParametricEqualizer(state.sampleRate, channels, frames)
     state.playbackEffects = PlaybackEffectProcessor(state.sampleRate, channels)
+    state.sharimueProcessor.configure(state.sampleRate, channels)
     state.limiter = LookaheadLimiter(state.sampleRate, channels)
     state.liveNormalizer = LiveLoudnessNormalizer(state.sampleRate, channels, Settings.shared.loudnessLevel.targetLufs)
     state.resetLiveNormalization()
@@ -491,6 +542,7 @@ private fun processIosAudioTap(
         state.playbackEffects?.reset()
         state.limiter?.reset()
         state.resetLiveNormalization()
+        state.handleSharimueStartOfStream()
     }
     val pitchUnit = if (state.pitchUnitFailed) null else state.pitchUnit
     val pitch = state.pitch.value
@@ -525,11 +577,13 @@ private fun processIosAudioTap(
     val live = state.liveNormalization.value
     val currentEffects = state.currentEffectsConfiguration()
     state.playbackEffects?.update(currentEffects)
+    val sharimueEnabled = state.applySharimueConfiguration()
     if (
         !live &&
         gain == 1f &&
         eq.canBypassUnityFloat(gainDb) &&
         !currentEffects.isActive &&
+        !sharimueEnabled &&
         iosFloatAudioBuffersInRange(buffers, frames, state.channelCount)
     ) {
         if (AudioSpectrumMeter.hasConsumers.value) {
@@ -540,7 +594,7 @@ private fun processIosAudioTap(
         return
     }
     processIosFloatAudioBuffers(buffers, frames, state.channelCount, state.samples) { _, sampleCount ->
-        state.process(sampleCount, gain, gainDb, live)
+        state.process(sampleCount, gain, gainDb, live, sharimueEnabled)
     }
 }
 

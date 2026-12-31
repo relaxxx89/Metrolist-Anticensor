@@ -107,11 +107,13 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                 description = stringResource(Res.string.sponsorblock_podcasts_description),
                 checked = settings.sponsorBlockEnabled,
             ) { settings.sponsorBlockEnabled = it }
+            val skipPaused = host.platform == SettingsPlatform.ANDROID && settings.sharimueEnabled
             switch(
                 id = "skipSilence",
                 title = stringResource(Res.string.skip_silence),
-                description = stringResource(Res.string.skip_silence_desc),
+                description = stringResource(if (skipPaused) Res.string.sharimue_skip_paused else Res.string.skip_silence_desc),
                 checked = settings.skipSilence,
+                enabled = !skipPaused,
             ) {
                 settings.skipSilence = it
                 host.onSettingChanged(SettingsChangeEffect.AUDIO, null)
@@ -121,13 +123,15 @@ internal fun SettingsUiRegistryBuilder.registerPlaybackSettings(host: SharedSett
                     id = "skipSilenceInstant",
                     title = stringResource(Res.string.skip_silence_instant),
                     description =
-                        if (settings.skipSilence) {
+                        if (skipPaused) {
+                            stringResource(Res.string.sharimue_skip_paused)
+                        } else if (settings.skipSilence) {
                             stringResource(Res.string.skip_silence_instant_desc)
                         } else {
                             stringResource(Res.string.settings_requires_enabled, stringResource(Res.string.skip_silence))
                         },
                     checked = settings.skipSilenceInstant,
-                    enabled = settings.skipSilence,
+                    enabled = settings.skipSilence && !skipPaused,
                 ) {
                     settings.skipSilenceInstant = it
                     host.onSettingChanged(SettingsChangeEffect.AUDIO, null)

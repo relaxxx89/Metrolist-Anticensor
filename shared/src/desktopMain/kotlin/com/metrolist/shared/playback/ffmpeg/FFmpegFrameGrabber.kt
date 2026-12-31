@@ -660,6 +660,7 @@ class FFmpegFrameGrabber : FrameGrabber {
             }
 
             val options = AVDictionary(null)
+            val proxyProtocolWhitelist = desktopProxyProtocolWhitelist(sourceInputStream)
             val isRawDemuxer = !super.format.isNullOrEmpty() && (super.format == "rawvideo" || super.format == "image2")
             if (super.frameRate > 0) {
                 val r = av_d2q(super.frameRate, 1001000)
@@ -690,6 +691,11 @@ class FFmpegFrameGrabber : FrameGrabber {
                 if (key != "hwaccel") {
                     av_dict_set(options, key, value, 0)
                 }
+            }
+            // With a built-in desktop proxy active or invalid, no FFmpeg input may open network URLs
+            // through nested playlists or a direct fallback; remote streams also cannot open file/pipe.
+            proxyProtocolWhitelist?.let { whitelist ->
+                av_dict_set(options, "protocol_whitelist", whitelist, 0)
             }
 
             sourceInputStream?.let { is_ ->
@@ -734,6 +740,9 @@ class FFmpegFrameGrabber : FrameGrabber {
                 // A failed open frees the format context, so a retry would lose custom IO.
                 if (ret < 0 && retryWithoutPixelFormat) {
                     av_dict_set(options, "pixel_format", null, 0)
+                    proxyProtocolWhitelist?.let { whitelist ->
+                        av_dict_set(options, "protocol_whitelist", whitelist, 0)
+                    }
                     ret = avformat_open_input(oc, filename, f, options)
                 }
                 if (ret < 0) {

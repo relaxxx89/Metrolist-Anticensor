@@ -7,9 +7,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -42,8 +47,10 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
@@ -51,13 +58,17 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.uncensor_ab_badge
+import com.metrolist.shared.generated.resources.uncensor_menu_replaced
 import com.metrolist.shared.generated.resources.unknown_artist
 import com.metrolist.shared.generated.resources.view_artist
 import com.metrolist.shared.model.ArtistTiny
+import com.metrolist.shared.playback.LocalPlayerSession
 import com.metrolist.shared.settings.displayName
 import com.metrolist.shared.ui.LocalIsTv
 import com.metrolist.shared.ui.components.CollectionPreviews
@@ -67,6 +78,7 @@ import com.metrolist.shared.ui.components.animateMarquee
 import com.metrolist.shared.ui.theme.rememberReducedMotion
 import com.metrolist.shared.ui.tv.tvLinkContentColor
 import com.metrolist.shared.ui.tv.tvLinkHighlight
+import com.metrolist.shared.uncensor.SoundCloudStreamResolver
 import kotlinx.coroutines.delay
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.ceil
@@ -108,6 +120,50 @@ private val HorizontalOverflowClip =
         ): Outline = Outline.Rectangle(Rect(0f, -size.height, size.width, size.height * 2f))
     }
 
+private const val LOCAL_UNCENSOR_PROFILE_ID = "local-uncensor"
+
+@Composable
+private fun isUncensorReplacementPlaying(): Boolean {
+    val session = LocalPlayerSession.current ?: return false
+    val replacementVideoId by
+        session.currentPlaybackResource.collectWhilePlayerActive { resource ->
+            resource
+                ?.takeIf {
+                    it.profileId == LOCAL_UNCENSOR_PROFILE_ID || it.profileId == SoundCloudStreamResolver.PROFILE_ID
+                }?.videoId
+        }
+    val currentSongId by session.currentSong.collectWhilePlayerActive { it?.id }
+    return replacementVideoId != null && replacementVideoId == currentSongId
+}
+
+@Composable
+private fun UncensorReplacementBadge() {
+    val description = stringResource(Res.string.uncensor_menu_replaced)
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        modifier =
+            Modifier
+                .height(16.dp)
+                .clearAndSetSemantics { contentDescription = description },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = stringResource(Res.string.uncensor_ab_badge),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 10.sp),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
 @Composable
 fun PlayerArtistLine(
     artists: List<ArtistTiny>?,
@@ -121,11 +177,19 @@ fun PlayerArtistLine(
     fallbackText: String = stringResource(Res.string.unknown_artist),
     isExplicit: Boolean = false,
 ) {
+    val showsUncensorReplacement = isUncensorReplacementPlaying()
+    val hasArtistText = !artists.isNullOrEmpty() || (artists == null && fallbackText.isNotEmpty())
     Row(
         modifier = modifier,
         horizontalArrangement = if (centered) Arrangement.Center else Arrangement.Start,
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (showsUncensorReplacement) {
+            UncensorReplacementBadge()
+            if (isExplicit || hasArtistText) {
+                Spacer(Modifier.width(4.dp))
+            }
+        }
         if (isExplicit) {
             val badgeModifier =
                 if (style.fontSize.isSp) {
@@ -134,7 +198,7 @@ fun PlayerArtistLine(
                     Modifier
                 }
             ExplicitBadge(badgeModifier, tint = color)
-            if (!artists.isNullOrEmpty() || (artists == null && fallbackText.isNotEmpty())) {
+            if (hasArtistText) {
                 Spacer(Modifier.width(4.dp))
             }
         }

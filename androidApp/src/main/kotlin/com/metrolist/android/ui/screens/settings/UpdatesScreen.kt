@@ -151,6 +151,7 @@ import com.metrolist.shared.generated.resources.updates_status_current
 import com.metrolist.shared.generated.resources.updates_title
 import com.metrolist.shared.generated.resources.updates_version
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.screens.displayForkVersion
 import com.metrolist.shared.ui.settings.LocalSettingsPageHasTopBar
 import com.metrolist.shared.ui.settings.settingsPageSubtitle
 import com.metrolist.shared.ui.update.GitHubMarkdown
@@ -424,7 +425,7 @@ private fun statusItem(
                     pending -> stringResource(Res.string.update_pending)
                     state is AppUpdateState.Checking -> stringResource(Res.string.updates_checking)
                     state is AppUpdateState.Error -> stringResource(Res.string.updates_error)
-                    else -> stringResource(Res.string.updates_status_current, AppUpdateManager.currentVersion)
+                    else -> stringResource(Res.string.updates_status_current, displayForkVersion(AppUpdateManager.currentVersion))
                 },
             ),
         icon =
@@ -768,7 +769,7 @@ fun UpdateDetailsScreen(
 
                 if (release == null) {
                     UpdateInfo(
-                        version = AppUpdateManager.currentVersion,
+                        version = displayForkVersion(AppUpdateManager.currentVersion),
                         versionLabel = stringResource(if (crashRecovery) Res.string.crash_updates_version else Res.string.updates_version),
                         details =
                             listOf(

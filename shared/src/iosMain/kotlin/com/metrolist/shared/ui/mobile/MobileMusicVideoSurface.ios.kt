@@ -27,6 +27,7 @@ import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.enter_fullscreen
 import com.metrolist.shared.playback.IosMusicVideoSurfacePlayer
 import com.metrolist.shared.playback.IosPlaybackController
+import com.metrolist.shared.playback.isMusicVideoFirstFrameTimedOut
 import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.components.isPurpleGradeActive
 import com.metrolist.shared.ui.icons.MetrolistIcons
@@ -48,6 +49,7 @@ import platform.UIKit.UIApplicationDidBecomeActiveNotification
 import platform.UIKit.UIApplicationState
 import platform.UIKit.UIApplicationWillResignActiveNotification
 import platform.UIKit.UIView
+import kotlin.time.TimeSource
 
 @OptIn(ExperimentalForeignApi::class)
 @Composable
@@ -135,7 +137,11 @@ internal actual fun MobileMusicVideoSurface(
             firstFrameRendered = false
             return@LaunchedEffect
         }
+        var waitingSince = TimeSource.Monotonic.markNow()
         while (isActive) {
+            // Only count wait time while playback is expected to progress, so pausing mid-load
+            // cannot be reported as a first-frame failure.
+            if (!state.isPlaying) waitingSince = TimeSource.Monotonic.markNow()
             if (video.hasFailed()) {
                 controller.reportVideoPlaybackFailure()
                 break
@@ -145,7 +151,11 @@ internal actual fun MobileMusicVideoSurface(
                 break
             }
             video.applyPendingSeek()
-            firstFrameRendered = video.ready && video.positionSynchronized
+            if (video.ready && video.positionSynchronized) firstFrameRendered = true
+            if (isMusicVideoFirstFrameTimedOut(waitingSince.elapsedNow().inWholeMilliseconds, firstFrameRendered)) {
+                controller.reportVideoPlaybackFailure()
+                break
+            }
             delay(250)
         }
     }

@@ -239,6 +239,9 @@ import com.metrolist.shared.constants.ResumeOnOpenModeKey
 import com.metrolist.shared.constants.ScrobblingEnabledKey
 import com.metrolist.shared.constants.SeekDurationSecondsKey
 import com.metrolist.shared.constants.SentryEnabledKey
+import com.metrolist.shared.constants.SharimueEnabledKey
+import com.metrolist.shared.constants.SharimueLevelKey
+import com.metrolist.shared.constants.SharimueSeedModeKey
 import com.metrolist.shared.constants.ShowBottomNavHomeKey
 import com.metrolist.shared.constants.ShowBottomNavLibraryKey
 import com.metrolist.shared.constants.ShowBottomNavSearchKey
@@ -303,6 +306,9 @@ import com.metrolist.shared.model.PlaylistSongSort
 import com.metrolist.shared.model.SortDirection
 import com.metrolist.shared.playback.SleepTimerDefaults
 import com.metrolist.shared.remoteapi.DEFAULT_REMOTE_API_PORT
+import com.metrolist.shared.sharimue.SharimueConfig
+import com.metrolist.shared.sharimue.SharimueLevel
+import com.metrolist.shared.sharimue.SharimueSeedMode
 import com.metrolist.shared.update.ReleaseVersion
 import com.metrolist.shared.youtube.playback.PlaybackNetworkState
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
@@ -528,6 +534,17 @@ class Settings(
     var playbackEffectChopRepeatCount by preference(PlaybackEffectChopRepeatCountKey, 2)
     var playbackEffectChopSmart by preference(PlaybackEffectChopSmartKey, false)
     var playbackEffectMakeupGainDb by preference(PlaybackEffectMakeupGainDbKey, 0f)
+    var sharimueEnabled by preference(SharimueEnabledKey, false)
+    var sharimueLevel by preference(SharimueLevelKey, 2)
+    var sharimueSeedMode by preference(SharimueSeedModeKey, 0)
+
+    val sharimueConfig: SharimueConfig by derivedStateOf {
+        SharimueConfig(
+            enabled = sharimueEnabled,
+            level = SharimueLevel.entries[sharimueLevel.coerceIn(1, SharimueLevel.entries.size) - 1],
+            seedMode = SharimueSeedMode.entries[sharimueSeedMode.coerceIn(0, SharimueSeedMode.entries.lastIndex)],
+        )
+    }
 
     val playbackEffectConfig: PlaybackEffectConfig by derivedStateOf {
         normalizePlaybackEffectConfig(

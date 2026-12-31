@@ -40,9 +40,11 @@ import com.metrolist.shared.generated.resources.local_uncensor_update
 import com.metrolist.shared.generated.resources.local_uncensor_update_error
 import com.metrolist.shared.generated.resources.now_playing
 import com.metrolist.shared.generated.resources.ok
+import com.metrolist.shared.generated.resources.uncensor_diag_sources
 import com.metrolist.shared.generated.resources.uncensor_ios_session_original
 import com.metrolist.shared.generated.resources.uncensor_ios_session_original_desc
 import com.metrolist.shared.generated.resources.uncensor_manager_stats
+import com.metrolist.shared.generated.resources.uncensor_manager_stats_rules
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.playback.PlaybackController
 import com.metrolist.shared.uncensor.IosLocalUncensor
@@ -69,6 +71,9 @@ fun IosUncensorSettingsPage(
         remember(playbackController) {
             playbackController.presentationState.map { it.currentSong }.distinctUntilChanged()
         }.collectAsState(initial = playbackController.state.value.currentSong)
+    val playing by remember(playbackController) {
+        playbackController.presentationState.map { it.currentPlaybackResource }.distinctUntilChanged()
+    }.collectAsState(initial = playbackController.state.value.currentPlaybackResource)
     val library by IosLocalUncensor.library.collectAsState()
     var uncensorEnabled by remember { mutableStateOf(Settings.shared.localUncensorEnabled) }
     var uncensorAutoStream by remember { mutableStateOf(Settings.shared.localUncensorAutoStream) }
@@ -78,6 +83,8 @@ fun IosUncensorSettingsPage(
     var uncensorBusy by remember { mutableStateOf(false) }
     var uncensorError by remember { mutableStateOf<String?>(null) }
     val rules = remember(uncensorRevision) { IosLocalUncensor.rules() }
+    val manualCount = rules.values.count { it != null }
+    val excludedCount = rules.values.count { it == null }
     val catalog = Settings.shared.localUncensorCatalog
     var lastCatalogCount by remember { mutableIntStateOf(0) }
     val catalogCount by
@@ -92,7 +99,7 @@ fun IosUncensorSettingsPage(
     val uncensorErrorText = stringResource(Res.string.local_uncensor_error)
     val uncensorUpdateErrorText = stringResource(Res.string.local_uncensor_update_error)
     val currentMatch by
-        produceState<Pair<Boolean, String?>?>(null, currentSong?.id, library, uncensorEnabled, uncensorRevision) {
+        produceState<Pair<Boolean, String?>?>(null, currentSong?.id, catalog, library, uncensorEnabled, uncensorRevision) {
             val song = currentSong
             if (song == null || !Settings.shared.localUncensorEnabled || !IosLocalUncensor.supports(song)) {
                 value = null
@@ -126,26 +133,33 @@ fun IosUncensorSettingsPage(
                 trailingContent = { Switch(uncensorEnabled, onCheckedChange = null) },
             )
             if (uncensorEnabled) {
+                val source = uncensorPlaybackLabel(playing, currentSong?.id, IosLocalUncensor.PROFILE_ID)
+                StorageSettingRow(
+                    source ?: stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
+                    if (source !=
+                        null
+                    ) {
+                        currentSong?.title
+                    } else {
+                        stringResource(Res.string.uncensor_manager_stats_rules, manualCount, excludedCount)
+                    },
+                    isFirst = false,
+                    isLast = true,
+                )
+            }
+        }
+        if (uncensorEnabled) {
+            StorageSection(stringResource(Res.string.uncensor_diag_sources)) {
                 StorageSettingRow(
                     stringResource(Res.string.local_uncensor_auto_stream),
                     stringResource(Res.string.local_uncensor_auto_stream_desc),
+                    isFirst = true,
                     checked = uncensorAutoStream,
                     onClick = {
                         uncensorAutoStream = !uncensorAutoStream
                         Settings.shared.localUncensorAutoStream = uncensorAutoStream
                     },
                     trailingContent = { Switch(uncensorAutoStream, onCheckedChange = null) },
-                )
-                StorageSettingRow(
-                    stringResource(Res.string.local_uncensor_extended),
-                    stringResource(Res.string.local_uncensor_extended_desc),
-                    checked = uncensorExtended,
-                    onClick = {
-                        uncensorExtended = !uncensorExtended
-                        Settings.shared.localUncensorExtended = uncensorExtended
-                        uncensorRevision++
-                    },
-                    trailingContent = { Switch(uncensorExtended, onCheckedChange = null) },
                 )
                 StorageSettingRow(
                     stringResource(Res.string.local_uncensor_folder),
@@ -169,6 +183,7 @@ fun IosUncensorSettingsPage(
                     } else {
                         stringResource(Res.string.local_uncensor_count, catalogCount)
                     },
+                    isFirst = false,
                     isLast = false,
                     enabled = !uncensorBusy,
                     onClick = {
@@ -189,16 +204,18 @@ fun IosUncensorSettingsPage(
                     },
                 )
                 StorageSettingRow(
-                    stringResource(Res.string.local_uncensor_count, catalogCount),
-                    isLast = false,
-                )
-                StorageSettingRow(
-                    stringResource(Res.string.uncensor_manager_stats, library.count, library.byTitle.size),
+                    stringResource(Res.string.local_uncensor_extended),
+                    stringResource(Res.string.local_uncensor_extended_desc),
                     isLast = true,
+                    checked = uncensorExtended,
+                    onClick = {
+                        uncensorExtended = !uncensorExtended
+                        Settings.shared.localUncensorExtended = uncensorExtended
+                        uncensorRevision++
+                    },
+                    trailingContent = { Switch(uncensorExtended, onCheckedChange = null) },
                 )
             }
-        }
-        if (uncensorEnabled) {
             currentSong?.let { song ->
                 if (IosLocalUncensor.supports(song)) {
                     val rulePath = rules[song.id]

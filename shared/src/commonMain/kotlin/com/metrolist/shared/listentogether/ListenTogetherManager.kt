@@ -179,6 +179,9 @@ class ListenTogetherManager(
         const val READY_TIMEOUT_MS = 30_000L
         const val BARRIER_TIMEOUT_MS = 25_000L
         const val MAX_TRACKED_REQUESTS = 128
+
+        // Ktor's OkHttp engine rejects maxFrameSize, so received frames are checked here.
+        const val MAX_FRAME_SIZE_BYTES = 256 * 1024
         const val SYNC_RETRY_DELAY_MS = 1_100L
         val BACKGROUND_REQUEST_TYPES =
             setOf(MessageTypes.PLAYBACK_ACTION, MessageTypes.BUFFER_READY, MessageTypes.REQUEST_SYNC, MessageTypes.PING)
@@ -515,6 +518,7 @@ class ListenTogetherManager(
                     val serverCapabilities =
                         withTimeoutOrNull(CAPABILITY_TIMEOUT_MS.milliseconds) {
                             val frame = session.incoming.receive() as? Frame.Binary ?: return@withTimeoutOrNull null
+                            if (frame.data.size > MAX_FRAME_SIZE_BYTES) return@withTimeoutOrNull null
                             withContext(codecDispatcher) { runCatching { codec.decodeServerCapabilities(frame.data) }.getOrNull() }
                         }
                     if (!Settings.shared.listenTogetherEnabled || closed || generation != connectionGeneration) return@launch
@@ -548,7 +552,14 @@ class ListenTogetherManager(
                     sendPendingAction()
                     for (frame in session.incoming) {
                         if (generation != connectionGeneration || socket !== session) break
-                        if (frame is Frame.Binary) handleBinary(frame.data, generation)
+                        if (frame is Frame.Binary) {
+                            if (frame.data.size > MAX_FRAME_SIZE_BYTES) {
+                                log(ListenTogetherLogLevel.WARNING, "WebSocket frame exceeds size limit")
+                                session.cancel()
+                                break
+                            }
+                            handleBinary(frame.data, generation)
+                        }
                     }
                     if (generation == connectionGeneration && socket === session) {
                         val reason = withTimeoutOrNull(CLOSE_REASON_TIMEOUT_MS.milliseconds) { session.closeReason.await() }

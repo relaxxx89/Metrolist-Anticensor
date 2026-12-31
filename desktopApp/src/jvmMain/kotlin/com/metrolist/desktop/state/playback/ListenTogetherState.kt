@@ -42,12 +42,12 @@ import com.metrolist.shared.listentogether.network.isAllowedListenTogetherServer
 import com.metrolist.shared.listentogether.toSongItem
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.network.HttpFailureLog
-import com.metrolist.shared.network.WindowsTrustStore
+import com.metrolist.shared.network.sharedHttpEngine
+import com.metrolist.shared.network.sharedHttpTransportHandlesFailures
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.utils.XdgUtils
 import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.HttpTimeoutConfig
 import io.ktor.client.plugins.websocket.WebSockets
@@ -62,7 +62,6 @@ import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 
 object ListenTogetherState {
-    private const val MAX_FRAME_SIZE_BYTES = 256L * 1024
     private val timestampFormatter = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
     private val presentationTextMap = ConcurrentHashMap<ListenTogetherText, String>()
 
@@ -95,14 +94,10 @@ object ListenTogetherState {
 
     private val httpClientDelegate =
         lazy {
-            HttpClient(CIO) {
-                engine {
-                    WindowsTrustStore.trustManager?.let { manager -> https { trustManager = manager } }
-                }
-                install(HttpFailureLog)
-                install(WebSockets) {
-                    maxFrameSize = MAX_FRAME_SIZE_BYTES
-                }
+            HttpClient(sharedHttpEngine) {
+                install(HttpFailureLog) { transportHandledByEngine = sharedHttpTransportHandlesFailures }
+                // OkHttp rejects custom maxFrameSize; ListenTogetherManager enforces the frame limit.
+                install(WebSockets)
                 install(HttpTimeout) {
                     connectTimeoutMillis = 30_000L
                     requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
@@ -160,7 +155,7 @@ object ListenTogetherState {
 
     fun close() {
         listenTogetherManager.close()
-        if (httpClientDelegate.isInitialized()) httpClient.close()
+        // The shared HTTP engine is also used by other desktop clients and outlives this one.
     }
 
     private fun presentationText(key: ListenTogetherText): String {

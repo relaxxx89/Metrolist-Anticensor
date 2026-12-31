@@ -667,7 +667,7 @@ class MusicPlayer internal constructor(
                 snapshotFlow { Settings.shared.audioNormalization to Settings.shared.loudnessLevel },
                 _playbackPitch,
                 AudioSpectrumMeter.hasConsumers,
-                snapshotFlow { Settings.shared.playbackEffectConfig.isActive },
+                snapshotFlow { Settings.shared.playbackEffectConfig.isActive || Settings.shared.sharimueEnabled },
             ) { eqIdentity, normalization, pitch, meterActive, effectsActive ->
                 listOf(eqIdentity, normalization, pitch, meterActive, effectsActive)
             }.distinctUntilChanged().collect {
@@ -886,6 +886,7 @@ class MusicPlayer internal constructor(
         val gain = normalizationGain(resource)
         return (airPlayRoute && gain != 1f) ||
             resource.knownNormalizationGain() == null ||
+            Settings.shared.sharimueEnabled ||
             needsIosAudioProcessingTap(
                 equalizerIdentity = EqualizerProfiles.configuration.isIdentity,
                 normalizationGain = gain,
@@ -1291,6 +1292,7 @@ class MusicPlayer internal constructor(
         }
         planCrossfadeSwitch(playerItem, _duration.value, crossfadePlanPositionMs ?: positionMs)
         if (playbackCapture === capture) playbackCache?.release(capture) else playbackCapture = capture
+        val resumingRemix = preservePlaybackInstance && audioTapInstalled && positionMs > 0L
         audioTapInstalled = reusablePrepared?.audioTapInstalled ?: false
         audioTapAttempted = reusablePrepared?.audioTapAttempted ?: shouldInstallTap
         audioTapGain = reusablePrepared?.audioTapGain ?: MutableStateFlow(1f)
@@ -1307,6 +1309,8 @@ class MusicPlayer internal constructor(
                 audioTapLiveNormalization,
                 playbackPitch,
                 activePitchAvailability.value,
+                trackId = resource?.videoId ?: song.id,
+                playIntro = !resumingRemix,
                 onLiveLoudnessMeasured = liveLoudnessReporter(resource),
             ) { installed ->
                 scope.launch(Dispatchers.Main.immediate) {
@@ -1747,6 +1751,7 @@ class MusicPlayer internal constructor(
     private fun liveLoudnessReportable(): Boolean =
         EqualizerProfiles.configuration.isIdentity &&
             !Settings.shared.playbackEffectConfig.isActive &&
+            !Settings.shared.sharimueEnabled &&
             Settings.shared.audioBoostDb == 0f &&
             _playbackSpeed.value == 1f &&
             _playbackPitch.value == 1f
@@ -1911,6 +1916,7 @@ class MusicPlayer internal constructor(
                 prepared.audioTapLiveNormalization,
                 playbackPitch,
                 prepared.pitchAvailability,
+                trackId = resource.videoId,
                 onLiveLoudnessMeasured = liveLoudnessReporter(resource),
             ) { installed ->
                 scope.launch(Dispatchers.Main.immediate) {
@@ -2391,6 +2397,7 @@ class MusicPlayer internal constructor(
                         disabledLiveNormalization,
                         playbackPitch,
                         bridge.pitchAvailability,
+                        trackId = bridge.prepared.resource.videoId,
                     ) { installed ->
                         scope.launch(Dispatchers.Main.immediate) {
                             if (crossfadeBridge !== bridge) return@launch

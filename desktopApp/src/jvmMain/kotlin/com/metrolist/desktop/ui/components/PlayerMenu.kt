@@ -146,6 +146,7 @@ import com.metrolist.shared.ui.menu.blockArtistMenuAction
 import com.metrolist.shared.ui.menu.dislikeMenuAction
 import com.metrolist.shared.ui.menu.equalizerMenuAction
 import com.metrolist.shared.ui.menu.rememberDeleteUploadAction
+import com.metrolist.shared.ui.menu.rememberSharimueAction
 import com.metrolist.shared.ui.menu.songPrimaryActions
 import com.metrolist.shared.ui.menu.suggestToHostMenuAction
 import com.metrolist.shared.ui.menu.tempoPitchMenuAction
@@ -153,6 +154,8 @@ import com.metrolist.shared.ui.playback.LocalPlaybackController
 import com.metrolist.shared.ui.settings.SettingsPageId
 import com.metrolist.shared.utils.ShareUrls
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.getString
@@ -585,6 +588,12 @@ fun PlayerMenuPanel(
         PlayerState.isListenTogetherGuest() ||
             (isInListenTogetherRoom && listenTogetherRole == ListenTogetherRoomRole.GUEST)
     var showTempoPitch by remember { mutableStateOf(false) }
+    val casting by remember {
+        PlayerState.castManager.state
+            .map { it.isConnected }
+            .distinctUntilChanged()
+    }.collectAsState(PlayerState.castManager.state.value.isConnected)
+    val sharimueAction = rememberSharimueAction(available = !casting)
     var showEqualizer by remember { mutableStateOf(false) }
     var pendingRender by remember { mutableStateOf<PendingRender?>(null) }
     if (showEqualizer) {
@@ -810,6 +819,7 @@ fun PlayerMenuPanel(
                 listOfNotNull(
                     equalizerMenuAction(onOpen = { showEqualizer = true }),
                     tempoPitchMenuAction(varispeed) { showTempoPitch = true },
+                    sharimueAction,
                     renderAction,
                     onShowDetailsDialog?.let { action ->
                         PlayerMenuAction(

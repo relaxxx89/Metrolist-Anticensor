@@ -20,6 +20,7 @@ import com.metrolist.shared.playback.mediaDurationMsForOutFrames
 import com.metrolist.shared.playback.mediaMsForOutFrame
 import com.metrolist.shared.playback.normalizationBoostPcm16
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.sharimue.SharimueProcessor
 import com.metrolist.shared.youtube.playback.PlaybackEventKind
 import com.metrolist.shared.youtube.playback.PlaybackEventLog
 import java.util.ArrayDeque
@@ -206,6 +207,7 @@ class AudioRenderer internal constructor(
     private var tempoProcessor: AudioTempoProcessor? = null
     private val equalizer = ParametricEqualizer(sampleRate, channelCount)
     private val playbackEffects = PlaybackEffectProcessor(sampleRate, channelCount)
+    private val sharimue = SharimueProcessor()
 
     // Chunk-tagged media starts for chop sync. Each chunk records the media frame where its first
     // output frame begins; tempo lookahead still makes this beat-approximate, not frame-exact.
@@ -232,6 +234,7 @@ class AudioRenderer internal constructor(
 
     init {
         playbackEffects.onChopStarted = ::onProcessorChop
+        sharimue.configure(sampleRate, channelCount)
         line = createOutputLine(start = true, device = preferredDevice)
         isPlaying = true
         desiredLineActive = true
@@ -315,9 +318,9 @@ class AudioRenderer internal constructor(
                 val previousTailSize = previousTail?.size ?: 0
                 val processed =
                     if (previousTailSize == 0) {
-                        processPlaybackEffectsLocked(chunks)
+                        processPlaybackEffectsLocked(processSharimueLocked(chunks))
                     } else {
-                        previousTail.orEmpty() + processPlaybackEffectsLocked(chunks.drop(previousTailSize))
+                        previousTail.orEmpty() + processPlaybackEffectsLocked(processSharimueLocked(chunks.drop(previousTailSize)))
                     }
                 pendingSkipMediaFrames += skippedThisCall
                 processed to outputGeneration
@@ -949,6 +952,36 @@ class AudioRenderer internal constructor(
         return equalizerOutput
     }
 
+    private var sharimueSamples = ShortArray(0)
+
+    private fun processSharimueLocked(chunks: List<RenderedAudioChunk>): List<RenderedAudioChunk> {
+        val config = Settings.shared.sharimueConfig
+        sharimue.update(config)
+        if (!config.enabled) return chunks
+        if (chunks.isNotEmpty() && liveNormalizationEnabled) {
+            synchronized(liveLock) { liveNormalizer?.markRemixed() }
+        }
+        for (chunk in chunks) applySharimue(chunk.data)
+        return chunks
+    }
+
+    private fun applySharimue(data: ByteArray) {
+        val count = data.size / 2
+        if (sharimueSamples.size < count) sharimueSamples = ShortArray(count)
+        for (i in 0 until count) {
+            sharimueSamples[i] = ((data[2 * i].toInt() and 0xff) or (data[2 * i + 1].toInt() shl 8)).toShort()
+        }
+        sharimue.processPcm16(sharimueSamples, count)
+        for (i in 0 until count) {
+            data[2 * i] = sharimueSamples[i].toByte()
+            data[2 * i + 1] = (sharimueSamples[i].toInt() shr 8).toByte()
+        }
+    }
+
+    fun onTrackStarted(seedKey: String?) {
+        synchronized(safeLock) { sharimue.onTrackStarted(seedKey) }
+    }
+
     private var playbackEffectSamples = ShortArray(0)
 
     private fun processPlaybackEffectsLocked(chunks: List<RenderedAudioChunk>): List<RenderedAudioChunk> {
@@ -985,12 +1018,20 @@ class AudioRenderer internal constructor(
 
     private fun onProcessorChop(event: ChopEvent) {
         val state = chopSyncState ?: return
+        // totalFrames is whole slice plays; round the slice once so video repeat wraps stay phase-aligned.
+        val sliceDurationMs = mediaDurationMsForOutFrames(event.sliceFrames, chunkSpeed, sampleRate)
+        val plays =
+            if (event.sliceFrames > 0) {
+                (event.totalFrames.toFloat() / event.sliceFrames).roundToInt().coerceAtLeast(1)
+            } else {
+                1
+            }
         state.publish(
             MediaChopEvent(
                 triggerMs = mediaMsForOutFrame(chunkMediaStartFrame, chunkOutStartFrame, event.triggerFrame, chunkSpeed, sampleRate),
                 sliceStartMs = mediaMsForOutFrame(chunkMediaStartFrame, chunkOutStartFrame, event.sliceStartFrame, chunkSpeed, sampleRate),
-                sliceDurationMs = mediaDurationMsForOutFrames(event.sliceFrames, chunkSpeed, sampleRate),
-                totalDurationMs = mediaDurationMsForOutFrames(event.totalFrames, chunkSpeed, sampleRate),
+                sliceDurationMs = sliceDurationMs,
+                totalDurationMs = sliceDurationMs * plays,
             ),
         )
     }
@@ -1046,7 +1087,7 @@ class AudioRenderer internal constructor(
             }
             estimator.processPcm16(liveSamples, count)
             liveFramesSinceReport += count / channelCount
-            val integrated = estimator.integratedLoudnessLufs
+            val integrated = estimator.originalLoudnessLufs
             if (estimator.gatedSeconds >= LiveLoudnessNormalizer.REPORT_FULL_GATED_SECONDS && integrated != null &&
                 liveFramesSinceReport >= liveReportIntervalFrames
             ) {
@@ -1176,6 +1217,7 @@ class AudioRenderer internal constructor(
             positionClock.reset(mediaMs, lineFrame, playbackSpeed)
             silenceSkipper.reset()
             playbackEffects.reset()
+            sharimue.resetForSeek(resuming = mediaMs > 0L)
             sourceFrame = mediaMs * sampleRate / 1000
             resetChopSyncBase(sourceFrame)
             normalizedFrom = Long.MAX_VALUE
@@ -1270,6 +1312,7 @@ class AudioRenderer internal constructor(
                 equalizer.reset()
                 silenceSkipper.reset()
                 playbackEffects.reset()
+                sharimue.resetForSeek()
                 resetChopSyncBase(sourceFrame)
                 line
             }
@@ -1325,7 +1368,7 @@ class AudioRenderer internal constructor(
                 }
                 tempoProcessor?.process(null) { add(chunkFor(it, processorSpeed)) }
             }
-        return processPlaybackEffectsLocked(tail)
+        return processPlaybackEffectsLocked(processSharimueLocked(tail))
     }
 
     /** Queues the end of the current stream without waiting for the device to play it. */
@@ -1355,6 +1398,7 @@ class AudioRenderer internal constructor(
     ): Boolean =
         synchronized(safeLock) {
             if (closed) return false
+            if (mediaMs > 0L) sharimue.resetForSeek(resuming = true)
             streamStartFrame = writtenFrameCount
             positionSpeed = playbackSpeed
             positionClock.reset(mediaMs, streamStartFrame, playbackSpeed)

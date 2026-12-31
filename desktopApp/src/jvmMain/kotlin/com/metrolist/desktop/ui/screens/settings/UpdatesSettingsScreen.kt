@@ -65,6 +65,7 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.AlertDialog
 import com.metrolist.shared.ui.components.PopupContent
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import com.metrolist.shared.ui.screens.displayForkVersion
 import com.metrolist.shared.ui.settings.settingsPageSubtitle
 import com.metrolist.shared.ui.update.GitHubMarkdown
 import com.metrolist.shared.ui.update.UpdateInfo
@@ -168,7 +169,7 @@ fun UpdatesSettingsScreen(colorScheme: ColorScheme) {
         }
         Column(Modifier.padding(horizontal = 16.dp)) {
             UpdateInfo(
-                version = BuildConfig.APP_VERSION,
+                version = displayForkVersion(BuildConfig.APP_VERSION),
                 details =
                     listOf(
                         stringResource(Res.string.updates_last_check) to

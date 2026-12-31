@@ -1,9 +1,13 @@
 package com.metrolist.desktop.utils
 
 import com.metrolist.desktop.utils.WaylandScale.LibC
+import com.metrolist.shared.network.desktopNetworkProxy
 import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -25,6 +29,80 @@ internal fun configureLinuxWebKitRenderer(
     }
 }
 
+/** Local hosts and private ranges that bypass the built-in proxy, matching the shared desktop proxy policy. */
+internal val linuxWebViewLocalProxyExceptions: List<String> =
+    listOf(
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        ".localhost",
+        ".local",
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "::1",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+
+/** Whether the built-in proxy is disabled or exposes a usable proxy URI for network WebViews. */
+internal fun isDesktopWebViewProxyUsable(): Boolean {
+    val proxy =
+        try {
+            desktopNetworkProxy()
+        } catch (_: IOException) {
+            return false
+        }
+    return proxy == null || linuxWebViewProxyUri(proxy) != null
+}
+
+/**
+ * Wry exposes no per-view proxy option, so WebKitGTK's default proxy resolver reads these process variables.
+ * Run after settings load and before any WebView starts. libproxy keeps GLib from preferring GNOME's desktop
+ * proxy settings; the values never contain credentials, and no_proxy keeps local and LAN hosts direct.
+ */
+internal fun configureLinuxWebViewProxyEnvironment(
+    osName: String = System.getProperty("os.name"),
+    desktopProxy: () -> Proxy? = { desktopNetworkProxy() },
+    setEnvironment: (String, String, Int) -> Int = { name, value, overwrite ->
+        Native.load("c", LibC::class.java).setenv(name, value, overwrite)
+    },
+): Boolean {
+    if (!osName.lowercase().contains("linux")) return true
+    val proxy =
+        try {
+            desktopProxy()
+        } catch (_: IOException) {
+            return false
+        } ?: return true
+    val proxyUri = linuxWebViewProxyUri(proxy) ?: return false
+    return setEnvironment("GIO_USE_PROXY_RESOLVER", "libproxy", 1) == 0 &&
+        setEnvironment("http_proxy", proxyUri, 1) == 0 &&
+        setEnvironment("https_proxy", proxyUri, 1) == 0 &&
+        setEnvironment("no_proxy", linuxWebViewLocalProxyExceptions.joinToString(","), 1) == 0
+}
+
+/** Proxy URI for WebKitGTK and its default GLib resolver; snapshots carry no credentials. */
+internal fun linuxWebViewProxyUri(proxy: Proxy): String? {
+    val address = proxy.address() as? InetSocketAddress ?: return null
+    val host = address.hostString.takeIf(String::isNotBlank) ?: return null
+    if (address.port !in 1..65535) return null
+    val hostPart = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+    val scheme =
+        when (proxy.type()) {
+            Proxy.Type.HTTP -> "http"
+            Proxy.Type.SOCKS -> "socks5"
+            else -> return null
+        }
+    return "$scheme://$hostPart:${address.port}"
+}
+
 /** Lightweight check for capability advertisement; verifies files without dlopen-ing WebKitGTK. */
 internal fun isLinuxWebKitInstalled(
     osName: String = System.getProperty("os.name"),
@@ -32,6 +110,7 @@ internal fun isLinuxWebKitInstalled(
     ldconfigOutput: () -> String? = { readLdconfigCache() },
 ): Boolean {
     if (!osName.lowercase().contains("linux")) return true
+    if (!isDesktopWebViewProxyUsable()) return false
     if (WaylandScale.isNativeWaylandActive()) return false
     return isWebKitGtkLibraryPresent(librarySearchPaths, ldconfigOutput)
 }
@@ -44,6 +123,7 @@ internal fun isLinuxWebKitAvailable(
     loadLibrary: (String) -> Unit = { linuxWebKitLibraries.computeIfAbsent(it, NativeLibrary::getInstance) },
 ): Boolean {
     if (!osName.lowercase().contains("linux")) return true
+    if (!isDesktopWebViewProxyUsable()) return false
     // wry reparents WebKitGTK through X11 window handles, which are absent under native Wayland.
     if (WaylandScale.isNativeWaylandActive()) return false
     return isWebKitGtkLibraryAvailable(librarySearchPaths, ldconfigOutput, loadLibrary)
@@ -66,6 +146,7 @@ internal fun isWebKitGtkLibraryAvailable(
     ldconfigOutput: () -> String? = { readLdconfigCache() },
     loadLibrary: (String) -> Unit = { linuxWebKitLibraries.computeIfAbsent(it, NativeLibrary::getInstance) },
 ): Boolean {
+    if (!isDesktopWebViewProxyUsable()) return false
     if (!isWebKitGtkLibraryPresent(librarySearchPaths, ldconfigOutput)) return false
     return try {
         // Present libraries can still fail to load when a transitive system dependency is missing.

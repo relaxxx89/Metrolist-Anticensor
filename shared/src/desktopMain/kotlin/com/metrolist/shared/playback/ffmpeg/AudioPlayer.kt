@@ -30,6 +30,10 @@ class AudioPlayer(
     @Volatile
     private var renderer: AudioRenderer? = null
 
+    // Track identity for deterministic per-track Sharimue seeds.
+    @Volatile
+    private var trackSeedKey: String? = null
+
     private val workerSignal = PlaybackWorkerSignal()
 
     private fun signalStateChanged() {
@@ -191,15 +195,17 @@ class AudioPlayer(
         headers: Map<String, String> = emptyMap(),
         startPaused: Boolean = true,
         outputFormat: AudioOutputFormat? = null,
-    ): Boolean = prepareDecoder(startPaused, null) { AudioDecoder(path, headers, outputFormat) }
+        seedKey: String? = null,
+    ): Boolean = prepareDecoder(startPaused, null, seedKey) { AudioDecoder(path, headers, outputFormat) }
 
     internal fun prepareStream(
         inputStream: InputStream,
         maximumSize: Int,
         startPaused: Boolean = true,
         outputFormat: AudioOutputFormat? = null,
+        seedKey: String? = null,
     ): Boolean {
-        val prepared = prepareDecoder(startPaused, inputStream) { AudioDecoder(inputStream, maximumSize, outputFormat) }
+        val prepared = prepareDecoder(startPaused, inputStream, seedKey) { AudioDecoder(inputStream, maximumSize, outputFormat) }
         if (!prepared) {
             (inputStream as? PlaybackPositionInput)?.streamFailure?.let { lastPrepareFailure = it }
             val _ = runCatching { inputStream.close() }
@@ -210,9 +216,11 @@ class AudioPlayer(
     private inline fun prepareDecoder(
         startPaused: Boolean,
         inputStream: InputStream?,
+        seedKey: String?,
         createDecoder: () -> AudioDecoder,
     ): Boolean {
         close()
+        trackSeedKey = seedKey
         closeStarted.set(false)
         outputHandedOff = false
         adoptedOutput = false
@@ -291,6 +299,7 @@ class AudioPlayer(
             }
             it.setPlaybackSpeed(currentPlaybackSpeed)
             it.setPlaybackPitch(currentPlaybackPitch)
+            it.onTrackStarted(trackSeedKey)
         }
 
     private fun ensureRenderer(decoder: AudioDecoder): AudioRenderer? =
@@ -582,6 +591,7 @@ class AudioPlayer(
                     output.resetLiveEstimator()
                     output.chopSyncState = chopSyncState
                     chopSyncState?.clear()
+                    output.onTrackStarted(trackSeedKey)
                     if (!output.continueStream(startMs, normalizationGain)) return false
                     pendingRendererPositionMs = null
                     renderer = output

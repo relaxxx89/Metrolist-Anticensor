@@ -30,6 +30,8 @@ internal class BeatChopGrid(
     private var trigger = Long.MAX_VALUE
     private var periodFrames = 0
     private var phrase = 0
+    private var lastChopFrame = -1L
+    private var nextFallbackAt = 0L
 
     fun reset() {
         cursor = 0
@@ -39,6 +41,20 @@ internal class BeatChopGrid(
         trigger = Long.MAX_VALUE
         periodFrames = 0
         phrase = 0
+        lastChopFrame = -1L
+        nextFallbackAt = 0L
+    }
+
+    /** Re-arms soon when the processor rejected the last slice (silence gate or busy). */
+    fun onChopRejected(
+        frame: Long,
+        intervalFrames: Int,
+    ) {
+        trigger = Long.MAX_VALUE
+        nextLag = 0
+        val retry = REJECT_RETRY_HOPS * hopFrames
+        nextAnalysis = frame + retry
+        nextFallbackAt = frame + maxOf(intervalFrames / 4, retry)
     }
 
     /** Returns the delay in frames only on the hop where the crossfade should start. */
@@ -47,8 +63,13 @@ internal class BeatChopGrid(
         highDb: Float,
         lowMean: Float,
         intervalFrames: Int,
+        fallbackSliceFrames: Int,
     ): Int {
-        if (filled == 0) nextAnalysis = frame - hopFrames + intervalFrames
+        if (filled == 0) {
+            nextAnalysis = frame - hopFrames + intervalFrames
+            lastChopFrame = frame
+            nextFallbackAt = frame + intervalFrames + NO_PERIOD_GRACE_HOPS * hopFrames
+        }
         // Measure attacks over 20 ms. Smooth bass energy first: the waveform of a sustained
         // sub can otherwise produce a stronger pulse train than the actual drums.
         val index = cursor % highs.size
@@ -57,27 +78,63 @@ internal class BeatChopGrid(
         val high = highDb.coerceAtLeast(-75f)
         val trebleAttack = (high - highs[index] - 1.5f).coerceIn(0f, 35f)
         val bassAttack = (lowDb - lows[index] - 3f).coerceIn(0f, 25f)
-        history[cursor] = if (filled < highs.size) 0f else trebleAttack + 0.6f * bassAttack
+        val attack = if (filled < highs.size) 0f else trebleAttack + 0.6f * bassAttack
+        history[cursor] = attack
         highs[index] = high
         lows[index] = lowDb
         cursor = (cursor + 1) % history.size
         if (filled < history.size) filled++
         if (frame >= trigger) {
             trigger = Long.MAX_VALUE
-            // Start-to-start spacing: a double is part of the bar, not extra time added to it.
-            val bars = BAR_GAPS[phrase]
-            phrase = (phrase + 1) % BAR_GAPS.size
-            nextAnalysis = frame + bars * 4 * periodFrames - periodFrames / 2
-            return periodFrames
+            val slice = periodFrames.takeIf { it > 0 } ?: fallbackSliceFrames.coerceAtLeast(1)
+            lastChopFrame = frame
+            if (periodFrames > 0) {
+                // Start-to-start spacing: a double is part of the bar, not extra time added to it.
+                val barFrames = 4 * periodFrames
+                // Keep rests on whole bars but never longer than the user's interval allows.
+                val maxBars = (intervalFrames / barFrames).coerceAtLeast(1)
+                val bars = BAR_GAPS[phrase].coerceAtMost(maxBars)
+                phrase = (phrase + 1) % BAR_GAPS.size
+                val gapFrames = bars * barFrames
+                nextAnalysis = frame + gapFrames - periodFrames / 2
+                nextFallbackAt = frame + gapFrames + periodFrames
+            } else {
+                // Without a known beat, keep the next grid analysis and fallback retry bounded.
+                nextLag = 0
+                nextAnalysis = frame + maxOf(intervalFrames / 2, slice * 2)
+                nextFallbackAt = frame + intervalFrames
+            }
+            return slice
         }
-        if (trigger != Long.MAX_VALUE || filled < MIN_HISTORY) return 0
-        if (nextLag == 0 && frame >= nextAnalysis) {
-            analysisFrame = frame
-            nextAnalysis = frame + ANALYSIS_STEP * hopFrames
-            snapshotEnvelope()
+        if (trigger != Long.MAX_VALUE) return 0
+        if (filled >= MIN_HISTORY) {
+            if (nextLag == 0 && frame >= nextAnalysis) {
+                analysisFrame = frame
+                nextAnalysis = frame + ANALYSIS_STEP * hopFrames
+                snapshotEnvelope()
+            }
+            if (nextLag != 0) analyzeBatch(frame)
         }
-        if (nextLag != 0) analyzeBatch(frame)
+        if (trigger == Long.MAX_VALUE && nextLag == 0 && frame >= nextFallbackAt) {
+            armFallback(frame, attack)
+        }
         return 0
+    }
+
+    /** Bounded fallback when the correlation grid is weak or loses its pulse. */
+    private fun armFallback(
+        frame: Long,
+        attack: Float,
+    ) {
+        if (periodFrames > 0) {
+            // Continue on the last good beat grid instead of cutting on an arbitrary timer.
+            val elapsed = (frame - lastChopFrame).coerceAtLeast(0)
+            val beats = ((elapsed + periodFrames - 1) / periodFrames).coerceAtLeast(1)
+            trigger = (lastChopFrame + beats * periodFrames - fadeFrames).coerceAtLeast(frame)
+            return
+        }
+        if (attack < ATTACK_THRESHOLD && frame < nextFallbackAt + ATTACK_GRACE_HOPS * hopFrames) return
+        trigger = frame
     }
 
     private fun snapshotEnvelope() {
@@ -187,8 +244,12 @@ internal class BeatChopGrid(
         const val ANALYSIS_STEP = 100
         const val LAGS_PER_HOP = 32
         const val MIN_SCORE = 0.65f
+        const val NO_PERIOD_GRACE_HOPS = 200
+        const val ATTACK_GRACE_HOPS = 60
+        const val ATTACK_THRESHOLD = 3f
+        const val REJECT_RETRY_HOPS = 120
 
-        // Short runs a bar or two apart alternate with long stretches of uninterrupted playback.
+        // Phrase gaps in bars; values above the interval-derived cap collapse to that cap.
         val BAR_GAPS = intArrayOf(2, 2, 6, 1, 16, 2, 5, 21, 2, 1, 10, 4, 32, 3, 8, 12)
     }
 }

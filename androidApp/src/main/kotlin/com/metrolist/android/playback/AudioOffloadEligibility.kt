@@ -13,6 +13,7 @@ internal data class AudioOffloadEligibility(
     val audioResourceAvailable: Boolean,
     val outputFailed: Boolean = false,
     val playbackEffectsActive: Boolean = false,
+    val sharimueEnabled: Boolean = false,
 ) {
     val canOffload: Boolean
         get() =
@@ -21,5 +22,5 @@ internal data class AudioOffloadEligibility(
                 normalizationGain <= 1f &&
                 !skipSilence &&
                 speed == 1f && pitch == 1f &&
-                !crossfade && !meterActive && !playbackEffectsActive
+                !crossfade && !meterActive && !playbackEffectsActive && !sharimueEnabled
 }

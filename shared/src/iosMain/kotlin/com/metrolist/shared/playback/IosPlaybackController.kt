@@ -38,6 +38,7 @@ import com.metrolist.shared.generated.resources.sponsorblock_skipped
 import com.metrolist.shared.listentogether.ListenTogetherManager
 import com.metrolist.shared.listentogether.PlaybackReadiness
 import com.metrolist.shared.listentogether.listenTogetherControls
+import com.metrolist.shared.model.MUSIC_VIDEO_TYPE_OMV
 import com.metrolist.shared.model.RadioQueueChip
 import com.metrolist.shared.model.RadioQueuePage
 import com.metrolist.shared.model.RadioRecommendationHistory
@@ -109,6 +110,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -148,6 +150,24 @@ private class PromotedSuggestion(
     var restoreToSuggestions: Boolean = true
 }
 
+private class ResolvedVideoMode(
+    val resource: PlaybackResource,
+    val positionMap: CounterpartPositionMap?,
+)
+
+private fun SongItem.toVideoCounterpartSong(videoId: String): SongItem =
+    SongItem(
+        id = videoId,
+        title = title,
+        thumbnail = thumbnail,
+        artists = artists,
+        album = null,
+        duration = duration,
+        isExplicit = isExplicit,
+        musicVideoType = MUSIC_VIDEO_TYPE_OMV,
+        queueSourceTitle = queueSourceTitle,
+    )
+
 // AVFoundation plays Opus-in-MP4 only from iOS 17; iOS 16 decodes the remuxed asset as silence.
 private val iosOpusRemuxSupported: Boolean =
     (
@@ -165,7 +185,6 @@ internal class IosPlaybackController(
     private val audioStorage: IosAudioDownloadManager? = null,
     private val persistenceDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val musicVideoResolver: MusicVideoResolver = MusicVideoResolver(),
-    private val videoSongLookup: (suspend (String) -> SongItem?)? = null,
     private val videoPlaybackDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val repository: () -> YouTubeRepository = { GlobalYouTubeRepository.instance },
 ) : PlaybackController {
@@ -2113,10 +2132,18 @@ internal class IosPlaybackController(
 
     override fun setVideoMode(wantVideo: Boolean) {
         if (castOwnsPlayback || controllerPlayback.value != null || !deviceAudioOutputEnabled) return
+        val pendingSong = pendingPlayback.value?.song
+        if (wantVideo && pendingSong == null &&
+            (
+                isVideoResolving.value ||
+                    (isVideoModeActive.value && videoModeSongId == player.currentSong.value?.id)
+            )
+        ) {
+            return
+        }
         videoModeRequestId++
         val requestId = videoModeRequestId
         videoModeJob?.cancel()
-        val pendingSong = pendingPlayback.value?.song
         if (pendingSong != null) {
             deferredVideoModeSongId =
                 pendingSong.id.takeIf { wantVideo && Settings.shared.musicVideoPlaybackEnabled && !guestLocked }
@@ -2142,46 +2169,16 @@ internal class IosPlaybackController(
         videoModeJob =
             scope.launch {
                 try {
-                    val resolvedVideo =
-                        if (song.isVideoSong || song.isPodcast) {
-                            MusicVideoResult.Found(song.id)
-                        } else {
-                            withContext(videoPlaybackDispatcher) { musicVideoResolver.resolveMusicVideo(song) }
-                        } as? MusicVideoResult.Found ?: return@launch
-                    if (resolvedVideo.videoId != song.id && resolvedVideo.positionMap == null) return@launch
-                    val videoSong =
-                        if (resolvedVideo.videoId == song.id) {
-                            song
-                        } else {
-                            resolvedVideo.targetSong
-                                ?: withContext(videoPlaybackDispatcher) {
-                                    videoSongLookup?.invoke(resolvedVideo.videoId)
-                                        ?: repository().getSongMetadata(resolvedVideo.videoId)
-                                }
-                        } ?: return@launch
-                    val hints =
-                        videoSong.toContentHints(wantVideo = true).withIosAudioCapabilities(
-                            allowHls = true,
-                            allowSabr = false,
-                            allowBoundedRange = false,
-                        )
-                    val refreshFailedResource = videoSong.id in failedVideoResourceIds
-                    val resource =
-                        withContext(videoPlaybackDispatcher) {
-                            if (refreshFailedResource) {
-                                resolver.refresh(videoSong.id, hints, playbackAudioQuality(), videoSong)
-                            } else {
-                                resolver.resolve(videoSong.id, hints, playbackAudioQuality(), videoSong)
-                            }
-                        }
-                    if (requestId != videoModeRequestId || player.currentSong.value?.id != song.id) return@launch
-                    if (!resource.hasDirectVideo || resource.musicVideoId != null) {
-                        failedVideoResourceIds += videoSong.id
+                    val resolved =
+                        withTimeoutOrNull(MUSIC_VIDEO_RESOLVE_TIMEOUT_MS) { resolveVideoMode(song) }
+                    if (resolved == null) {
+                        Logger.w("IosPlaybackController", "Video mode unavailable id=${song.id}")
                         return@launch
                     }
-                    videoPositionMap.value = resolvedVideo.positionMap
-                    videoPlaybackResource.value = resource
-                    failedVideoResourceIds -= videoSong.id
+                    if (requestId != videoModeRequestId || player.currentSong.value?.id != song.id) return@launch
+                    videoPositionMap.value = resolved.positionMap
+                    videoPlaybackResource.value = resolved.resource
+                    failedVideoResourceIds -= resolved.resource.videoId
                     isVideoModeActive.value = true
                 } catch (error: CancellationException) {
                     throw error
@@ -2191,6 +2188,48 @@ internal class IosPlaybackController(
                     if (requestId == videoModeRequestId) isVideoResolving.value = false
                 }
             }
+    }
+
+    private suspend fun resolveVideoMode(song: SongItem): ResolvedVideoMode? {
+        val resolvedVideo =
+            if (song.isVideoSong || song.isPodcast) {
+                MusicVideoResult.Found(song.id)
+            } else {
+                withContext(videoPlaybackDispatcher) { musicVideoResolver.resolveMusicVideo(song) }
+            } as? MusicVideoResult.Found ?: return null
+        val videoTarget =
+            if (resolvedVideo.videoId == song.id) {
+                song
+            } else {
+                resolvedVideo.targetSong ?: song.toVideoCounterpartSong(resolvedVideo.videoId)
+            }
+        // The resolver treats a non-video source song as another counterpart request instead of extracting video.
+        val videoSong =
+            if (videoTarget.isVideoSong) {
+                videoTarget
+            } else {
+                videoTarget.copy(musicVideoType = MUSIC_VIDEO_TYPE_OMV, isUploaded = false)
+            }
+        val hints =
+            videoSong.toContentHints(wantVideo = true).withIosAudioCapabilities(
+                allowHls = true,
+                allowSabr = false,
+                allowBoundedRange = false,
+            )
+        val refreshFailedResource = videoSong.id in failedVideoResourceIds
+        val resource =
+            withContext(videoPlaybackDispatcher) {
+                if (refreshFailedResource) {
+                    resolver.refresh(videoSong.id, hints, playbackAudioQuality(), videoSong)
+                } else {
+                    resolver.resolve(videoSong.id, hints, playbackAudioQuality(), videoSong)
+                }
+            }
+        if (!resource.hasDirectVideo || resource.musicVideoId != null) {
+            failedVideoResourceIds += videoSong.id
+            return null
+        }
+        return ResolvedVideoMode(resource, resolvedVideo.positionMap)
     }
 
     private fun clearVideoMode() {
