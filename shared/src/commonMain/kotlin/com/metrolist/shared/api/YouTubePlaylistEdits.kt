@@ -156,6 +156,41 @@ internal class YouTubePlaylistEdits(
             Result.failure(e)
         }
 
+    internal suspend fun createPlaylist(
+        title: String,
+        session: InnerTube.SessionSnapshot,
+    ): Result<String> =
+        try {
+            require(innerTube.hasSapCookieAuth(session)) { "YouTube Music sign-in is required" }
+            val normalizedTitle = title.trim()
+            require(normalizedTitle.isNotEmpty()) { "Playlist name cannot be empty" }
+            val requestTube = innerTube.createIsolatedSession(true)
+            requestTube.replaceSession(
+                session.cookie,
+                session.visitorData,
+                session.dataSyncId,
+                session.authUser,
+                session.useLoginForBrowse,
+                session.delegatedSessionId,
+            )
+            try {
+                var playlistId: String? = null
+                runQueuedPlaylistEdit {
+                    currentEditSession(session)
+                    val response = requestTube.createPlaylist(YouTubeClient.WEB_REMIX, normalizedTitle)
+                    check(response.status.isSuccess()) { "Create playlist failed with HTTP ${response.status.value}" }
+                    playlistId = response.bodyLimited<CreatePlaylistResponse>(SMALL_RESPONSE_LIMIT).playlistId
+                }
+                Result.success(checkNotNull(playlistId))
+            } finally {
+                requestTube.close()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+
     suspend fun renamePlaylist(
         playlistId: String,
         title: String,

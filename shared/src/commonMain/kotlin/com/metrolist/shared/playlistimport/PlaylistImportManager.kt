@@ -24,23 +24,29 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.artworkExplicitness
 import com.metrolist.shared.model.toEntity
 import com.metrolist.shared.playlist.PlaylistChanges
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.SongLikeState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import org.jetbrains.compose.resources.getString
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class PlaylistImportManager(
     private val database: MusicDatabase,
@@ -69,6 +75,7 @@ class PlaylistImportManager(
     class Resolution internal constructor(
         val outcomes: List<TrackResolution>,
         internal val session: PlaybackTrackingSession,
+        internal val candidates: List<List<SongItem>> = emptyList(),
     ) {
         val matches = outcomes.mapNotNull { if (it is TrackResolution.Matched) it.track to it.song else null }
         val unresolved get() = outcomes.mapNotNull { if (it is TrackResolution.Matched) null else it.track }
@@ -87,6 +94,12 @@ class PlaylistImportManager(
                     hasFailures -> ImportErrorKey.ResolutionFailed
                     else -> ImportErrorKey.NoLibraryMatches
                 }
+
+        internal fun forMatches(matches: List<Pair<CsvTrack, SongItem>>): Resolution =
+            Resolution(
+                outcomes = matches.map { (track, song) -> TrackResolution.Matched(track, track.withCustomTitle(song)) },
+                session = session,
+            )
     }
 
     private class Limiters(
@@ -98,17 +111,84 @@ class PlaylistImportManager(
         val paused: Boolean get() = search.paused || lookup.paused
     }
 
+    private class TransferContext(
+        val session: PlaybackTrackingSession,
+        val restored: Map<Int, Pair<TrackResolution, List<SongItem>>>,
+        val songSearch: suspend (String) -> List<SongItem>,
+        val recentMatches: RecentMatches,
+        val queryCache: TransferQueryCache,
+        val onResolved: suspend (Int, TrackResolution, List<SongItem>) -> Unit,
+    ) {
+        @Volatile
+        var searchExhausted: Boolean = false
+    }
+
     suspend fun resolveImportTracks(
         tracks: List<CsvTrack>,
         destination: Destination?,
         provider: ImportSourceType?,
         onSearchPaused: (Boolean) -> Unit = {},
         onProgress: (resolved: Int, total: Int, currentTrack: CsvTrack?) -> Unit = { _, _, _ -> },
+    ): Resolution = resolveTracks(tracks, destination, provider, onSearchPaused, onProgress, captureCandidates = false)
+
+    internal fun currentTransferSession(): PlaybackTrackingSession = repository.playbackTrackingSession()
+
+    internal suspend fun resolveImportTracksForTransfer(
+        tracks: List<CsvTrack>,
+        expectedSession: PlaybackTrackingSession = currentTransferSession(),
+        restored: Map<Int, Pair<TrackResolution, List<SongItem>>> = emptyMap(),
+        onSearchPaused: (Boolean) -> Unit = {},
+        onResolved: suspend (Int, TrackResolution, List<SongItem>) -> Unit = { _, _, _ -> },
+        onProgress: (Int, Int, CsvTrack?) -> Unit = { _, _, _ -> },
+    ): Resolution {
+        repository.checkPlaylistSession(expectedSession)
+        if (tracks.size > MAX_PLAYLIST_TRACKS) throw ImportException(ImportErrorKey.TooManyTracks)
+        restored.forEach { (index, _) ->
+            if (index !in tracks.indices) throw ImportException(ImportErrorKey.Generic)
+        }
+        if (tracks.isEmpty()) return Resolution(outcomes = emptyList(), session = expectedSession)
+        if (restored.size == tracks.size) {
+            return Resolution(
+                outcomes = tracks.indices.map { index -> restored.getValue(index).first },
+                session = expectedSession,
+                candidates = tracks.indices.map { index -> restored.getValue(index).second },
+            )
+        }
+        return repository.withImportSongSearch { songSearch ->
+            resolveTracks(
+                tracks = tracks,
+                destination = null,
+                provider = null,
+                onSearchPaused = onSearchPaused,
+                onProgress = onProgress,
+                captureCandidates = true,
+                transfer =
+                    TransferContext(
+                        session = expectedSession,
+                        restored = restored,
+                        songSearch = songSearch,
+                        recentMatches = RecentMatches(),
+                        queryCache = TransferQueryCache(),
+                        onResolved = onResolved,
+                    ),
+            )
+        }
+    }
+
+    private suspend fun resolveTracks(
+        tracks: List<CsvTrack>,
+        destination: Destination?,
+        provider: ImportSourceType?,
+        onSearchPaused: (Boolean) -> Unit,
+        onProgress: (resolved: Int, total: Int, currentTrack: CsvTrack?) -> Unit,
+        captureCandidates: Boolean,
+        transfer: TransferContext? = null,
     ): Resolution =
         coroutineScope {
             if (tracks.size > MAX_PLAYLIST_TRACKS) throw ImportException(ImportErrorKey.TooManyTracks)
             val limiters = Limiters(onSearchPaused)
-            val session = repository.playbackTrackingSession()
+            val session = transfer?.session ?: repository.playbackTrackingSession()
+            if (transfer != null) repository.checkPlaylistSession(session)
             val playlist = (destination as? Destination.EXISTING)?.playlist
             val cached =
                 if (playlist != null && provider != null) {
@@ -127,52 +207,93 @@ class PlaylistImportManager(
                     emptyMap()
                 }
             val progressMutex = Mutex()
-            var completed = 0
+            var completed = transfer?.restored?.size ?: 0
             var nextIndex = 0
             val results = arrayOfNulls<TrackResolution>(tracks.size)
+            val candidates = if (captureCandidates) arrayOfNulls<List<SongItem>>(tracks.size) else null
+            transfer?.restored?.forEach { (index, restored) ->
+                results[index] = restored.first
+                candidates?.set(index, restored.second)
+            }
             List(minOf(RESOLVE_CONCURRENCY, tracks.size)) {
                 async {
                     while (true) {
                         ensureActive()
-                        val index = progressMutex.withLock { nextIndex++ }
-                        if (index >= tracks.size) break
+                        val index =
+                            progressMutex.withLock {
+                                if (transfer?.searchExhausted == true) {
+                                    -1
+                                } else {
+                                    var candidate = nextIndex
+                                    while (candidate < tracks.size && transfer?.restored?.containsKey(candidate) == true) {
+                                        candidate++
+                                    }
+                                    if (candidate >= tracks.size) {
+                                        nextIndex = tracks.size
+                                        -1
+                                    } else {
+                                        nextIndex = candidate + 1
+                                        candidate
+                                    }
+                                }
+                            }
+                        if (index < 0) break
                         repository.checkPlaylistSession(session)
                         val track = tracks[index]
-                        results[index] = resolveOccurrence(track, cached[track.matchKey()], limiters)
-                        progressMutex.withLock {
+                        val onCandidates =
+                            candidates?.let { store ->
+                                { found: List<SongItem> -> store[index] = found }
+                            }
+                        val outcome = resolveOccurrence(track, cached[track.matchKey()], limiters, onCandidates, transfer)
+                        progressMutex.lock()
+                        try {
+                            results[index] = outcome
+                            val found = candidates?.get(index).orEmpty()
+                            // Keep search-limited tracks out of restored state so a resume retries them.
+                            if (transfer != null && !outcome.isSearchLimited) {
+                                transfer.onResolved(index, outcome, found)
+                            }
                             completed++
                             onProgress(completed, tracks.size, track)
                             // A lookup that was already on its way can finish during a pause.
                             if (limiters.paused) onSearchPaused(true)
+                        } finally {
+                            progressMutex.unlock()
                         }
                     }
                 }
             }.awaitAll()
             repository.checkPlaylistSession(session)
-            Resolution(results.requireNoNulls().asList(), session)
+            if (transfer?.searchExhausted == true) {
+                for (index in tracks.indices) {
+                    if (results[index] == null) {
+                        results[index] = TrackResolution.Failed(tracks[index], ImportErrorKey.SearchLimited)
+                    }
+                }
+            }
+            Resolution(
+                outcomes = results.requireNoNulls().asList(),
+                session = session,
+                candidates = candidates?.map { it.orEmpty() }.orEmpty(),
+            )
         }
 
     private suspend fun resolveOccurrence(
         track: CsvTrack,
         cached: SongItem?,
         limiters: Limiters,
+        onCandidates: ((List<SongItem>) -> Unit)? = null,
+        transfer: TransferContext? = null,
     ): TrackResolution {
         val song =
             try {
-                resolveTrack(track, cached, limiters) ?: return TrackResolution.Unmatched(track)
+                resolveTrack(track, cached, limiters, onCandidates, transfer) ?: return TrackResolution.Unmatched(track)
             } catch (error: ImportException) {
                 if (error.errorKey != ImportErrorKey.ResolutionFailed && error.errorKey != ImportErrorKey.SearchLimited) throw error
                 // A failed request is different from a successful lookup with no recording.
                 track.videoId?.let { repository.getOfflineSongForImport(it) } ?: return TrackResolution.Failed(track, error.errorKey)
             }
-        val customTitle = track.customTitle?.takeIf(String::isNotBlank)
-        val selected =
-            if (customTitle == null) {
-                song
-            } else {
-                song.copy(title = customTitle, customTitle = customTitle, canonicalTitle = song.canonicalTitle ?: song.title)
-            }
-        return TrackResolution.Matched(track, selected)
+        return TrackResolution.Matched(track, track.withCustomTitle(song))
     }
 
     suspend fun importResolvedTracks(
@@ -200,6 +321,63 @@ class PlaylistImportManager(
             )
         }
         return result
+    }
+
+    internal fun requireSignedIn() {
+        check(repository.canManagePlaylists()) { "YouTube Music sign-in is required" }
+    }
+
+    internal fun checkImportSession(session: PlaybackTrackingSession) = repository.checkPlaylistSession(session)
+
+    internal suspend fun prepareRemotePlaylistDestination(
+        name: String,
+        songs: List<SongItem>,
+        session: PlaybackTrackingSession,
+        importSourceId: String,
+        coverUrl: String? = null,
+    ): PlaylistEntity =
+        importDestinationMutex.withLock {
+            findImportedRemotePlaylist(importSourceId)?.let { return@withLock it }
+            requireSignedIn()
+            repository.checkPlaylistSession(session)
+            val title = name.trim()
+            if (title.isBlank()) throw ImportException(ImportErrorKey.EmptyInput)
+            if (songs.isEmpty()) throw ImportException(ImportErrorKey.NoTracksToImport)
+            val now = Clock.System.now().toLocalDateTime(TimeZone.UTC)
+            currentCoroutineContext().ensureActive()
+            // Keep creation and its local mapping together so cancellation cannot orphan the remote playlist.
+            val playlist =
+                withContext(NonCancellable) {
+                    val remoteId = repository.createPlaylist(title, session).getOrThrow().removePrefix("VL")
+                    val firstThumbnail = songs.firstOrNull { !it.thumbnail.isNullOrBlank() }?.thumbnail
+                    val created =
+                        PlaylistEntity(
+                            name = title,
+                            browseId = remoteId,
+                            bookmarkedAt = now,
+                            createdAt = now,
+                            lastUpdateTime = now,
+                            isEditable = true,
+                            isAutoSync = true,
+                            isLocal = false,
+                            thumbnailUrl = coverUrl?.takeIf(String::isNotBlank) ?: firstThumbnail,
+                            customThumbnailUrl = coverUrl?.takeIf(String::isNotBlank),
+                            remoteSongCount = songs.size,
+                            importSourceId = importSourceId,
+                        )
+                    database.dao().upsert(created)
+                    created
+                }
+            repository.checkPlaylistSession(session)
+            playlist
+        }
+
+    internal suspend fun findImportedRemotePlaylist(importSourceId: String): PlaylistEntity? {
+        val existing = database.dao().findImportedPlaylistCopy(importSourceId, legacyName = null, browseId = null) ?: return null
+        if (existing.isLocal || existing.browseId.isNullOrBlank() || !existing.isEditable) {
+            throw ImportException(ImportErrorKey.Generic, IllegalStateException("Imported playlist cannot be edited"))
+        }
+        return existing
     }
 
     private fun CsvTrack.matchKey(): String {
@@ -531,6 +709,8 @@ class PlaylistImportManager(
         track: CsvTrack,
         cached: SongItem?,
         limiters: Limiters,
+        onCandidates: ((List<SongItem>) -> Unit)? = null,
+        transfer: TransferContext? = null,
     ): SongItem? {
         if (track.isResolvedLocalReference) {
             val uri = track.directReference ?: return null
@@ -548,31 +728,64 @@ class PlaylistImportManager(
                 isLocal = true,
             )
         }
-        if (track.videoId == null) return recentMatches.getOrFind(track, cached?.id) { findTrack(track, cached, limiters) }
-        return findTrack(track, cached, limiters)
+        if (track.videoId == null) {
+            val matches = transfer?.recentMatches ?: recentMatches
+            return matches.getOrFind(track, cached?.id) { findTrack(track, cached, limiters, onCandidates, transfer) }
+        }
+        return findTrack(track, cached, limiters, onCandidates, transfer)
     }
 
     private suspend fun findTrack(
         track: CsvTrack,
         cached: SongItem?,
         limiters: Limiters,
+        onCandidates: ((List<SongItem>) -> Unit)? = null,
+        transfer: TransferContext? = null,
     ): SongItem? =
         matchPlaylistTrack(
             source = track,
             cached = cached,
-            lookup = { id -> limiters.lookup.run { repository.getSongMetadataForImport(id) } },
-            search = { query ->
-                limiters.search.run {
-                    val page = repository.searchFiltered(query, SearchFilter.SONG, allowOfflineFallback = false)
-                    if (page.onlineSearchFailed) throw ImportException(ImportErrorKey.ResolutionFailed)
-                    page.items.filterIsInstance<SongItem>()
+            lookup = { id ->
+                if (transfer != null) {
+                    try {
+                        limiters.lookup.run {
+                            withTransferRequestTimeout { repository.getSongMetadataForImport(id) }
+                        }
+                    } catch (error: ImportException) {
+                        if (error.errorKey == ImportErrorKey.SearchLimited) transfer.searchExhausted = true
+                        throw error
+                    }
+                } else {
+                    limiters.lookup.run { repository.getSongMetadataForImport(id) }
                 }
             },
+            search = { query ->
+                if (transfer != null) {
+                    try {
+                        transfer.queryCache.results(transferQueryKey(query)) {
+                            limiters.search.run {
+                                withTransferRequestTimeout { transfer.songSearch(query) }
+                            }
+                        }
+                    } catch (error: ImportException) {
+                        if (error.errorKey == ImportErrorKey.SearchLimited) transfer.searchExhausted = true
+                        throw error
+                    }
+                } else {
+                    limiters.search.run {
+                        val page = repository.searchFiltered(query, SearchFilter.SONG, allowOfflineFallback = false)
+                        if (page.onlineSearchFailed) throw ImportException(ImportErrorKey.ResolutionFailed)
+                        page.items.filterIsInstance<SongItem>()
+                    }
+                }
+            },
+            onCandidates = onCandidates,
         )
 
     private suspend fun remoteSongCounts(playlistId: String): Map<String, Int> {
         val counts = mutableMapOf<String, Int>()
         repository.getPlaylistPages(playlistId, applyContentFilters = false).collect { page ->
+            check(!page.isOffline) { "Playlist is only available offline" }
             page.sections.playlistSongOccurrences().forEach { song -> counts[song.id] = counts.getOrElse(song.id) { 0 } + 1 }
         }
         return counts
@@ -744,6 +957,7 @@ class PlaylistImportManager(
         private val searchLimits = SearchLimits()
         private val lookupLimits = SearchLimits()
         private val recentMatches = RecentMatches()
+        private val importDestinationMutex = Mutex()
 
         const val MAX_CSV_CHARACTERS = 50 * 1024 * 1024
         const val MAX_PLAYLIST_TRACKS = 100_000
@@ -783,6 +997,85 @@ class PlaylistImportManager(
         ): List<CsvTrack> {
             val csv = CsvPlaylist.parse(text)
             return if (csv.rows.isEmpty()) emptyList() else csv.tracks(csv.guessMapping(), resolveLocalReference)
+        }
+    }
+}
+
+private fun PlaylistImportManager.CsvTrack.withCustomTitle(song: SongItem): SongItem {
+    val titleOverride = customTitle?.takeIf(String::isNotBlank) ?: return song
+    return song.copy(
+        title = titleOverride,
+        customTitle = titleOverride,
+        canonicalTitle = song.canonicalTitle ?: song.title,
+    )
+}
+
+private val transferQuerySpaces = Regex("""\s+""")
+private val transferRequestTimeout = 15.seconds
+private const val TRANSFER_QUERY_CACHE_ENTRIES = 1024
+
+private fun transferQueryKey(query: String): String =
+    listOf(
+        query.trim().replace(transferQuerySpaces, " ").lowercase(),
+        Settings.shared.contentLanguage,
+        Settings.shared.contentCountry,
+    ).joinToString("\u0000")
+
+private suspend fun <T> withTransferRequestTimeout(block: suspend () -> T): T {
+    val response =
+        withTimeoutOrNull(transferRequestTimeout) { Result.success(block()) }
+            ?: run {
+                currentCoroutineContext().ensureActive()
+                throw ImportException(ImportErrorKey.ResolutionFailed)
+            }
+    return response.getOrThrow()
+}
+
+private class TransferQueryCache(
+    private val maxEntries: Int = TRANSFER_QUERY_CACHE_ENTRIES,
+) {
+    private val mutex = Mutex()
+    private val cached = LinkedHashMap<String, List<SongItem>>()
+    private val inFlight = mutableMapOf<String, CompletableDeferred<List<SongItem>>>()
+
+    suspend fun results(
+        key: String,
+        load: suspend () -> List<SongItem>,
+    ): List<SongItem> {
+        var hit: List<SongItem>? = null
+        var shared: CompletableDeferred<List<SongItem>>? = null
+        var owned: CompletableDeferred<List<SongItem>>? = null
+        mutex.withLock {
+            hit = cached[key]
+            if (hit == null) {
+                shared = inFlight[key]
+                if (shared == null) {
+                    val fresh = CompletableDeferred<List<SongItem>>()
+                    inFlight[key] = fresh
+                    owned = fresh
+                }
+            }
+        }
+        hit?.let { return it }
+        shared?.let { return it.await() }
+        val pending = requireNotNull(owned)
+        return try {
+            val loaded = load()
+            pending.complete(loaded)
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    inFlight.remove(key)
+                    cached[key] = loaded
+                    while (cached.size > maxEntries) {
+                        cached.remove(cached.keys.first())
+                    }
+                }
+            }
+            loaded
+        } catch (error: Throwable) {
+            pending.completeExceptionally(error)
+            withContext(NonCancellable) { mutex.withLock { inFlight.remove(key) } }
+            throw error
         }
     }
 }

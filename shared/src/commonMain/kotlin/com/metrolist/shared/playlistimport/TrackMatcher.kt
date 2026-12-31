@@ -169,6 +169,8 @@ private class Recording(
         return !rolesKnown || artist == other.artist
     }
 
+    fun sharesPerformer(other: Recording): Boolean = performers.any { it in other.performers }
+
     // Preserve whole structured names for ties, even when the input also permits "Mira&Rio" as a duet.
     val creditedNames = artists.map(::artistKey).toSet() + (featured - splitNames)
     private val release = RecordingName(album, album = true)
@@ -362,16 +364,28 @@ internal suspend fun matchPlaylistTrack(
     cached: SongItem?,
     lookup: suspend (String) -> SongItem?,
     search: suspend (String) -> List<SongItem>,
+): SongItem? = matchPlaylistTrack(source, cached, lookup, search, onCandidates = null)
+
+internal suspend fun matchPlaylistTrack(
+    source: CsvTrack,
+    cached: SongItem?,
+    lookup: suspend (String) -> SongItem?,
+    search: suspend (String) -> List<SongItem>,
+    onCandidates: ((List<SongItem>) -> Unit)?,
 ): SongItem? {
+    fun failed(found: List<SongItem> = emptyList()): SongItem? {
+        onCandidates?.invoke(found)
+        return null
+    }
     // A missing explicit recording must never be replaced by a similarly named song.
     source.videoId?.let { id ->
-        if (id.isBlank()) return null
-        return lookup(id)?.takeIf { it.id == id && !it.isUnavailable }
+        if (id.isBlank()) return failed()
+        return lookup(id)?.takeIf { it.id == id && !it.isUnavailable } ?: failed()
     }
-    if (!source.canSearchByMetadata) return null
+    if (!source.canSearchByMetadata) return failed()
     val titleOnly = source.artist.isBlank()
     val recording = Recording(source.title, listOf(source.artist), source.album, source.durationSeconds, source.isExplicit)
-    if (recording.name.isBlank() || (!titleOnly && recording.artist.isBlank())) return null
+    if (recording.name.isBlank() || (!titleOnly && recording.artist.isBlank())) return failed()
 
     // The persistent cache key can omit duration. A cached result may expose ambiguity,
     // but a fresh search must independently return the selected recording.
@@ -400,8 +414,71 @@ internal suspend fun matchPlaylistTrack(
         if (selected.id != cachedOnly) return selected
     }
     // YouTube Music often leaves out a remaster label that the source has. The length must then identify the recording.
-    if (titleOnly || source.durationSeconds == null || candidates.isNotEmpty() || !recording.isRemaster) return null
+    if (titleOnly || source.durationSeconds == null || candidates.isNotEmpty() || !recording.isRemaster) {
+        return if (onCandidates == null) null else failed(relatedAlternatives(source, recording, found))
+    }
     val sameLength =
         found.filter { song -> song.duration?.let { abs(source.durationSeconds - it) <= DUPLICATE_DURATION_SPREAD_SECONDS } == true }
     return bestTrackMatch(source, sameLength, allowMissingRemaster = true)
+        ?: if (onCandidates == null) null else failed(relatedAlternatives(source, recording, found))
+}
+
+private class RelatedAlternative(
+    val song: SongItem,
+    val strictCandidate: Boolean,
+    val sameName: Boolean,
+    val sameArtist: Boolean,
+    val durationGap: Long?,
+    val order: Int,
+)
+
+private const val MAX_ALTERNATIVE_CANDIDATES = 3
+
+// Alternatives are real search results that share the title or artist, not guesses for the playback match.
+private fun relatedAlternatives(
+    source: CsvTrack,
+    recording: Recording,
+    found: List<SongItem>,
+): List<SongItem> {
+    if (source.title.isBlank() || recording.name.isBlank()) return emptyList()
+    return found
+        .asSequence()
+        .filter { it.id.isNotBlank() && !it.isLocal && !it.isUnavailable && !it.isPodcast }
+        .distinctBy { it.id }
+        .mapIndexedNotNull { index, song ->
+            val songTitle = song.canonicalTitle ?: song.title
+            val songArtists = (song.canonicalArtists ?: song.artists).map { it.name }
+            val other = Recording(songTitle, songArtists, song.album?.name.orEmpty(), song.duration)
+            val sameName = recording.name == other.name
+            val sameTitle = key(source.title) == key(songTitle)
+            if (!sameName && !sameTitle) return@mapIndexedNotNull null
+            if (source.artist.isNotBlank()) {
+                if (recording.artist.isEmpty() || other.artist.isEmpty()) return@mapIndexedNotNull null
+                if (recording.artist != other.artist && !recording.sharesPerformer(other)) {
+                    return@mapIndexedNotNull null
+                }
+            }
+            val gap =
+                if (recording.duration != null && recording.duration > 0 && song.duration != null && song.duration > 0) {
+                    abs(recording.duration - song.duration)
+                } else {
+                    null
+                }
+            RelatedAlternative(
+                song = song,
+                strictCandidate = recording.candidate(song) != null,
+                sameName = sameName,
+                sameArtist = recording.artist.isNotEmpty() && recording.artist == other.artist,
+                durationGap = gap,
+                order = index,
+            )
+        }.sortedWith(
+            compareByDescending<RelatedAlternative> { it.strictCandidate }
+                .thenByDescending { it.sameName }
+                .thenByDescending { it.sameArtist }
+                .thenBy { it.durationGap ?: Long.MAX_VALUE }
+                .thenBy { it.order },
+        ).take(MAX_ALTERNATIVE_CANDIDATES)
+        .map { it.song }
+        .toList()
 }

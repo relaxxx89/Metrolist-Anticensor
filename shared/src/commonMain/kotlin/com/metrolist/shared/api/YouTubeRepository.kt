@@ -1998,6 +1998,32 @@ class YouTubeRepository(
         return SearchResultPage(local, onlineSearchFailed = wasConnected, onlineSearchError = remote?.onlineSearchError)
     }
 
+    internal suspend fun <T> withImportSongSearch(block: suspend (suspend (String) -> List<SongItem>) -> T): T {
+        val guest = innerTube.createIsolatedSession(includeAccount = false)
+        try {
+            guest.visitorData = null
+            val operations = YouTubeSearchOperations(guest)
+            val search: suspend (String) -> List<SongItem> = { query ->
+                check(PlaybackNetworkStateStore.current.connected) { "Network unavailable for track resolution" }
+                val page =
+                    operations.searchFiltered(
+                        query = query,
+                        filter = SearchFilter.SONG,
+                        continuation = null,
+                        recordSearchHistory = false,
+                        throwOnFailure = true,
+                        applyContentFilters = true,
+                    )
+                val result = page ?: error("Import song search returned no results page")
+                check(!result.onlineSearchFailed) { "Import song search failed" }
+                result.items.filterIsInstance<SongItem>()
+            }
+            return block(search)
+        } finally {
+            guest.close()
+        }
+    }
+
     suspend fun getNewPodcastEpisodes(): List<SongItem> =
         try {
             val response =
@@ -2624,6 +2650,18 @@ class YouTubeRepository(
         val snapshot = LibraryBookmarkMutations.capture()
         return playlistEdits.createPlaylist(title).onSuccess { id ->
             if (innerTube.sessionSnapshot() == snapshot.session) {
+                LibraryBookmarkMutations.record(snapshot.accountKey, playlistLibraryKey(id), true)
+            }
+        }
+    }
+
+    internal suspend fun createPlaylist(
+        title: String,
+        session: PlaybackTrackingSession,
+    ): Result<String> {
+        val snapshot = LibraryBookmarkMutations.capture()
+        return playlistEdits.createPlaylist(title, session.snapshot).onSuccess { id ->
+            if (innerTube.sessionSnapshot() == snapshot.session && session.snapshot == snapshot.session) {
                 LibraryBookmarkMutations.record(snapshot.accountKey, playlistLibraryKey(id), true)
             }
         }

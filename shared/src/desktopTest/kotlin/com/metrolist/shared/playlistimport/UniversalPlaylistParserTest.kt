@@ -6,7 +6,24 @@ import com.metrolist.shared.model.MUSIC_VIDEO_TYPE_LIVE
 import com.metrolist.shared.model.MUSIC_VIDEO_TYPE_OMV
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playlistimport.PlaylistImportManager.CsvTrack
+import com.metrolist.shared.playlistimport.PlaylistImportManager.TrackResolution
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.vkimport.VK_MATCH_CHECKPOINT_TTL_MS
+import com.metrolist.shared.vkimport.VkArchive
+import com.metrolist.shared.vkimport.VkCheckpointOutcome
+import com.metrolist.shared.vkimport.VkCheckpointRecord
+import com.metrolist.shared.vkimport.VkLibraryException
+import com.metrolist.shared.vkimport.VkLibraryFailure
+import com.metrolist.shared.vkimport.VkLibraryReader
+import com.metrolist.shared.vkimport.VkMatchCheckpointJournal
+import com.metrolist.shared.vkimport.VkMatchCheckpointMemory
+import com.metrolist.shared.vkimport.VkMatchCheckpointStore
+import com.metrolist.shared.vkimport.VkWebReadException
+import com.metrolist.shared.vkimport.VkWebReadFailure
+import com.metrolist.shared.vkimport.VkWebReader
+import com.metrolist.shared.vkimport.parseVkWebSample
+import com.metrolist.shared.vkimport.restoreCheckpointOutcomes
+import com.metrolist.shared.vkimport.vkMatchCheckpointKey
 import com.russhwolf.settings.MapSettings
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -14,14 +31,25 @@ import io.ktor.client.engine.mock.MockEngineConfig
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.charset.Charset
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class UniversalPlaylistParserTest {
     private suspend fun match(
@@ -302,6 +330,44 @@ class UniversalPlaylistParserTest {
             assertNull(ambiguous)
             val cancelled = runCatching { matchPlaylistTrack(track, null, { null }) { throw CancellationException() } }
             assertTrue(cancelled.exceptionOrNull() is CancellationException)
+        }
+
+    @Test
+    fun failedMatchesOfferAtMostThreeRelatedSearchAlternatives() =
+        runTest {
+            val source = CsvTrack("Signal", "Mira", null, durationSeconds = 180)
+            val live = song("live", "Signal (Live)")
+            val remix = song("remix", "Signal (Remix)")
+            val long = song("long", "Signal").copy(duration = 240)
+            val acoustic = song("acoustic", "Signal (Acoustic)")
+            val unrelatedTitle = song("other-title", "Other")
+            val unrelatedArtist = song("other-artist", "Signal", "Other")
+            val local = song("local", "Signal").copy(isLocal = true)
+            val unavailable = song("unavailable", "Signal").copy(isUnavailable = true)
+            val podcast = song("podcast", "Signal").copy(podcastId = "p")
+            var captured: List<SongItem>? = null
+            val result =
+                matchPlaylistTrack(
+                    source = source,
+                    cached = null,
+                    lookup = { null },
+                    search = { listOf(local, unavailable, unrelatedTitle, unrelatedArtist, live, remix, long, acoustic, podcast) },
+                    onCandidates = { captured = it },
+                )
+            assertNull(result)
+            assertEquals(listOf("long", "live", "remix"), captured?.map(SongItem::id))
+
+            var callbackInvoked = false
+            val matched =
+                matchPlaylistTrack(
+                    source = source,
+                    cached = null,
+                    lookup = { null },
+                    search = { listOf(live, song("studio", "Signal").copy(duration = 180)) },
+                    onCandidates = { callbackInvoked = true },
+                )
+            assertNotNull(matched)
+            assertTrue(!callbackInvoked)
         }
 
     @Test
@@ -744,7 +810,1256 @@ class UniversalPlaylistParserTest {
             }
         }
 
+    @Test
+    fun vkArchiveReadsOfficialZipWithPrefixPagesEntitiesAndPrivateContentIgnored() {
+        val page0 =
+            vkHtml(
+                crumbs = listOf("Профиль", "Музыка", "Моя музыка"),
+                tracks =
+                    listOf(
+                        "Artist &mdash; Song &amp; More" to "4:45",
+                        "Второй &nbsp;&mdash;&nbsp;Трек" to "3:07",
+                    ),
+            ).toByteArray(Charsets.UTF_8)
+        val page50 =
+            vkHtml(
+                charset = "windows-1251",
+                crumbs = listOf("Профиль", "Музыка", "Моя музыка"),
+                tracks =
+                    listOf(
+                        "Кино &mdash; Группа крови" to "2:30",
+                        "Ария — Улица роз" to "4:00",
+                    ),
+            ).toByteArray(vkCp1251)
+        val page100 =
+            vkHtml(
+                crumbs = listOf("Профиль", "Музыка", "Моя музыка"),
+                tracks = listOf("Кино — Звезда по имени Солнце" to "5:02"),
+            ).toByteArray(vkCp1251)
+        val albumPage0 =
+            vkHtml(
+                charset = "windows-1251",
+                crumbs = listOf("Профиль", "Музыка", "Дорожная"),
+                tracks = listOf("Кино &mdash; Восьмиклассница" to "3:40"),
+            ).toByteArray(vkCp1251)
+        val albumPage50 =
+            vkHtml(
+                charset = "windows-1251",
+                crumbs = listOf("Профиль", "Музыка", "Дорожная"),
+                tracks = listOf("Кино &mdash; Мама, анархия" to "4:12"),
+            ).toByteArray(vkCp1251)
+        val privatePage =
+            vkHtml(
+                crumbs = listOf("Private"),
+                tracks = listOf("Private &mdash; Ignore" to "1:00"),
+            ).toByteArray(Charsets.UTF_8)
+
+        withVkZip(
+            mapOf(
+                "vk_export/audio/audios0.html" to page0,
+                "vk_export/audio/audios50.html" to page50,
+                "vk_export/audio/audios100.html" to page100,
+                "vk_export/audio/audio-albums/7/audios0.html" to albumPage0,
+                "vk_export/audio/audio-albums/7/audios50.html" to albumPage50,
+                "vk_export/friends/private.html" to privatePage,
+                "vk_export/audio/notes.txt" to "<div class=\"audio__title\">Not &mdash; Html</div>".toByteArray(),
+                "vk_export/audio/audios.html.bak" to page0,
+            ),
+        ) { file ->
+            val collections = VkArchive.read(file, "Local library")
+            assertEquals(listOf("main", "album:7"), collections.map { it.id })
+            assertEquals(listOf("Local library", "Дорожная"), collections.map { it.title })
+            assertEquals(listOf(true, false), collections.map { it.isLibrary })
+
+            val library = collections[0]
+            assertEquals(
+                listOf("Song & More", "Трек", "Группа крови", "Улица роз", "Звезда по имени Солнце"),
+                library.tracks.map { it.title },
+            )
+            assertEquals(listOf("Artist", "Второй", "Кино", "Ария", "Кино"), library.tracks.map { it.artist })
+            assertEquals(listOf(285L, 187L, 150L, 240L, 302L), library.tracks.map { it.durationSeconds })
+            assertTrue(library.tracks.all { it.videoId == null && it.customTitle == null })
+
+            val album = collections[1]
+            assertEquals(listOf("Восьмиклассница", "Мама, анархия"), album.tracks.map { it.title })
+            assertEquals(listOf("Кино", "Кино"), album.tracks.map { it.artist })
+            assertEquals(listOf(220L, 252L), album.tracks.map { it.durationSeconds })
+
+            assertEquals(collections.map { it.id }, VkArchive.read(file, "Local library").map { it.id })
+        }
+    }
+
+    @Test
+    fun vkArchiveReadsStandaloneHtmlAndFallbackLibraryName() {
+        val html =
+            """
+            <!DOCTYPE html>
+            <html><head>
+            <!-- <div class="audio__title">Comment &mdash; Decoy</div> -->
+            <script>var x = '<div class="ui_crumb">Fake crumb</div><div class="audio__title">Script &mdash; Decoy</div>';</script>
+            </head><body>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Mira &ndash; Signal <span>(Live)</span></div>
+              <span class="fl_r audio__duration">1:02:03</span>
+            </div>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Hyphen - Track</div>
+              <span class="fl_r audio__duration">0:07</span>
+            </div>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Numeric &#8212; Entity</div>
+              <span class="fl_r audio__duration">2:05</span>
+            </div>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Em—Dash</div>
+            </div>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Solo Title</div>
+            </div>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Bad - Duration</div>
+              <span class="fl_r audio__duration">3:67</span>
+            </div>
+            </body></html>
+            """.trimIndent()
+        val bytes = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + html.toByteArray(Charsets.UTF_8)
+        withVkHtml(bytes) { file ->
+            val collection = VkArchive.read(file, "Fallback Library").single()
+            assertEquals("main", collection.id)
+            assertEquals("Fallback Library", collection.title)
+            assertTrue(collection.isLibrary)
+            assertEquals(
+                listOf("Signal (Live)", "Track", "Entity", "Dash", "Solo Title", "Duration"),
+                collection.tracks.map { it.title },
+            )
+            assertEquals(listOf("Mira", "Hyphen", "Numeric", "Em", "", "Bad"), collection.tracks.map { it.artist })
+            assertEquals(listOf(3723L, 7L, 125L, null, null, null), collection.tracks.map { it.durationSeconds })
+        }
+    }
+
+    @Test
+    fun vkArchiveRejectsConflictingPrefixesAndSupportsSelectiveExtraction() {
+        val page = vkHtml(tracks = listOf("Artist &mdash; One" to "1:00")).toByteArray()
+        val albumPage =
+            vkHtml(
+                crumbs = listOf("Профиль", "Музыка", "Road Trip"),
+                tracks = listOf("Artist &mdash; Two" to "2:00"),
+            ).toByteArray()
+        withVkZip(
+            mapOf(
+                "one/audio/audios0.html" to page,
+                "two/audio/audio-albums/3/audios0.html" to albumPage,
+            ),
+        ) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Local library") }
+        }
+
+        withVkZip(
+            mapOf(
+                "audio/audio-albums/5/audios0.html" to albumPage,
+                "messages/private.html" to vkHtml(tracks = listOf("Private &mdash; Ignore" to "1:00")).toByteArray(),
+            ),
+        ) { file ->
+            val album = VkArchive.read(file, "Local library").single()
+            assertEquals("album:5", album.id)
+            assertEquals("Road Trip", album.title)
+            assertEquals(false, album.isLibrary)
+            assertEquals(listOf("Two"), album.tracks.map { it.title })
+        }
+
+        val rootPage =
+            vkHtml(
+                crumbs = listOf("Профиль", "Музыка", "Saved"),
+                tracks = listOf("Artist &mdash; Root" to "3:00"),
+            ).toByteArray()
+        withVkZip(mapOf("audios.html" to rootPage)) { file ->
+            val collection = VkArchive.read(file, "Local library").single()
+            assertEquals("main", collection.id)
+            assertEquals("Local library", collection.title)
+            assertTrue(collection.isLibrary)
+            assertEquals(listOf("Root"), collection.tracks.map { it.title })
+        }
+    }
+
+    @Test
+    fun vkArchiveRejectsEmptyUnsupportedAndMalformedInput() {
+        val empty = Files.createTempFile("vk-empty-", ".zip").toFile()
+        try {
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(empty, "Library") }
+        } finally {
+            empty.delete()
+        }
+        withVkZip(emptyMap()) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        withVkZip(
+            mapOf(
+                "friends/private.html" to
+                    vkHtml(tracks = listOf("Private &mdash; Ignore" to "1:00")).toByteArray(),
+            ),
+        ) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        withVkZip(
+            mapOf(
+                "audio/audios0.html" to
+                    "<!DOCTYPE html><html><body><div class=\"audio__title\">Artist &mdash; Title</body></html>"
+                        .toByteArray(),
+            ),
+        ) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        withVkZip(
+            mapOf(
+                "messages/private/audios.html" to
+                    vkHtml(tracks = listOf("Private &mdash; Ignore" to "1:00")).toByteArray(),
+            ),
+        ) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        val invalidUtf8 =
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div class=\"audio__title\">Artist &mdash; "
+                .toByteArray(Charsets.UTF_8) +
+                byteArrayOf(0xC3.toByte(), 0x28.toByte()) +
+                "</div><span class=\"audio__duration\">1:00</span></body></html>".toByteArray(Charsets.UTF_8)
+        withVkZip(mapOf("audio/audios0.html" to invalidUtf8)) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        withVkZip(
+            mapOf(
+                "audio/audios0.html" to
+                    vkHtml(
+                        charset = "iso-8859-1",
+                        tracks = listOf("Artist &mdash; Title" to "1:00"),
+                    ).toByteArray(),
+            ),
+        ) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        withVkZip(
+            mapOf(
+                "../audio/audios0.html" to
+                    vkHtml(tracks = listOf("Artist &mdash; Title" to "1:00")).toByteArray(),
+            ),
+        ) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        val nested =
+            "<!DOCTYPE html><html><body>" +
+                "<div>".repeat(129) +
+                "<div class=\"audio__title\">Artist &mdash; Title</div>" +
+                "</div>".repeat(129) +
+                "</body></html>"
+        withVkZip(mapOf("audio/audios0.html" to nested.toByteArray())) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+        val corrupt = Files.createTempFile("vk-corrupt-", ".zip").toFile()
+        try {
+            corrupt.writeBytes(byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 3, 4, 0, 0))
+            assertThrows(IOException::class.java) { VkArchive.read(corrupt, "Library") }
+        } finally {
+            corrupt.delete()
+        }
+    }
+
+    @Test
+    fun vkArchiveKeepsDurationsWithinTheirAudioRows() {
+        val html =
+            """
+            <!DOCTYPE html><html><body><div class="audio_list">
+            <div class="audio_row">
+              <div class="fl_l audio__title">First &mdash; Missing Duration</div>
+            </div>
+            <div class="item">
+              <div class="item__main">
+                <span class="fl_r audio__duration">4:21</span>
+                <div class="fl_l audio__title">Second &mdash; Leading Duration</div>
+              </div>
+            </div>
+            <div class="audio_row">
+              <div class="fl_l audio__title">Third &mdash; Ambiguous</div>
+              <span class="fl_r audio__duration">1:00</span>
+              <span class="fl_r audio__duration">2:00</span>
+            </div>
+            <div class="fl_l audio__title">Flat &mdash; One</div>
+            <span class="fl_r audio__duration">1:00</span>
+            <div class="fl_l audio__title">Flat &mdash; Two</div>
+            <span class="fl_r audio__duration">2:00</span>
+            </div></body></html>
+            """.trimIndent()
+        withVkHtml(html.toByteArray()) { file ->
+            val tracks = VkArchive.read(file, "Library").single().tracks
+            assertEquals(
+                listOf("Missing Duration", "Leading Duration", "Ambiguous", "One", "Two"),
+                tracks.map { it.title },
+            )
+            assertEquals(listOf(null, 261L, null, null, null), tracks.map { it.durationSeconds })
+        }
+    }
+
+    @Test
+    fun vkArchiveRejectsOversizedInputAndTooManyEntries() {
+        val entries =
+            linkedMapOf(
+                "audio/audios0.html" to
+                    vkHtml(tracks = listOf("Artist &mdash; One" to "1:00")).toByteArray(),
+            )
+        repeat(4096) { entries["friends/page$it.html"] = ByteArray(0) }
+        withVkZip(entries) { file ->
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(file, "Library") }
+        }
+
+        val oversized = Files.createTempFile("vk-oversized-", ".zip").toFile()
+        try {
+            RandomAccessFile(oversized, "rw").use { file ->
+                file.write("PK".toByteArray())
+                file.setLength(512L * 1024 * 1024 + 1)
+            }
+            assertThrows(IllegalArgumentException::class.java) { VkArchive.read(oversized, "Library") }
+        } finally {
+            oversized.delete()
+        }
+    }
+
+    @Test
+    fun vkWebReaderAllowsOnlyRecognizedNavigationAndMusicPages() {
+        val navigation =
+            listOf(
+                "https://vk.com/",
+                "https://vk.com/audio",
+                "https://www.vk.com/audios-71897180",
+                "https://m.vk.ru/music/playlist/-173441691_44_30eb8045",
+                "https://vk.com/audio?z=audio_playlist-173441691_44_secret",
+                "https://id.vk.com/auth?app=1",
+                "https://id.vk.ru/",
+                "https://login.vk.com/?act=login",
+                "https://oauth.vk.com/authorize",
+                "https://vk.com:443/audio",
+            )
+        for (url in navigation) assertTrue(url, VkWebReader.allowNavigation(url))
+        val blockedNavigation =
+            listOf(
+                "http://vk.com/audio",
+                "https://vk.com@evil.com/audio",
+                "https://vk.com:8443/audio",
+                "https://evilvk.com/audio",
+                "https://vk.com.evil.com/audio",
+                "https://sub.vk.com/audio",
+                "https://evil.com/",
+                "https://vkid.ru/",
+                "https://vkid.com/",
+                "javascript:alert(1)",
+                "https://vk.com:443\\@evil.com/",
+                "https://vk.com/audio\n",
+                "file:///etc/passwd",
+                "",
+            )
+        for (url in blockedNavigation) assertFalse(url, VkWebReader.allowNavigation(url))
+
+        val musicPages =
+            listOf(
+                "https://vk.com/audio",
+                "https://vk.com/audio/",
+                "https://vk.ru/audios",
+                "https://www.vk.com/audios",
+                "https://m.vk.com/audios-71897180",
+                "https://vk.com/audios123",
+                "https://vk.com/music",
+                "https://vk.com/music/",
+                "https://vk.com/music/playlist/-173441691_44",
+                "https://vk.com/music/playlist/-173441691_44_30eb80456156deeffc",
+                "https://vk.com/audios-71897180?z=audio_playlist-71897180_42_abc",
+                "https://vk.ru/audio?z=audio_playlist123_456",
+                "https://vk.com/audio?section=my",
+                "https://vk.com/audio?z=audio_playlist1_2&foo=1",
+                "https://vk.com/music/playlist/-1_2?section=my",
+                "https://vk.com/music/album/-1_2",
+            )
+        for (url in musicPages) assertTrue(url, VkWebReader.isMusicPage(url))
+        val notMusicPages =
+            listOf(
+                "https://vk.com/login",
+                "https://id.vk.com/audio",
+                "https://vk.com/audio/extra",
+                "https://vk.com/audios-",
+                "https://vk.com/music/playlist",
+                "https://vk.com/music/playlist/",
+                "https://vk.com/music/playlist/abc",
+                "https://vk.com/audio?z=audio_playlist",
+                "https://vk.com/audio?z=audio_playlist1_2&z=audio_playlist3_4",
+                "https://vk.com/audio?z=bogus",
+                "https://vk.com/feed?z=audio_playlist1_2",
+                "https://vk.com/musical",
+                "http://vk.com/audio",
+                "https://evil.com/audio",
+            )
+        for (url in notMusicPages) assertFalse(url, VkWebReader.isMusicPage(url))
+    }
+
+    @Test
+    fun vkWebSampleParsesRenderedMetadataDedupesAndDropsUnknownFields() {
+        val sampleJson =
+            """
+            {
+              "ok": true,
+              "collectionId": "playlist:-173441691_44",
+              "title": "  Road   Trip  ",
+              "rootKey": "dialog:div:MusicPlaylistPage:testid",
+              "rows": [
+                {"id":"full:-173441691_44","title":"  Signal & Noise  ","artist":"Mira","duration":"3:07","subtitle":"Live","token":"secret","cookie":"x"},
+                {"id":"bogus-secret","title":"Second - Track","artist":"","duration":"1:02:03","subtitle":""},
+                {"id":"audio:9001","title":"Third","artist":"A, B","duration":"bad","subtitle":"Third"},
+                {"id":"","title":"   ","artist":"Skipped","duration":"1:00","subtitle":""},
+                {"id":"id:12","title":"Fourth","artist":"C","duration":"","subtitle":"Version"}
+              ],
+              "scrollTop": 120,
+              "clientHeight": 800,
+              "scrollHeight": 2400,
+              "atEnd": false,
+              "href": "https://vk.com/audio"
+            }
+            """.trimIndent()
+        val sample = parseVkWebSample(sampleJson)
+        assertEquals("playlist:-173441691_44", sample.collectionId)
+        assertEquals("Road Trip", sample.title)
+        assertEquals("dialog:div:MusicPlaylistPage:testid", sample.rootKey)
+        assertEquals(120, sample.scrollTop)
+        assertEquals(800, sample.clientHeight)
+        assertEquals(2400, sample.scrollHeight)
+        assertFalse(sample.atEnd)
+        assertEquals(4, sample.rows.size)
+        assertEquals("full:-173441691_44", sample.rows[0].stableId)
+        assertEquals("Signal & Noise (Live)", sample.rows[0].title)
+        assertEquals("Mira", sample.rows[0].artist)
+        assertEquals(187L, sample.rows[0].durationSeconds)
+        assertNull(sample.rows[1].stableId)
+        assertEquals("Track", sample.rows[1].title)
+        assertEquals("Second", sample.rows[1].artist)
+        assertEquals(3723L, sample.rows[1].durationSeconds)
+        assertEquals("audio:9001", sample.rows[2].stableId)
+        assertEquals("Third", sample.rows[2].title)
+        assertEquals("A, B", sample.rows[2].artist)
+        assertNull(sample.rows[2].durationSeconds)
+        assertEquals("id:12", sample.rows[3].stableId)
+        assertEquals("Fourth (Version)", sample.rows[3].title)
+        assertNull(sample.rows[3].durationSeconds)
+        assertEquals(sample, parseVkWebSample(JsonPrimitive(sampleJson).toString()))
+    }
+
+    @Test
+    fun vkWebSampleRejectsUnsupportedInvalidAndOversizedInput() {
+        val unsupported = parseFailure("""{"ok":false,"reason":"unsupported","href":"https://vk.com/login"}""")
+        assertTrue(unsupported is IllegalStateException)
+        assertTrue(parseFailure("") is IllegalStateException)
+        assertTrue(parseFailure("null") is IllegalStateException)
+        assertTrue(parseFailure("not json") is IllegalStateException)
+        assertTrue(
+            parseFailure(
+                """{"ok":"true","collectionId":"main","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":1,"scrollHeight":1,"atEnd":true}""",
+            ) is IllegalStateException,
+        )
+        assertTrue(
+            parseFailure(
+                """{"ok":true,"collectionId":"playlist:-1_2_leaked","rootKey":"page:none","rows":[],"scrollTop":0,"clientHeight":1,"scrollHeight":1,"atEnd":true}""",
+            ) is IllegalStateException,
+        )
+        assertTrue(
+            parseFailure(
+                """{"ok":true,"collectionId":"main","rootKey":"page:none","rows":[],"scrollTop":-1,"clientHeight":1,"scrollHeight":1,"atEnd":true}""",
+            ) is IllegalStateException,
+        )
+        assertTrue(
+            parseFailure(
+                """{"ok":true,"collectionId":"main","rootKey":"page:none","rows":{},"scrollTop":0,"clientHeight":1,"scrollHeight":1,"atEnd":true}""",
+            ) is IllegalStateException,
+        )
+        val longTitle = "a".repeat(1001)
+        assertTrue(
+            parseFailure(
+                """{"ok":true,"collectionId":"main","rootKey":"page:none","rows":[{"title":"$longTitle","artist":"A"}],"scrollTop":0,"clientHeight":1,"scrollHeight":1,"atEnd":true}""",
+            ) is IllegalStateException,
+        )
+    }
+
+    @Test
+    fun vkWebReaderReadsVirtualizedOverlappingSamplesAndStabilizesEnd() =
+        runTest {
+            val reset =
+                """{"ok":true,"collectionId":"playlist:-1_42","title":"","rootKey":"page:none","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+            val first =
+                """{"ok":true,"collectionId":"playlist:-1_42","title":"Road Trip","rootKey":"dialog:div:testid","rows":[{"id":"full:-1_42","title":"First — One","artist":"","duration":"3:07","subtitle":""},{"id":"audio:2","title":"Second","artist":"Mira","duration":"","subtitle":""}],"scrollTop":0,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+            val second =
+                """{"ok":true,"collectionId":"playlist:-1_42","title":"Road Trip","rootKey":"dialog:div:testid","rows":[{"id":"audio:2","title":"Second","artist":"Mira","duration":"1:02:03","subtitle":"Live"},{"id":"","title":"Third","artist":"A, B","duration":"","subtitle":"Remix"}],"scrollTop":510,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+            val third =
+                """{"ok":true,"collectionId":"playlist:-1_42","title":"Road Trip","rootKey":"dialog:div:testid","rows":[{"id":"","title":"Third","artist":"A, B","duration":"","subtitle":"Remix"},{"id":"full:-1_43","title":"Fourth","artist":"C","duration":"0:07","subtitle":"Fourth"}],"scrollTop":1020,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+            val last =
+                """{"ok":true,"collectionId":"playlist:-1_42","title":"Road Trip","rootKey":"dialog:div:testid","rows":[{"id":"full:-1_43","title":"Fourth","artist":"C","duration":"0:07","subtitle":"Fourth"}],"scrollTop":1200,"clientHeight":600,"scrollHeight":1800,"atEnd":true}"""
+            val samples = listOf(first, second, third, last)
+            val steps =
+                listOf(
+                    """{"ok":true,"collectionId":"playlist:-1_42","title":"","rootKey":"dialog:div:testid","rows":[],"scrollTop":510,"clientHeight":600,"scrollHeight":1800,"atEnd":false}""",
+                    """{"ok":true,"collectionId":"playlist:-1_42","title":"","rootKey":"dialog:div:testid","rows":[],"scrollTop":1020,"clientHeight":600,"scrollHeight":1800,"atEnd":false}""",
+                    """{"ok":true,"collectionId":"playlist:-1_42","title":"","rootKey":"dialog:div:testid","rows":[],"scrollTop":1200,"clientHeight":600,"scrollHeight":1800,"atEnd":true}""",
+                )
+            var sampleIndex = 0
+            var stepIndex = 0
+            var progress = 0
+            val collection =
+                VkWebReader.read(
+                    libraryName = "Local library",
+                    evaluate = { script ->
+                        when (readMode(script)) {
+                            "reset" -> reset
+                            "step" -> steps[stepIndex++]
+                            else -> samples[minOf(sampleIndex++, samples.lastIndex)]
+                        }
+                    },
+                    onProgress = { progress = it },
+                )
+            assertEquals("playlist:-1_42", collection.id)
+            assertEquals("Road Trip", collection.title)
+            assertFalse(collection.isLibrary)
+            assertEquals(listOf("One", "Second (Live)", "Third (Remix)", "Fourth"), collection.tracks.map { it.title })
+            assertEquals(listOf("First", "Mira", "A, B", "C"), collection.tracks.map { it.artist })
+            assertEquals(listOf(187L, 3723L, null, 7L), collection.tracks.map { it.durationSeconds })
+            assertEquals(4, progress)
+        }
+
+    @Test
+    fun vkWebReaderRejectsUnsupportedEmptyChangedAndTimedOutPages() =
+        runTest {
+            val resetMain =
+                """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":1200,"atEnd":false}"""
+            val emptyEnd =
+                """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":600,"atEnd":true}"""
+            assertTrue(
+                runCatching {
+                    VkWebReader.read("Library", { """{"ok":false,"reason":"unsupported"}""" }) {}
+                }.exceptionOrNull() is IllegalStateException,
+            )
+            assertTrue(
+                runCatching {
+                    VkWebReader.read("   ", { error("must not evaluate") }) {}
+                }.exceptionOrNull() is IllegalArgumentException,
+            )
+            assertTrue(
+                runCatching {
+                    VkWebReader.read(
+                        "Library",
+                        { script ->
+                            when (readMode(script)) {
+                                "reset" -> {
+                                    resetMain
+                                }
+
+                                else -> {
+                                    """{"ok":true,"collectionId":"playlist:1_2","title":"","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":1200,"atEnd":false}"""
+                                }
+                            }
+                        },
+                    ) {}
+                }.exceptionOrNull() is IllegalStateException,
+            )
+            var rootCall = 0
+            assertTrue(
+                runCatching {
+                    VkWebReader.read(
+                        "Library",
+                        { script ->
+                            when (readMode(script)) {
+                                "reset" -> {
+                                    resetMain
+                                }
+
+                                else -> {
+                                    if (rootCall++ == 0) {
+                                        """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""}],"scrollTop":0,"clientHeight":600,"scrollHeight":1200,"atEnd":false}"""
+                                    } else {
+                                        """{"ok":true,"collectionId":"main","title":"","rootKey":"dialog:div","rows":[],"scrollTop":510,"clientHeight":600,"scrollHeight":1200,"atEnd":false}"""
+                                    }
+                                }
+                            }
+                        },
+                    ) {}
+                }.exceptionOrNull() is IllegalStateException,
+            )
+            var jumpCalls = 0
+            assertTrue(
+                runCatching {
+                    VkWebReader.read(
+                        "Library",
+                        { script ->
+                            when (readMode(script)) {
+                                "reset" -> {
+                                    resetMain
+                                }
+
+                                "step" -> {
+                                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":900,"clientHeight":600,"scrollHeight":3000,"atEnd":false}"""
+                                }
+
+                                else -> {
+                                    if (jumpCalls++ == 0) {
+                                        """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""}],"scrollTop":0,"clientHeight":600,"scrollHeight":3000,"atEnd":false}"""
+                                    } else {
+                                        error("must not sample after skipped scroll")
+                                    }
+                                }
+                            }
+                        },
+                    ) {}
+                }.exceptionOrNull() is IllegalStateException,
+            )
+            assertTrue(
+                runCatching {
+                    VkWebReader.read("Library", { emptyEnd }) {}
+                }.exceptionOrNull() is IllegalStateException,
+            )
+            assertTrue(
+                runCatching {
+                    VkWebReader.read("Library", { awaitCancellation() }) {}
+                }.exceptionOrNull() is IllegalStateException,
+            )
+        }
+
+    @Test
+    fun vkWebReaderReportsTypedFailureReasons() =
+        runTest {
+            suspend fun failure(block: suspend () -> Unit): VkWebReadFailure {
+                val error =
+                    try {
+                        block()
+                        null
+                    } catch (error: Throwable) {
+                        error
+                    }
+                assertTrue(error is VkWebReadException)
+                return (error as VkWebReadException).failure
+            }
+            assertEquals(
+                VkWebReadFailure.UnsupportedRoute,
+                failure { VkWebReader.read("Library", { """{"ok":false,"reason":"unsupported"}""" }) {} },
+            )
+            assertEquals(
+                VkWebReadFailure.BrowserUnavailable,
+                failure { VkWebReader.read("Library", { "" }) {} },
+            )
+            val emptyEnd =
+                """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":600,"atEnd":true}"""
+            assertEquals(
+                VkWebReadFailure.NoRows,
+                failure { VkWebReader.read("Library", { emptyEnd }) {} },
+            )
+            val resetMain =
+                """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+            var samples = 0
+            assertEquals(
+                VkWebReadFailure.ListChanged,
+                failure {
+                    VkWebReader.read(
+                        "Library",
+                        { script ->
+                            when (readMode(script)) {
+                                "reset" -> {
+                                    resetMain
+                                }
+
+                                "step" -> {
+                                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":510,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+                                }
+
+                                else -> {
+                                    if (samples++ == 0) {
+                                        """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""}],"scrollTop":0,"clientHeight":600,"scrollHeight":1800,"atEnd":false}"""
+                                    } else {
+                                        """{"ok":true,"collectionId":"playlist:1_2","title":"","rootKey":"page:testid","rows":[],"scrollTop":510,"clientHeight":600,"scrollHeight":1800,"atEnd":true}"""
+                                    }
+                                }
+                            }
+                        },
+                    ) {}
+                },
+            )
+            var jumpCalls = 0
+            assertEquals(
+                VkWebReadFailure.ListScrolled,
+                failure {
+                    VkWebReader.read(
+                        "Library",
+                        { script ->
+                            when (readMode(script)) {
+                                "reset" -> {
+                                    resetMain
+                                }
+
+                                "step" -> {
+                                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":900,"clientHeight":600,"scrollHeight":3000,"atEnd":false}"""
+                                }
+
+                                else -> {
+                                    if (jumpCalls++ == 0) {
+                                        """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""}],"scrollTop":0,"clientHeight":600,"scrollHeight":3000,"atEnd":false}"""
+                                    } else {
+                                        error("must not sample after skipped scroll")
+                                    }
+                                }
+                            }
+                        },
+                    ) {}
+                },
+            )
+        }
+
+    @Test
+    fun vkWebReaderAllowsSmallSettledEndDrift() =
+        runTest {
+            val reset =
+                """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],"scrollTop":0,"clientHeight":600,"scrollHeight":1200,"atEnd":false}"""
+            val samples =
+                listOf(
+                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""}],"scrollTop":0,"clientHeight":600,"scrollHeight":1200,"atEnd":false}""",
+                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""},{"id":"audio:2","title":"Two","artist":"B","duration":"2:00","subtitle":""}],"scrollTop":510,"clientHeight":600,"scrollHeight":1200,"atEnd":true}""",
+                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""},{"id":"audio:2","title":"Two","artist":"B","duration":"2:00","subtitle":""}],"scrollTop":480,"clientHeight":600,"scrollHeight":1200,"atEnd":true}""",
+                    """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[{"id":"audio:1","title":"One","artist":"A","duration":"1:00","subtitle":""},{"id":"audio:2","title":"Two","artist":"B","duration":"2:00","subtitle":""}],"scrollTop":480,"clientHeight":600,"scrollHeight":1200,"atEnd":true}""",
+                )
+            var sampleIndex = 0
+            val collection =
+                VkWebReader.read(
+                    "Library",
+                    { script ->
+                        when (readMode(script)) {
+                            "reset" -> {
+                                reset
+                            }
+
+                            "step" -> {
+                                """{"ok":true,"collectionId":"main","title":"","rootKey":"page:testid","rows":[],""" +
+                                    """"scrollTop":510,"clientHeight":600,"scrollHeight":1200,"atEnd":true}"""
+                            }
+
+                            else -> {
+                                samples[minOf(sampleIndex++, samples.lastIndex)]
+                            }
+                        }
+                    },
+                ) {}
+            assertEquals("main", collection.id)
+            assertEquals(listOf("One", "Two"), collection.tracks.map { it.title })
+        }
+
+    @Test
+    fun vkLibraryReaderReadsPaginatedSavedTracksThroughBridge() =
+        runTest {
+            var nonce = ""
+            var pendingReturned = false
+            val progress = mutableListOf<Int>()
+            val collection =
+                VkLibraryReader.read(
+                    " Saved ",
+                    { script ->
+                        when (libraryMode(script)) {
+                            "probe" -> {
+                                libraryProbe()
+                            }
+
+                            "start" -> {
+                                val offset = libraryOffset(script)
+                                nonce = if (offset == 0) "op1" else "op2"
+                                libraryStart(nonce, offset)
+                            }
+
+                            "poll" -> {
+                                if (nonce == "op1") {
+                                    if (!pendingReturned) {
+                                        pendingReturned = true
+                                        """{"ok":true,"status":"pending"}"""
+                                    } else {
+                                        libraryReady(
+                                            nonce,
+                                            0,
+                                            count = 3,
+                                            items =
+                                                listOf(
+                                                    """{"id":"-71897180_101","title":"First — One","artist":"","duration":187,"url":"https://secret","access_token":"secret"}""",
+                                                    """{"id":"-71897180_102","title":"Second","artist":"Mira","duration":3723}""",
+                                                ),
+                                        )
+                                    }
+                                } else {
+                                    libraryReady(
+                                        nonce,
+                                        2,
+                                        count = 3,
+                                        items = listOf(libraryItem("71897180_103", "Third", "A, B", null)),
+                                    )
+                                }
+                            }
+
+                            else -> {
+                                error("unexpected mode")
+                            }
+                        }
+                    },
+                    {},
+                ) { progress += it }
+            assertEquals("main", collection.id)
+            assertEquals("Saved", collection.title)
+            assertTrue(collection.isLibrary)
+            assertEquals(
+                listOf(
+                    CsvTrack("One", "First", null, durationSeconds = 187L),
+                    CsvTrack("Second", "Mira", null, durationSeconds = 3723L),
+                    CsvTrack("Third", "A, B", null, durationSeconds = null),
+                ),
+                collection.tracks,
+            )
+            assertEquals(3, progress.last())
+        }
+
+    @Test
+    fun vkLibraryReaderRejectsMismatchedIdsTotalsAndDeniedAccess() =
+        runTest {
+            suspend fun failure(evaluate: suspend (String) -> String): VkLibraryFailure {
+                val error = runCatching { VkLibraryReader.read("Library", evaluate, {}) {} }.exceptionOrNull()
+                assertTrue("expected VkLibraryException but found $error", error is VkLibraryException)
+                return (error as VkLibraryException).failure
+            }
+
+            fun bridge(
+                pageOne: String,
+                pageTwo: String? = null,
+                errorReason: String? = null,
+            ): suspend (String) -> String =
+                { script ->
+                    when (libraryMode(script)) {
+                        "probe" -> {
+                            libraryProbe()
+                        }
+
+                        "start" -> {
+                            val offset = libraryOffset(script)
+                            libraryStart(if (offset == 0) "op1" else "op2", offset)
+                        }
+
+                        "poll" -> {
+                            if (errorReason != null) {
+                                """{"ok":false,"reason":"$errorReason"}"""
+                            } else if (libraryNonce(script) == "op1" || pageTwo == null) {
+                                pageOne
+                            } else {
+                                pageTwo
+                            }
+                        }
+
+                        "cancel" -> {
+                            """{"ok":true}"""
+                        }
+
+                        else -> {
+                            error("unexpected mode")
+                        }
+                    }
+                }
+
+            val firstPageItems =
+                listOf(libraryItem("71897180_1", "One", "A", 1), libraryItem("71897180_2", "Two", "B", 2))
+            assertEquals(
+                VkLibraryFailure.Empty,
+                failure(bridge(libraryReady("op1", 0, count = 0, items = emptyList()))),
+            )
+            assertEquals(
+                VkLibraryFailure.Limit,
+                failure(bridge(libraryReady("op1", 0, count = 100001, items = emptyList()))),
+            )
+            assertEquals(
+                VkLibraryFailure.Incomplete,
+                failure(
+                    bridge(
+                        libraryReady(
+                            "op1",
+                            0,
+                            count = 1,
+                            items = listOf("""{"title":"No id","artist":"A","duration":1}"""),
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(
+                VkLibraryFailure.Incomplete,
+                failure(bridge(libraryReady("op1", 0, count = 1, items = listOf(libraryItem("0", "Zero", "A", 1))))),
+            )
+            assertEquals(
+                VkLibraryFailure.Incomplete,
+                failure(
+                    bridge(
+                        libraryReady("op1", 0, count = 3, items = firstPageItems),
+                        libraryReady(
+                            "op2",
+                            2,
+                            count = 3,
+                            items = listOf(libraryItem("71897180_2", "Two", "B", 2), libraryItem("71897180_3", "Three", "C", 3)),
+                        ),
+                    ),
+                ),
+            )
+            assertEquals(
+                VkLibraryFailure.Incomplete,
+                failure(
+                    bridge(
+                        libraryReady("op1", 0, count = 3, items = firstPageItems),
+                        libraryReady("op2", 2, count = 3, items = emptyList()),
+                    ),
+                ),
+            )
+            assertEquals(
+                VkLibraryFailure.Incomplete,
+                failure(
+                    bridge(
+                        libraryReady("op1", 0, count = 3, items = firstPageItems),
+                        libraryReady("op2", 2, count = 4, items = listOf(libraryItem("71897180_3", "Three", "C", 3))),
+                    ),
+                ),
+            )
+            assertEquals(
+                VkLibraryFailure.Unavailable,
+                failure(bridge(libraryReady("op1", 0, count = 0, items = emptyList()), errorReason = "denied")),
+            )
+            assertEquals(
+                VkLibraryFailure.Unavailable,
+                failure(bridge(libraryReady("op1", 0, count = 0, items = emptyList()), errorReason = "context")),
+            )
+
+            var cleanupNonce: String? = null
+            val cancelled =
+                runCatching {
+                    VkLibraryReader.read(
+                        "Library",
+                        { script ->
+                            when (libraryMode(script)) {
+                                "probe" -> {
+                                    libraryProbe()
+                                }
+
+                                "start" -> {
+                                    libraryStart("op1", 0)
+                                }
+
+                                "poll" -> {
+                                    throw CancellationException("stop")
+                                }
+
+                                "cancel" -> {
+                                    cleanupNonce = libraryNonce(script)
+                                    """{"ok":true}"""
+                                }
+
+                                else -> {
+                                    error("unexpected mode")
+                                }
+                            }
+                        },
+                        {},
+                    ) {}
+                }.exceptionOrNull()
+            assertTrue(cancelled is CancellationException)
+            assertEquals("op1", cleanupNonce)
+        }
+
+    @Test
+    fun vkMatchCheckpointPersistsSanitizedIncrementalRowsAndRecoversLog() {
+        val directory = Files.createTempDirectory("vk-checkpoint-").toFile()
+        val now = 1_700_000_000_000L
+        val diskKey = "a".repeat(64)
+        val memoryKey = "vk-memory-${System.nanoTime()}"
+        val tracks =
+            listOf(
+                CsvTrack("raw-title-zero", "raw-artist-zero", "vid-zero"),
+                CsvTrack("raw-title-one", "raw-artist-one", "vid-one"),
+                CsvTrack("raw-title-two", "raw-artist-two", "vid-two"),
+                CsvTrack("raw-title-three", "raw-artist-three", "vid-three"),
+            )
+        val dirty =
+            song("vid-two", "Matched").copy(
+                thumbnail = "https://i.ytimg.com/vi/vid-two/hqdefault.jpg",
+                artists = listOf(ArtistTiny("artist-one", "Mira", "https://yt3.ggpht.com/photo?token=secret")),
+                endpointParams = "endpoint-secret",
+                libraryAddToken = "add-secret",
+                libraryRemoveToken = "remove-secret",
+                playlistSetVideoId = "playlist-secret",
+                originalQueueItemId = "queue-secret",
+                playbackPositionMs = 1234,
+                playbackProgressPercent = 50,
+                queueSourceTitle = "queue-title",
+            )
+        val unavailable = song("vid-unavailable").copy(isUnavailable = true)
+        val local = song("vid-local").copy(isLocal = true)
+        val candidateA = song("vid-candidate-a", "Candidate A")
+        val candidateB = song("vid-candidate-b", "Candidate B")
+        try {
+            val store = VkMatchCheckpointStore(directory)
+            val journal = VkMatchCheckpointJournal(memoryKey, diskKey, tracks.size, store, { now })
+            journal.record(2, TrackResolution.Matched(tracks[2], dirty), emptyList())
+            journal.record(
+                0,
+                TrackResolution.Unmatched(tracks[0]),
+                listOf(unavailable, local, candidateA, candidateA, candidateB),
+            )
+            journal.record(1, TrackResolution.Failed(tracks[1], ImportErrorKey.ResolutionFailed), emptyList())
+            journal.close()
+
+            val file = File(directory, "vk-match-v1-$diskKey.log")
+            assertTrue(file.isFile)
+            val text = file.readText()
+            assertFalse(text.contains("raw-title"))
+            assertFalse(text.contains("raw-artist"))
+            assertFalse(text.contains("endpoint-secret"))
+            assertFalse(text.contains("add-secret"))
+            assertFalse(text.contains("remove-secret"))
+            assertFalse(text.contains("playlist-secret"))
+            assertFalse(text.contains("queue-secret"))
+            assertFalse(text.contains("queue-title"))
+            assertFalse(text.contains("token=secret"))
+            assertFalse(text.contains("vid-unavailable"))
+            assertFalse(text.contains("vid-local"))
+            assertTrue(text.contains("https://i.ytimg.com/vi/vid-two/hqdefault.jpg"))
+
+            VkMatchCheckpointMemory.clear(memoryKey)
+            val reopened = VkMatchCheckpointJournal(memoryKey, diskKey, tracks.size, store, { now + 10L })
+            val restoredRecords = reopened.restore()
+            assertEquals(setOf(0, 2), restoredRecords.keys)
+            val restored = restoreCheckpointOutcomes(tracks, restoredRecords)
+            assertEquals(setOf(0, 2), restored.keys)
+            val matched = restored.getValue(2).first as TrackResolution.Matched
+            assertEquals("vid-two", matched.song.id)
+            assertEquals("https://i.ytimg.com/vi/vid-two/hqdefault.jpg", matched.song.thumbnail)
+            assertNull(
+                matched.song.artists
+                    .single()
+                    .thumbnail,
+            )
+            assertNull(matched.song.endpointParams)
+            assertNull(matched.song.libraryAddToken)
+            assertNull(matched.song.libraryRemoveToken)
+            assertNull(matched.song.playlistSetVideoId)
+            assertNull(matched.song.originalQueueItemId)
+            assertNull(matched.song.playbackPositionMs)
+            assertNull(matched.song.playbackProgressPercent)
+            assertNull(matched.song.queueSourceTitle)
+            val unmatched = restored.getValue(0)
+            assertTrue(unmatched.first is TrackResolution.Unmatched)
+            assertEquals(listOf("vid-candidate-a", "vid-candidate-b"), unmatched.second.map(SongItem::id))
+
+            file.appendText("""{"index":3,"outcome":"Matched","song":{"id":"vid-partial""")
+            val appended = VkMatchCheckpointJournal(memoryKey, diskKey, tracks.size, store, { now + 20L })
+            appended.record(3, TrackResolution.Matched(tracks[3], song("vid-three", "Third")), emptyList())
+            appended.close()
+            VkMatchCheckpointMemory.clear(memoryKey)
+            val afterTruncated = VkMatchCheckpointJournal(memoryKey, diskKey, tracks.size, store, { now + 30L })
+            val reloaded = afterTruncated.restore()
+            assertEquals(setOf(0, 2, 3), reloaded.keys)
+            assertEquals("vid-three", (restoreCheckpointOutcomes(tracks, reloaded).getValue(3).first as TrackResolution.Matched).song.id)
+            assertEquals(1, file.readLines().count { it.contains("\"version\":") })
+        } finally {
+            VkMatchCheckpointMemory.clear(memoryKey)
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vkMatchCheckpointRestoreReappliesBlockedUnavailableAndCustomTitle() {
+        Settings.replaceSharedForTest(Settings(MapSettings()))
+        try {
+            Settings.shared.blockedSongIds = "vid-blocked"
+            val tracks =
+                listOf(
+                    CsvTrack("Raw zero", "Artist", null),
+                    CsvTrack("Raw one", "Artist", null, customTitle = "Override"),
+                    CsvTrack("Raw two", "Artist", null),
+                    CsvTrack("Raw three", "Artist", null),
+                )
+            val records =
+                mapOf(
+                    0 to VkCheckpointRecord(0, VkCheckpointOutcome.Matched, song = song("vid-blocked")),
+                    1 to VkCheckpointRecord(1, VkCheckpointOutcome.Matched, song = song("vid-ok")),
+                    2 to VkCheckpointRecord(2, VkCheckpointOutcome.Matched, song = song("vid-unavailable").copy(isUnavailable = true)),
+                    3 to
+                        VkCheckpointRecord(
+                            3,
+                            VkCheckpointOutcome.Unmatched,
+                            candidates = listOf(song("vid-blocked"), song("vid-ok")),
+                        ),
+                )
+            val restored = restoreCheckpointOutcomes(tracks, records)
+            assertEquals(setOf(1, 3), restored.keys)
+            val matched = restored.getValue(1).first as TrackResolution.Matched
+            assertEquals("Override", matched.song.title)
+            assertEquals("Override", matched.song.customTitle)
+            assertTrue(restored.getValue(3).first is TrackResolution.Unmatched)
+            assertEquals(listOf("vid-ok"), restored.getValue(3).second.map(SongItem::id))
+        } finally {
+            Settings.replaceSharedForTest(null)
+        }
+    }
+
+    @Test
+    fun vkMatchCheckpointKeySeparatesScopeAndRejectsExpiredAndCorruptLogs() {
+        val tracks = listOf(CsvTrack("Alpha", "Artist", "vid-a"), CsvTrack("Beta", "Artist", "vid-b"))
+        val key = vkMatchCheckpointKey("account-a", "en-US", "US", tracks, 0)
+        assertEquals(64, key.length)
+        assertFalse(key.contains("account-a"))
+        assertEquals(key, vkMatchCheckpointKey("account-a", "en-US", "US", tracks, 0))
+        assertFalse(key == vkMatchCheckpointKey("account-b", "en-US", "US", tracks, 0))
+        assertFalse(key == vkMatchCheckpointKey("account-a", "ru-RU", "US", tracks, 0))
+        assertFalse(key == vkMatchCheckpointKey("account-a", "en-US", "DE", tracks, 0))
+        assertFalse(key == vkMatchCheckpointKey("account-a", "en-US", "US", tracks, 1))
+        assertFalse(key == vkMatchCheckpointKey("account-a", "en-US", "US", tracks.reversed(), 0))
+        val directory = Files.createTempDirectory("vk-checkpoint-expiry-").toFile()
+        val now = 1_700_000_000_000L
+        val memoryKey = "vk-memory-${System.nanoTime()}"
+        try {
+            val store = VkMatchCheckpointStore(directory)
+            val journal = VkMatchCheckpointJournal(memoryKey, key, tracks.size, store, { now })
+            journal.record(0, TrackResolution.Matched(tracks[0], song("vid-a", "Alpha")), emptyList())
+            journal.close()
+            VkMatchCheckpointMemory.clear(memoryKey)
+            val file = File(directory, "vk-match-v1-$key.log")
+            assertTrue(file.isFile)
+            assertTrue(store.load(key, tracks.size, now + VK_MATCH_CHECKPOINT_TTL_MS + 1L).isEmpty())
+            assertFalse(file.exists())
+
+            val renewed = VkMatchCheckpointJournal(memoryKey, key, tracks.size, store, { now + 10L })
+            renewed.record(0, TrackResolution.Matched(tracks[0], song("vid-a", "Alpha")), emptyList())
+            renewed.close()
+            VkMatchCheckpointMemory.clear(memoryKey)
+            assertTrue(file.isFile)
+            assertTrue(store.load(key, tracks.size + 1, now + 20L).isEmpty())
+            assertFalse(file.exists())
+
+            file.writeText("not-a-checkpoint\n")
+            assertTrue(store.load(key, tracks.size, now + 30L).isEmpty())
+            assertFalse(file.exists())
+
+            val recovering = VkMatchCheckpointJournal(memoryKey, key, tracks.size, store, { now + 40L })
+            recovering.record(1, TrackResolution.Matched(tracks[1], song("vid-b", "Beta")), emptyList())
+            recovering.close()
+            VkMatchCheckpointMemory.clear(memoryKey)
+            file.appendText("not json\n{\"index\":0,\"outcome\":\"Matched\"}\n")
+            assertEquals(setOf(1), store.load(key, tracks.size, now + 50L).keys)
+        } finally {
+            VkMatchCheckpointMemory.clear(memoryKey)
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun libraryProbe(): String = """{"ok":true,"music":true,"ready":true,"account":"71897180"}"""
+
+    private fun libraryStart(
+        nonce: String,
+        offset: Int,
+        account: String = "71897180",
+    ): String = """{"ok":true,"nonce":"$nonce","offset":$offset,"account":"$account"}"""
+
+    private fun libraryReady(
+        nonce: String,
+        offset: Int,
+        count: Int,
+        items: List<String>,
+        account: String = "71897180",
+    ): String =
+        """{"ok":true,"status":"ready","nonce":"$nonce","offset":$offset,"account":"$account","count":$count,"items":[${items.joinToString(
+            ",",
+        )}]}"""
+
+    private fun libraryItem(
+        id: String,
+        title: String,
+        artist: String,
+        duration: Int?,
+    ): String = """{"id":"$id","title":"$title","artist":"$artist","duration":${duration ?: "null"}}"""
+
+    private fun libraryMode(script: String): String =
+        Regex("\\{\"mode\":\"([a-z]+)\"").find(script)?.groupValues?.get(1) ?: error("Missing library mode")
+
+    private fun libraryNonce(script: String): String =
+        Regex("\"nonce\":\"(op[0-9]+)\"").find(script)?.groupValues?.get(1) ?: error("Missing library nonce")
+
+    private fun libraryOffset(script: String): Int =
+        Regex("\"offset\":([0-9]+)")
+            .find(script)
+            ?.groupValues
+            ?.get(1)
+            ?.toInt() ?: error("Missing library offset")
+
+    private fun parseFailure(raw: String): Throwable? = runCatching { parseVkWebSample(raw) }.exceptionOrNull()
+
+    private fun readMode(script: String): String =
+        Regex("""\{"mode":"(reset|step|sample)"\}""").find(script)?.groupValues?.get(1) ?: error("Missing mode")
+
+    private fun withVkZip(
+        entries: Map<String, ByteArray>,
+        block: (File) -> Unit,
+    ) {
+        val file = Files.createTempFile("vk-archive-", ".zip").toFile()
+        try {
+            ZipOutputStream(file.outputStream()).use { zip ->
+                for ((path, bytes) in entries) {
+                    zip.putNextEntry(ZipEntry(path))
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
+            }
+            block(file)
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun withVkHtml(
+        bytes: ByteArray,
+        block: (File) -> Unit,
+    ) {
+        val file = Files.createTempFile("vk-page-", ".html").toFile()
+        try {
+            file.writeBytes(bytes)
+            block(file)
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun vkHtml(
+        charset: String? = null,
+        crumbs: List<String> = emptyList(),
+        tracks: List<Pair<String, String?>> = emptyList(),
+    ): String =
+        buildString {
+            append("<!DOCTYPE html><html><head>")
+            if (charset != null) append("<meta charset=\"$charset\">")
+            append("<title>VK music</title>")
+            append("<script>var decoy = '<div class=\"audio__title\">Script &mdash; Decoy</div>';</script>")
+            append("</head><body>")
+            append("<!-- <div class=\"audio__duration\">9:59</div> -->")
+            if (crumbs.isNotEmpty()) {
+                append("<div id=\"breadcrumbs\">")
+                crumbs.forEachIndexed { index, crumb ->
+                    if (index > 0) append("<span class=\"ui_crumb__sep\">/</span>")
+                    append("<a class=\"ui_crumb\" href=\"#\">$crumb</a>")
+                }
+                append("</div>")
+            }
+            append("<div class=\"audio_list\">")
+            for ((title, duration) in tracks) {
+                append("<div class=\"item\"><div class=\"item__main\"><div class=\"clear_fix audio\">")
+                append("<div class=\"fl_l audio__title\">$title</div>")
+                if (duration != null) append("<span class=\"fl_r audio__duration\">$duration</span>")
+                append("</div></div></div>")
+            }
+            append("</div></body></html>")
+        }
+
     private companion object {
+        val vkCp1251: Charset = Charset.forName("windows-1251")
+
         // Reduced from music.amazon.com/embed, December 2026.
         val AMAZON_EMBED =
             """
