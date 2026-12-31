@@ -57,10 +57,12 @@ import com.metrolist.desktop.spotifyimport.DesktopDeezerImportFlow
 import com.metrolist.desktop.spotifyimport.DesktopSpotifyImportFlow
 import com.metrolist.desktop.spotifyimport.DesktopTidalImportFlow
 import com.metrolist.desktop.state.app.AppState
+import com.metrolist.desktop.state.auth.AuthState
 import com.metrolist.desktop.state.content.LibraryContentState
 import com.metrolist.desktop.state.playback.validatedLocalMediaUrl
 import com.metrolist.desktop.utils.pickDesktopFile
 import com.metrolist.desktop.utils.saveDesktopFile
+import com.metrolist.desktop.vkimport.DesktopVkImportSurface
 import com.metrolist.shared.backup.AutoBackupFrequency
 import com.metrolist.shared.backup.defaultBackupFilename
 import com.metrolist.shared.backup.foreignImportMessage
@@ -138,6 +140,8 @@ import com.metrolist.shared.generated.resources.import_provider_spotify
 import com.metrolist.shared.generated.resources.import_provider_spotify_desc
 import com.metrolist.shared.generated.resources.import_provider_tidal
 import com.metrolist.shared.generated.resources.import_provider_tidal_desc
+import com.metrolist.shared.generated.resources.import_provider_vk
+import com.metrolist.shared.generated.resources.import_provider_vk_desc
 import com.metrolist.shared.generated.resources.import_provider_youtube
 import com.metrolist.shared.generated.resources.import_provider_youtube_desc
 import com.metrolist.shared.generated.resources.import_tracks_found
@@ -358,6 +362,7 @@ fun BackupRestoreSettingsScreen(colorScheme: ColorScheme) {
     var showAmazonAccountFlow by remember { mutableStateOf(false) }
     var showAmazonProviderDialog by remember { mutableStateOf(false) }
     var amazonInputUrl by remember { mutableStateOf("") }
+    var showVkImport by remember { mutableStateOf(false) }
     var inputDialogTitle by remember { mutableStateOf<String?>(null) }
     var inputDialogPrompt by remember { mutableStateOf<String?>(null) }
     var inputDialogHint by remember { mutableStateOf<String?>(null) }
@@ -681,7 +686,19 @@ fun BackupRestoreSettingsScreen(colorScheme: ColorScheme) {
             Material3SettingsGroup(
                 title = stringResource(Res.string.playlist_imports_title),
                 colorScheme = colorScheme,
-                searchKeywords = listOf("playlist", "import", "spotify", "apple music", "youtube", "deezer", "tidal", "amazon", "csv"),
+                searchKeywords =
+                    listOf(
+                        "playlist",
+                        "import",
+                        "spotify",
+                        "vk",
+                        "apple music",
+                        "youtube",
+                        "deezer",
+                        "tidal",
+                        "amazon",
+                        "csv",
+                    ),
                 items =
                     listOf(
                         Material3SettingsItem(
@@ -691,6 +708,11 @@ fun BackupRestoreSettingsScreen(colorScheme: ColorScheme) {
                                 spotifyInputUrl = ""
                                 showSpotifyProviderDialog = true
                             },
+                        ),
+                        Material3SettingsItem(
+                            title = { Text(stringResource(Res.string.import_provider_vk)) },
+                            description = { Text(stringResource(Res.string.import_provider_vk_desc)) },
+                            onClick = { showVkImport = true },
                         ),
                         Material3SettingsItem(
                             title = { Text(stringResource(Res.string.import_provider_apple_music)) },
@@ -942,6 +964,15 @@ fun BackupRestoreSettingsScreen(colorScheme: ColorScheme) {
             database = database,
             onDismissRequest = { showSpotifyAccountFlow = false },
             onStatus = { status = it },
+        )
+    }
+
+    if (showVkImport) {
+        DesktopVkImportSurface(
+            manager = playlistImportManager,
+            signedIn = AuthState.isSignedIn,
+            onDismiss = { showVkImport = false },
+            onImported = { LibraryContentState.fetchLibraryData(force = true) },
         )
     }
 

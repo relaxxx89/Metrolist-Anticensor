@@ -2,7 +2,10 @@
 
 ## Requirements and download
 
-Use Windows 10 or later on x64 or ARM64. Choose the stable installer for your architecture when available, or the portable ZIP, through [the download channels](README.md#get-the-package). The x64 package is a native executable that needs no Java; the ARM64 package includes Java. Login requires Microsoft Edge WebView2 Runtime.
+Use Windows 10 or later on x64. Download the Windows x64 installer `metrolist-installer-windows-x64-<version>-<build>.exe` or the portable ZIP `Metrolist-Anticensor-windows-x64-<version>-<build>.zip` from the [Metrolist Anticensor releases](https://github.com/relaxxx89/Metrolist-Anticensor/releases). The x64 package is a native executable and needs no Java. Login requires Microsoft Edge WebView2 Runtime. The fork publishes no Windows ARM64 or nightly packages.
+
+> [!NOTE]
+> Earlier Anticensor installers could resolve the upstream Metrolist release. If you installed with one of those, run the corrected installer from the fork releases once manually instead of waiting for an in-app update. It replaces the installed app with the exact fork build.
 
 ## Install and verify
 
@@ -13,20 +16,9 @@ Use Windows 10 or later on x64 or ARM64. Choose the stable installer for your ar
 
 Keep the extracted runtime and helper files with the executable. A portable ZIP does not register an installed application or Start Menu entry.
 
-## Scoop
-
-The [Metrolist bucket](https://github.com/MetrolistGroup/scoop-bucket) installs the portable ZIP for x64 or ARM64 and follows stable releases:
-
-```powershell
-scoop bucket add metrolist https://github.com/MetrolistGroup/scoop-bucket
-scoop install metrolist/metrolist
-```
-
-Scoop adds a Start Menu shortcut. Update with `scoop update metrolist` and remove with `scoop uninstall metrolist`. The in-app updater does not install over a Scoop copy.
-
 ## Update and uninstall
 
-Back up first. Registered installations can use the stable installer update in settings. On the nightly update channel, x64 installations update to each nightly the same way; the [nightly prerelease](https://github.com/MetrolistGroup/Metrolist/releases/tag/nightly) ships `Metrolist-Installer-windows-x64.exe`, which also installs the nightly directly. It downloads the installer for the architecture already installed. Portable installations replace their extracted directory after quitting. In portable mode, copy `portable.txt` and the `.metrolist` folder into the new directory before launching it; otherwise the new copy uses the user profile instead. See [desktop updates](../desktop.md#updates-and-restore).
+Back up first. Registered installations can use the stable installer update in settings; the installer and in-app updates resolve only the exact fork release tag `vVERSION-BUILD` and its checksummed `Metrolist-Anticensor-windows-x64-VERSION-BUILD.zip`, and never fall back to upstream Metrolist releases. Portable installations replace their extracted directory after quitting. In portable mode, copy `portable.txt` and the `.metrolist` folder into the new directory before launching it; otherwise the new copy uses the user profile instead. See [desktop updates](../desktop.md#updates-and-restore).
 
 Uninstall a registered copy through Windows Settings, Apps. For portable copies, delete the extracted directory and shortcuts. Profile data and music outside it can remain. Sign out first if removing saved credentials.
 

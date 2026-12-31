@@ -81,7 +81,9 @@ import com.metrolist.android.ui.component.TaskBottomSheet
 import com.metrolist.android.utils.displayName
 import com.metrolist.android.utils.launchSafely
 import com.metrolist.android.utils.startActivitySafely
+import com.metrolist.android.vkimport.AndroidVkImportSurface
 import com.metrolist.shared.amazonmusicimport.AmazonMusicImportManager
+import com.metrolist.shared.auth.AuthManager
 import com.metrolist.shared.backup.AutoBackupFrequency
 import com.metrolist.shared.backup.defaultBackupFilename
 import com.metrolist.shared.backup.foreignImportMessage
@@ -157,6 +159,8 @@ import com.metrolist.shared.generated.resources.import_provider_spotify
 import com.metrolist.shared.generated.resources.import_provider_spotify_desc
 import com.metrolist.shared.generated.resources.import_provider_tidal
 import com.metrolist.shared.generated.resources.import_provider_tidal_desc
+import com.metrolist.shared.generated.resources.import_provider_vk
+import com.metrolist.shared.generated.resources.import_provider_vk_desc
 import com.metrolist.shared.generated.resources.import_provider_youtube
 import com.metrolist.shared.generated.resources.import_provider_youtube_desc
 import com.metrolist.shared.generated.resources.import_review_playlists
@@ -389,6 +393,7 @@ fun BackupRestoreScreen(onNavigateBack: () -> Unit) {
     var showAmazonLogin by remember { mutableStateOf(false) }
     var isAmazonAuthenticating by remember { mutableStateOf(false) }
     var amazonAuthenticationError by remember { mutableStateOf<String?>(null) }
+    var showVkImport by remember { mutableStateOf(false) }
 
     LaunchedEffect(showBackupWarning) {
         if (showBackupWarning) {
@@ -1851,6 +1856,15 @@ fun BackupRestoreScreen(onNavigateBack: () -> Unit) {
         )
     }
 
+    if (showVkImport) {
+        AndroidVkImportSurface(
+            manager = playlistImportManager,
+            signedIn = AuthManager().isLoggedIn,
+            onDismiss = { showVkImport = false },
+            onImported = {},
+        )
+    }
+
     SettingsSubScreen(
         title = stringResource(Res.string.backup_restore_title),
         onNavigateBack = onNavigateBack,
@@ -1992,6 +2006,12 @@ fun BackupRestoreScreen(onNavigateBack: () -> Unit) {
                             spotifyInputUrl.clearText()
                             showSpotifyProviderDialog = true
                         },
+                    ),
+                    SettingsSubScreenItem(
+                        title = stringResource(Res.string.import_provider_vk),
+                        description = stringResource(Res.string.import_provider_vk_desc),
+                        enabled = controlsEnabled,
+                        onClick = { showVkImport = true },
                     ),
                     SettingsSubScreenItem(
                         title = stringResource(Res.string.import_provider_apple_music),

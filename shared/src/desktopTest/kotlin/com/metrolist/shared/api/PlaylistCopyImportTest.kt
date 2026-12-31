@@ -10,8 +10,11 @@ import com.metrolist.shared.playlistimport.ImportException
 import com.metrolist.shared.playlistimport.PlaylistImportFallbackTitles
 import com.metrolist.shared.playlistimport.PlaylistImportManager
 import com.metrolist.shared.playlistimport.PlaylistImportManager.CsvTrack
+import com.metrolist.shared.playlistimport.PlaylistImportManager.TrackResolution
 import com.metrolist.shared.playlistimport.UnifiedPlaylistImporter
 import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.vkimport.VkCollection
+import com.metrolist.shared.vkimport.VkTransfer
 import com.russhwolf.settings.MapSettings
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -263,6 +266,244 @@ class PlaylistCopyImportTest {
                 database.dao().deletePlaylistById(original.id)
                 assertTrue(manager.importVerbose(original.name, songs, destination).isFailure)
                 assertNull(database.dao().findPlaylistEntity(original.id))
+            } finally {
+                Settings.replaceSharedForTest(null)
+                tube.close()
+                client.close()
+                database.close()
+                Files.deleteIfExists(path)
+            }
+        }
+
+    @Test
+    fun vkTransferCoalescesMatchingSearchesAndIsolatesSessions() =
+        runBlocking {
+            val path = Files.createTempFile("vk-search-cache", ".db")
+            Files.deleteIfExists(path)
+            val database = getDatabaseBuilder(path.toFile()).build()
+            val requests = AtomicInteger()
+            val client =
+                HttpClient(
+                    MockEngine {
+                        requests.incrementAndGet()
+                        respond(
+                            """{"contents":{"sectionListRenderer":{"contents":[
+                                {"musicShelfRenderer":{"title":{"runs":[{"text":"Songs"}]},"contents":[
+                                  {"musicResponsiveListItemRenderer":{
+                                    "playlistItemData":{"videoId":"shared-song"},
+                                    "flexColumns":[
+                                      {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Shared Song"}]}}},
+                                      {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[
+                                        {"text":"Artist"},{"text":" • "},{"text":"Album"},{"text":" • "},{"text":"3:20"}
+                                      ]}}}
+                                    ]
+                                  }}
+                                ]}}
+                            ]}}}""",
+                            headers = headersOf(HttpHeaders.ContentType, "application/json"),
+                        )
+                    },
+                ) { install(ContentNegotiation) { json() } }
+            val tube = InnerTube(client, retryDelay = {}).apply { cookie = "SAPISID=test" }
+            Settings.replaceSharedForTest(Settings(MapSettings()))
+            try {
+                val manager = PlaylistImportManager(database, YouTubeRepository(tube))
+                val session = manager.currentTransferSession()
+                val first = CsvTrack("Shared Song", "Artist", null)
+                val restoredTrack = CsvTrack("Restored Song", "Artist", null)
+                val restoredSong = SongItem("restored-song", "Restored Song", null, emptyList(), null)
+                val second = CsvTrack("Shared Song", "Artist", null, durationSeconds = 200)
+                val resolved = mutableListOf<Int>()
+                val progress = mutableListOf<Pair<Int, Int>>()
+                val resolution =
+                    manager.resolveImportTracksForTransfer(
+                        tracks = listOf(first, restoredTrack, second),
+                        expectedSession = session,
+                        restored = mapOf(1 to (TrackResolution.Matched(restoredTrack, restoredSong) to emptyList())),
+                        onResolved = { index, _, _ -> resolved += index },
+                        onProgress = { done, total, _ -> progress += done to total },
+                    )
+                assertEquals(listOf("shared-song", "restored-song", "shared-song"), resolution.matches.map { it.second.id })
+                assertEquals(1, requests.get())
+                assertEquals(setOf(0, 2), resolved.toSet())
+                assertEquals(3 to 3, progress.last())
+                assertTrue(progress.all { it.second == 3 })
+
+                tube.cookie = "SAPISID=other"
+                assertFailsWith<CancellationException> {
+                    manager.resolveImportTracksForTransfer(
+                        tracks = listOf(first),
+                        expectedSession = session,
+                    )
+                }
+                assertEquals(1, requests.get())
+
+                val otherResolution =
+                    manager.resolveImportTracksForTransfer(
+                        tracks = listOf(first),
+                        expectedSession = manager.currentTransferSession(),
+                    )
+                assertEquals(listOf("shared-song"), otherResolution.matches.map { it.second.id })
+                assertEquals(2, requests.get())
+            } finally {
+                Settings.replaceSharedForTest(null)
+                tube.close()
+                client.close()
+                database.close()
+                Files.deleteIfExists(path)
+            }
+        }
+
+    @Test
+    fun vkAnalyzeResolvesUniqueTracksWithoutWritingPlaylists() =
+        runBlocking {
+            val path = Files.createTempFile("vk-transfer", ".db")
+            Files.deleteIfExists(path)
+            val database = getDatabaseBuilder(path.toFile()).build()
+            val ids = listOf("vid-one", "vid-two", "vid-three")
+            val client =
+                HttpClient(
+                    MockEngine { request ->
+                        val body = (request.body as TextContent).text
+                        val id = ids.firstOrNull { it in body } ?: error("Unexpected request: $body")
+                        val response =
+                            if (id == "vid-three") {
+                                "{}"
+                            } else {
+                                """{"queueDatas":[{"content":{"playlistPanelVideoRenderer":{
+                                    "videoId":"$id","title":{"runs":[{"text":"Title $id"}]}
+                                }}}]}"""
+                            }
+                        respond(response, headers = headersOf(HttpHeaders.ContentType, "application/json"))
+                    },
+                ) { install(ContentNegotiation) { json() } }
+            val tube = InnerTube(client, retryDelay = {}).apply { cookie = "SAPISID=test" }
+            Settings.replaceSharedForTest(Settings(MapSettings()))
+            try {
+                val manager = PlaylistImportManager(database, YouTubeRepository(tube))
+                val transfer = VkTransfer(manager)
+                val first = CsvTrack("Title one", "Artist", "vid-one")
+                val second = CsvTrack("Title two", "Artist", "vid-two")
+                val missing = CsvTrack("Title three", "Artist", "vid-three")
+                val collections =
+                    listOf(
+                        VkCollection("a", "A", listOf(first, second)),
+                        VkCollection("b", "B", listOf(first, missing)),
+                    )
+                val progress = mutableListOf<Pair<Int, Int>>()
+                val review = transfer.analyze(collections, "Combined") { done, total -> progress += done to total }
+                assertEquals(2, review.exact)
+                assertEquals(listOf(missing), review.missing)
+                assertTrue(review.ambiguous.isEmpty())
+                assertTrue(review.failed.isEmpty())
+                assertEquals(3 to 3, progress.last())
+                assertNull(database.dao().findPlaylistByName("Combined"))
+                assertNull(database.dao().findPlaylistByName("A"))
+                assertNull(database.dao().findPlaylistByName("B"))
+            } finally {
+                Settings.replaceSharedForTest(null)
+                tube.close()
+                client.close()
+                database.close()
+                Files.deleteIfExists(path)
+            }
+        }
+
+    @Test
+    fun vkSaveRetriesSamePlaylistWithoutDuplicateCreationOrSongs() =
+        runBlocking {
+            val path = Files.createTempFile("vk-save", ".db")
+            Files.deleteIfExists(path)
+            val database = getDatabaseBuilder(path.toFile()).build()
+            val ids = listOf("vid-one", "vid-two")
+            val destinationSongs = mutableListOf<String>()
+            var creates = 0
+            var adds = 0
+            val failBrowse = AtomicBoolean(true)
+            val client =
+                HttpClient(
+                    MockEngine { request ->
+                        val bodyText = (request.body as? TextContent)?.text.orEmpty()
+                        val bodyJson = runCatching { Json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
+                        val actions = bodyJson?.get("actions")?.jsonArray
+                        val browseId = bodyJson?.get("browseId")?.jsonPrimitive?.content
+                        val (content, status) =
+                            when {
+                                request.url.toString().contains("playlist/create") ||
+                                    bodyJson?.get("title")?.jsonPrimitive?.content == "Combined" -> {
+                                    creates++
+                                    """{"playlistId":"VLPLvk"}""" to HttpStatusCode.OK
+                                }
+
+                                actions == null && ids.any { it in bodyText } -> {
+                                    val id = ids.first { it in bodyText }
+                                    """{"queueDatas":[{"content":{"playlistPanelVideoRenderer":{
+                                        "videoId":"$id","title":{"runs":[{"text":"Title $id"}]}
+                                    }}}]}""" to HttpStatusCode.OK
+                                }
+
+                                browseId == "VLPLvk" -> {
+                                    if (failBrowse.get()) {
+                                        "{}" to HttpStatusCode.ServiceUnavailable
+                                    } else {
+                                        playlist(destinationSongs) to HttpStatusCode.OK
+                                    }
+                                }
+
+                                actions != null -> {
+                                    for (element in actions) {
+                                        val action = element.jsonObject
+                                        if (action["action"]?.jsonPrimitive?.content == "ACTION_ADD_VIDEO") {
+                                            adds++
+                                            destinationSongs += requireNotNull(action["addedVideoId"]).jsonPrimitive.content
+                                        }
+                                    }
+                                    """{"status":"STATUS_SUCCEEDED"}""" to HttpStatusCode.OK
+                                }
+
+                                else -> {
+                                    error("Unexpected request ${request.url}: $bodyText")
+                                }
+                            }
+                        respond(content, status, headersOf(HttpHeaders.ContentType, "application/json"))
+                    },
+                ) { install(ContentNegotiation) { json() } }
+            val tube = InnerTube(client, retryDelay = {}).apply { cookie = "SAPISID=test" }
+            Settings.replaceSharedForTest(Settings(MapSettings()))
+            try {
+                val manager = PlaylistImportManager(database, YouTubeRepository(tube))
+                val transfer = VkTransfer(manager)
+                val collections =
+                    listOf(
+                        VkCollection(
+                            "a",
+                            "A",
+                            listOf(
+                                CsvTrack("Title one", "Artist", "vid-one"),
+                                CsvTrack("Title two", "Artist", "vid-two"),
+                            ),
+                        ),
+                    )
+                val review = transfer.analyze(collections, "Combined") { _, _ -> }
+                assertEquals(2, review.exact)
+                assertTrue(runCatching { transfer.save(review, emptyMap()) { _, _ -> } }.isFailure)
+                assertEquals(1, creates)
+                assertEquals(0, adds)
+                assertTrue(destinationSongs.isEmpty())
+                failBrowse.set(false)
+                val result = transfer.save(review, emptyMap()) { _, _ -> }
+                assertEquals(2, result.saved)
+                assertEquals(1, result.playlists)
+                assertEquals(1, creates)
+                assertEquals(2, adds)
+                assertEquals(ids, destinationSongs)
+                val playlist = requireNotNull(database.dao().findPlaylistByName("Combined"))
+                assertEquals(ids, database.dao().playlistSongMaps(playlist.id, 0).map { it.songId })
+                val repeated = transfer.save(review, emptyMap()) { _, _ -> }
+                assertEquals(2, repeated.saved)
+                assertEquals(1, repeated.playlists)
+                assertEquals(1, creates)
+                assertEquals(2, adds)
             } finally {
                 Settings.replaceSharedForTest(null)
                 tube.close()

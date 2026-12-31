@@ -1,2 +1,5 @@
 # Preserve bundled upstream license text verbatim.
 shared/src/commonMain/composeResources/files/licenses/glyphmind/** -whitespace
+
+# Keep the pinned MetrolistManager patch applicable to LF-pinned sources on Windows checkouts.
+.github/patches/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

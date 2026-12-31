@@ -5185,6 +5185,155 @@
     <string name="import_provider_file">File or text</string>
     <!-- Translators: Supporting text beneath the provider file option in the playlist import. -->
     <string name="import_provider_file_desc">Import playlist files (CSV, TSV, M3U, M3U8, JSON)</string>
+    <!-- Translators: Label for provider VK Music in the playlist import. -->
+    <string name="import_provider_vk" translatable="false">VK Music</string>
+    <!-- Translators: Supporting text beneath the provider VK Music option in the playlist import. -->
+    <string name="import_provider_vk_desc">Sign in to VK Music or import a VK archive</string>
+    <!-- Translators: Heading for the secondary VK archive option on the VK import start screen. -->
+    <string name="vk_export_title">Or import a VK archive</string>
+    <!-- Translators: Instructions for requesting a VK data archive. %1$s is the VK data protection URL. -->
+    <string name="vk_export_how">Request an archive at %1$s and select only Music. Download the ZIP or extract its music HTML, then choose it here.</string>
+    <!-- Translators: Fallback title for the main VK music collection when the archive has no collection name. -->
+    <string name="vk_library_name">My music</string>
+    <!-- Translators: URL for the VK data protection page. -->
+    <string name="vk_data_protection_url" translatable="false">https://vk.com/data_protection</string>
+    <!-- Translators: Button that opens the VK data protection page to request an archive. -->
+    <string name="vk_open_data_protection">Open VK data protection</string>
+    <!-- Translators: Explanation of local archive parsing in the VK archive import. -->
+    <string name="vk_export_local_note">Your archive is read on this device and is not uploaded. Only tracks from the archive are searched on YouTube Music.</string>
+    <!-- Translators: Warning shown when no YouTube Music account is signed in. -->
+    <string name="vk_sign_in_required">Sign in to YouTube Music to import from VK.</string>
+    <!-- Translators: Primary button that opens VK sign-in in the VK website import. -->
+    <string name="vk_web_sign_in">Sign in to VK</string>
+    <!-- Translators: Heading explaining the VK website sign-in option. -->
+    <string name="vk_web_open_title">Sign in to VK Music</string>
+    <!-- Translators: Explanation of the VK website sign-in option and its privacy limits. -->
+    <string name="vk_web_open_desc">Sign in on the official vk.com website inside the app. Metrolist never reads your VK password, cookies, or tokens. Only track titles, artists, and durations from your VK library or the list you open are matched on YouTube Music, and only the tracks you confirm after review are added.</string>
+    <!-- Translators: Hint in the VK web view telling the user to sign in and get their tracks or read an open playlist. -->
+    <string name="vk_web_hint">Sign in to VK, then tap Get my tracks. To read a playlist, open it and tap Read open list.</string>
+    <!-- Translators: Hint warning the user to check the loaded track count before continuing. -->
+    <string name="vk_web_check_hint">Check the count before continuing. Open a playlist and tap Read open list to add it.</string>
+    <!-- Translators: Primary button that reads the user's saved VK music library. -->
+    <string name="vk_web_get_tracks">Get my tracks</string>
+    <!-- Translators: Button that opens the user's VK music page inside the web view. -->
+    <string name="vk_web_my_music">My music</string>
+    <!-- Translators: Message shown in the desktop VK web view when the page takes too long to load. -->
+    <string name="vk_web_slow_load">VK Music is taking a while to load. Check your connection and try again.</string>
+    <!-- Translators: Button that reads the tracks shown on the open VK page. -->
+    <string name="vk_web_read_list">Read open list</string>
+    <!-- Translators: Progress message while reading tracks from VK. %1$d is the number of tracks read so far. -->
+    <plurals name="vk_web_reading">
+        <item quantity="one">Reading VK tracks… %1$d track</item>
+        <item quantity="other">Reading VK tracks… %1$d tracks</item>
+    </plurals>
+    <!-- Translators: Error shown when the current VK page cannot be read. -->
+    <string name="vk_web_error">Could not read this VK page. Sign in on vk.com, open your music or a playlist, then tap Read open list again. Or go back to choose a VK archive.</string>
+    <!-- Translators: Error shown when a supported VK music page has no recognizable track rows. -->
+    <string name="vk_web_error_no_rows">No VK Music tracks were recognized on this page. Open My music or a playlist and tap Read open list again.</string>
+    <!-- Translators: Error shown when the open VK page is not a supported music list. -->
+    <string name="vk_web_error_unsupported">This VK page is not a supported music list. Open My music or a playlist and tap Read open list.</string>
+    <!-- Translators: Error shown when the VK page did not respond while reading tracks. -->
+    <string name="vk_web_error_browser">VK Music did not respond. Check your connection and try again.</string>
+    <!-- Translators: Error shown when the VK page returned an unexpected response. -->
+    <string name="vk_web_error_invalid">VK Music returned an unexpected page. Open My music or a playlist and tap Read open list again.</string>
+    <!-- Translators: Error shown when the VK list changed or scrolled while it was being read. -->
+    <string name="vk_web_error_list_changed">VK changed or scrolled the list while it was being read. Keep the page still and try again.</string>
+    <!-- Translators: Error shown when the VK list changed after some tracks were read. %1$d is the number of tracks already read. -->
+    <plurals name="vk_web_error_list_changed_count">
+        <item quantity="one">VK changed or scrolled the list after %1$d track was read. Keep the page still and try again.</item>
+        <item quantity="other">VK changed or scrolled the list after %1$d tracks were read. Keep the page still and try again.</item>
+    </plurals>
+    <!-- Translators: Error shown when the VK list is too long to read in one pass. -->
+    <string name="vk_web_error_too_long">This VK list is too long to read. Open a smaller playlist and try again.</string>
+    <!-- Translators: Error shown when the user's VK library cannot be accessed, for example after the session expires. -->
+    <string name="vk_web_library_error_unavailable">Could not access your VK tracks. Sign in to VK, then tap Get my tracks again.</string>
+    <!-- Translators: Error shown when the user's VK library has no saved tracks. -->
+    <string name="vk_web_library_error_empty">No tracks were found in your VK library. Open a playlist and tap Read open list.</string>
+    <!-- Translators: Error shown when only part of the user's VK library could be read. -->
+    <string name="vk_web_library_error_incomplete">Only part of your VK library could be loaded. Tap Get my tracks to try again.</string>
+    <!-- Translators: Error shown when the user's VK library has too many tracks to import at once. -->
+    <string name="vk_web_library_error_limit">Your VK library has too many tracks to import at once. Open a playlist and tap Read open list instead.</string>
+    <!-- Translators: Error shown when a new VK list belongs to a different account than the loaded lists. -->
+    <string name="vk_web_error_viewer_mismatch">This list belongs to a different VK account than the loaded lists. Discard the loaded lists first to switch accounts.</string>
+    <!-- Translators: Error shown when the VK account for a list cannot be verified so it cannot be combined with loaded lists. -->
+    <string name="vk_web_error_viewer_unverified">Could not verify which VK account this list belongs to. Discard any loaded lists first, then try again.</string>
+    <!-- Translators: Error shown when the loaded VK lists together exceed the track limit. %1$d is the maximum number of tracks. -->
+    <string name="vk_web_too_many">These lists have more than %1$d tracks in total. Discard a loaded list or choose a smaller playlist.</string>
+    <!-- Translators: Action button that continues to review the loaded VK lists. -->
+    <string name="vk_web_continue">Continue</string>
+    <!-- Translators: Content description for the button that discards a loaded VK list. -->
+    <string name="vk_web_discard">Discard list</string>
+    <!-- Translators: Button to select the VK archive file. -->
+    <string name="vk_choose_archive">Choose VK archive</string>
+    <!-- Translators: Progress message while reading the selected VK archive file. -->
+    <string name="vk_reading_archive">Reading archive…</string>
+    <!-- Translators: Error shown when the selected VK archive cannot be read or has no music. -->
+    <string name="vk_error_archive">Could not read this VK archive. Choose a VK archive ZIP or extracted music HTML that includes Music.</string>
+    <!-- Translators: Heading above the transfer options in the VK archive import. -->
+    <string name="vk_choose_mode">How to transfer</string>
+    <!-- Translators: Title of the option that imports all VK archive tracks into one playlist. -->
+    <string name="vk_mode_all_title">All music</string>
+    <!-- Translators: Description of the combined VK import option. Quantity is the track count; %1$d is the track count; %2$s is the combined playlist name. -->
+    <plurals name="vk_mode_all_desc">
+        <item quantity="one">Put %1$d track into one synced playlist titled %2$s.</item>
+        <item quantity="other">Put %1$d tracks into one synced playlist titled %2$s.</item>
+    </plurals>
+    <!-- Translators: Title of the option that imports individual VK playlists. -->
+    <string name="vk_mode_individual_title">Choose playlists</string>
+    <!-- Translators: Description of the individual playlist VK import option. -->
+    <string name="vk_mode_individual_desc">Keep each playlist separate with its own title. Include your music library if you select it.</string>
+    <!-- Translators: Default name of the single combined playlist created by the VK import. -->
+    <string name="vk_combined_playlist_name">From VK</string>
+    <!-- Translators: Button that starts checking the selected VK tracks on YouTube Music. Quantity is the track count; %1$d is the track count. -->
+    <plurals name="vk_check_tracks">
+        <item quantity="one">Check %1$d track</item>
+        <item quantity="other">Check %1$d tracks</item>
+    </plurals>
+    <!-- Translators: Helper text explaining that the VK import caches match progress locally but changes nothing on YouTube Music before confirmation. -->
+    <string name="vk_check_hint">Tracks are checked on YouTube Music. Match progress is cached on this device, but nothing changes on YouTube Music until you confirm the matches.</string>
+    <!-- Translators: Progress message while checking VK tracks on YouTube Music. -->
+    <string name="vk_analyzing">Checking tracks on YouTube Music…</string>
+    <!-- Translators: Approximate remaining time while checking VK tracks on YouTube Music. %1$s is the formatted time remaining. -->
+    <string name="vk_analyze_eta">About %1$s remaining</string>
+    <!-- Translators: Progress detail shown when checking VK tracks has not advanced for a while. %1$s is the formatted wait time. -->
+    <string name="vk_analyze_waiting">Waiting for YouTube… %1$s elapsed</string>
+    <!-- Translators: Elapsed time shown while YouTube Music is limiting searches and the VK check is paused. %1$s is the formatted elapsed time. -->
+    <string name="vk_analyze_paused_for">Paused for %1$s</string>
+    <!-- Translators: Progress detail shown when checked VK tracks were restored from the local cache. Quantity is the restored track count; %1$d is the track count. -->
+    <plurals name="vk_analyze_restored">
+        <item quantity="one">Resumed with %1$d track already checked on this device</item>
+        <item quantity="other">Resumed with %1$d tracks already checked on this device</item>
+    </plurals>
+    <!-- Translators: Button label shown while stopping the VK track check or save. -->
+    <string name="vk_stopping">Stopping…</string>
+    <!-- Translators: Hint shown after the user stops checking VK tracks on YouTube Music. -->
+    <string name="vk_analyze_cancelled">Checking stopped. Your tracks are kept; check again to continue.</string>
+    <!-- Translators: Heading for reviewing VK track matches before saving. -->
+    <string name="vk_review_title">Review before saving</string>
+    <!-- Translators: Count label for unambiguous VK track matches. -->
+    <string name="vk_review_exact">Exact</string>
+    <!-- Translators: Count label for VK tracks with several possible matches. -->
+    <string name="vk_review_ambiguous">Ambiguous</string>
+    <!-- Translators: Count label for VK tracks with no match on YouTube Music. -->
+    <string name="vk_review_missing">Missing</string>
+    <!-- Translators: Count label for VK tracks that could not be checked. -->
+    <string name="vk_review_failed">Failed</string>
+    <!-- Translators: Hint above the ambiguous VK track choices. -->
+    <string name="vk_review_ambiguous_hint">Choose the right song for each track, or skip it.</string>
+    <!-- Translators: Radio option that skips an ambiguous VK track. -->
+    <string name="vk_skip_track">Skip this track</string>
+    <!-- Translators: Button that saves the reviewed tracks to YouTube Music. -->
+    <string name="vk_save_tracks">Save to YouTube Music</string>
+    <!-- Translators: Progress message while saving VK tracks to YouTube Music. -->
+    <string name="vk_saving">Saving to YouTube Music…</string>
+    <!-- Translators: Error shown when checking VK tracks on YouTube Music fails. -->
+    <string name="vk_analyze_failed">Could not check the tracks on YouTube Music. Check your connection and try again.</string>
+    <!-- Translators: Error shown when checking VK tracks stopped partway. %1$d is the checked track count; %2$d is the total track count. -->
+    <string name="vk_analyze_partial">Stopped at %1$d of %2$d. Retry to continue; checked tracks are reused when available.</string>
+    <!-- Translators: Error shown when saving VK tracks to YouTube Music fails. -->
+    <string name="vk_save_failed">Could not finish saving to YouTube Music. Retry to finish; already saved tracks are kept.</string>
+    <!-- Translators: Partial save error shown when the VK import stopped at a progress count. %1$d is the current count; %2$d is the total count. -->
+    <string name="vk_save_partial">Stopped at %1$d of %2$d. Retry to finish; already saved tracks are kept.</string>
     <!-- Translators: Supporting text beneath a streaming provider option in the iOS playlist import. -->
     <!-- Translators: Label for free text input in the playlist import page. -->
     <!-- Translators: Imperative action label for connect spotify account in the playlist import. -->

@@ -13,6 +13,23 @@
 (ниже −45 dBFS, с запасом 20 мс), нормализация пика к −1 dBFS, 5 мс косинусные фейды,
 PCM_16 WAV; `rmsDb` в `SharimueBankManifest.kt` измерен по итоговому WAV.
 
+## Упаковка банка
+
+Исходные WAV больше не лежат в репозитории: они упакованы в один ресурс
+`shared/src/commonMain/composeResources/files/sharimue/bank.bin` в порядке
+`SharimueBankManifest.kt`, а смещения и длины срезов хранит сгенерированный
+`shared/src/commonMain/kotlin/com/metrolist/shared/sharimue/SharimueBankIndex.kt`.
+Для правок или новых сэмплов распакуйте банк, измените WAV и манифест и пересоберите его:
+
+```sh
+python3 scripts/pack_sharimue_bank.py --unpack shared/src/commonMain/composeResources/files/sharimue
+python3 scripts/pack_sharimue_bank.py
+python3 scripts/pack_sharimue_bank.py --verify
+```
+
+После пересборки удалите распакованные WAV из `shared/src/commonMain/composeResources/files/sharimue/`,
+чтобы в ресурсах остался только `bank.bin`.
+
 | Файл | Источник |
 |---|---|
 | `voice_ru_a_mne_pofig.wav` | [а мне пофиг](https://www.myinstants.com/en/instant/a-mne-pofig-97006/) |

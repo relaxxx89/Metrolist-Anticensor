@@ -1,0 +1,297 @@
+diff --git a/src/MetrolistManager.Core/AppVersion.cs b/src/MetrolistManager.Core/AppVersion.cs
+index 18f6e9b..15efb8f 100644
+--- a/src/MetrolistManager.Core/AppVersion.cs
++++ b/src/MetrolistManager.Core/AppVersion.cs
+@@ -3,8 +3,9 @@ using System.Globalization;
+ namespace MetrolistManager.Core;
+ 
+ /// <summary>
+-/// Metrolist versions: MAJOR.MINOR.PATCH with an optional -aN alpha suffix and optional +build metadata. Nightlies
+-/// carry their commit as build metadata, such as 14.1.0+abc1234, which, as in SemVer, does not affect precedence.
++/// Metrolist versions: MAJOR.MINOR.PATCH with an optional -aN alpha suffix, a stable -BUILD fork suffix or
++/// optional +build metadata. Nightlies carry their commit as build metadata, such as 14.1.0+abc1234, which,
++/// as in SemVer, does not affect precedence. Fork builds order by their numeric build suffix.
+ /// </summary>
+ public static class AppVersion
+ {
+@@ -12,6 +13,13 @@ public static class AppVersion
+ 
+     public static bool IsStable(string value) => ParseFor(value).Stable;
+ 
++    /// <summary>Whether the version is a stable fork build, MAJOR.MINOR.PATCH-BUILD with no metadata.</summary>
++    public static bool IsForkBuild(string value)
++    {
++        var parsed = ParseFor(value);
++        return parsed.Stable && parsed.Build is not null && !parsed.HasMetadata;
++    }
++
+     public static int Compare(string left, string right)
+     {
+         var l = ParseFor(left);
+@@ -28,7 +36,11 @@ public static class AppVersion
+         {
+             return l.Stable ? 1 : -1;
+         }
+-        return l.Stable ? 0 : l.Alpha.CompareTo(r.Alpha);
++        if (!l.Stable)
++        {
++            return l.Alpha.CompareTo(r.Alpha);
++        }
++        return (l.Build ?? 0).CompareTo(r.Build ?? 0);
+     }
+ 
+     private static Parsed ParseFor(string value)
+@@ -46,7 +58,8 @@ public static class AppVersion
+     private static Parsed Parse(string value)
+     {
+         var plus = value.IndexOf('+', StringComparison.Ordinal);
+-        if (plus >= 0)
++        var hasMetadata = plus >= 0;
++        if (hasMetadata)
+         {
+             var metadata = value[(plus + 1)..].Split('.');
+             if (metadata.Any(identifier => identifier.Length == 0 || !identifier.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')))
+@@ -57,26 +70,38 @@ public static class AppVersion
+         }
+         var core = value;
+         ulong alpha = 0;
++        ulong? build = null;
+         var stable = true;
+         var dash = value.IndexOf('-', StringComparison.Ordinal);
+         if (dash >= 0)
+         {
+             core = value[..dash];
+             var suffix = value[(dash + 1)..];
+-            if (suffix.Length < 2 || suffix[0] != 'a')
++            if (suffix.Length >= 2 && suffix[0] == 'a')
+             {
+-                throw new FormatException("prerelease must use -aN");
++                var number = suffix[1..];
++                if (number.Length > 1 && number[0] == '0')
++                {
++                    throw new FormatException("prerelease number is not canonical");
++                }
++                if (!ulong.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out alpha))
++                {
++                    throw new FormatException("prerelease number is not a non-negative integer");
++                }
++                stable = false;
+             }
+-            var number = suffix[1..];
+-            if (number.Length > 1 && number[0] == '0')
++            else if (suffix.Length == 0 || suffix[0] == '0' || !suffix.All(char.IsAsciiDigit))
+             {
+-                throw new FormatException("prerelease number is not canonical");
++                throw new FormatException("fork build number must be a positive canonical integer");
+             }
+-            if (!ulong.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out alpha))
++            else
+             {
+-                throw new FormatException("prerelease number is not a non-negative integer");
++                if (!ulong.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out var forkBuild))
++                {
++                    throw new FormatException("fork build number is not a positive integer");
++                }
++                build = forkBuild;
+             }
+-            stable = false;
+         }
+         var parts = core.Split('.');
+         if (parts.Length != 3)
+@@ -96,8 +121,8 @@ public static class AppVersion
+                 throw new FormatException("version component is not a non-negative integer");
+             }
+         }
+-        return new Parsed(components, alpha, stable);
++        return new Parsed(components, alpha, stable, build, hasMetadata);
+     }
+ 
+-    private sealed record Parsed(ulong[] Components, ulong Alpha, bool Stable);
++    private sealed record Parsed(ulong[] Components, ulong Alpha, bool Stable, ulong? Build, bool HasMetadata);
+ }
+diff --git a/src/MetrolistManager.Core/ReleaseTarget.cs b/src/MetrolistManager.Core/ReleaseTarget.cs
+index ae25350..a7c99d1 100644
+--- a/src/MetrolistManager.Core/ReleaseTarget.cs
++++ b/src/MetrolistManager.Core/ReleaseTarget.cs
+@@ -35,27 +35,23 @@ public static class TargetArchitectures
+ }
+ 
+ /// <summary>
+-/// The Metrolist release a manager build installs. The release workflow binds the version at build time. A version with
+-/// build metadata, such as 14.1.0+abc1234, is a nightly, which the "nightly" prerelease publishes under a fixed tag.
++/// The Metrolist Anticensor release a manager build installs. The release workflow binds the exact fork build
++/// version, such as 14.2.1-11, at build time and publishes it under the matching fork tag and asset name.
+ /// </summary>
+ public sealed record ReleaseTarget(string Version, TargetArchitecture Architecture)
+ {
+     public const string DevelopmentVersion = "0.0.0-dev";
+-    public const string RepositoryOwner = "MetrolistGroup";
+-    public const string RepositoryName = "Metrolist";
+-    public const string NightlyTag = "nightly";
++    public const string RepositoryOwner = "relaxxx89";
++    public const string RepositoryName = "Metrolist-Anticensor";
+ 
+     public bool IsNightly => Version.Contains('+', StringComparison.Ordinal);
+ 
+-    public string ReleaseTag => IsNightly ? NightlyTag : "v" + Version;
++    public string ReleaseTag => "v" + Version;
+ 
+-    /// <summary>The portable ZIP for this architecture. Scoop and older managers depend on these names.</summary>
+-    public string DesktopAssetName => Architecture switch
+-    {
+-        TargetArchitecture.X64 => "Metrolist-Desktop-windows.zip",
+-        TargetArchitecture.Arm64 => $"metrolist-desktop-windows-arm64-{Version}.zip",
+-        _ => throw new InvalidOperationException(),
+-    };
++    /// <summary>The portable ZIP published by the Anticensor release workflow for this exact fork build.</summary>
++    public string DesktopAssetName => Architecture == TargetArchitecture.X64
++        ? $"Metrolist-Anticensor-windows-x64-{Version}.zip"
++        : throw new ManagerException("Metrolist Anticensor publishes only a Windows x64 package");
+ 
+     public void Validate()
+     {
+@@ -71,13 +67,13 @@ public sealed record ReleaseTarget(string Version, TargetArchitecture Architectu
+         {
+             throw new ManagerException($"Invalid target version \"{Version}\"", error);
+         }
+-        if (!AppVersion.IsStable(Version))
++        if (!AppVersion.IsForkBuild(Version))
+         {
+-            throw new ManagerException("GitHub releases require a stable target version");
++            throw new ManagerException("Anticensor installers require a stable fork build version MAJOR.MINOR.PATCH-BUILD");
+         }
+-        if (IsNightly && Architecture != TargetArchitecture.X64)
++        if (Architecture != TargetArchitecture.X64)
+         {
+-            throw new ManagerException("Nightlies publish only a Windows x64 package");
++            throw new ManagerException("Metrolist Anticensor publishes only a Windows x64 package");
+         }
+     }
+ }
+diff --git a/tests/MetrolistManager.Tests/AppVersionTests.cs b/tests/MetrolistManager.Tests/AppVersionTests.cs
+index 9fc8e37..030060f 100644
+--- a/tests/MetrolistManager.Tests/AppVersionTests.cs
++++ b/tests/MetrolistManager.Tests/AppVersionTests.cs
+@@ -12,6 +12,11 @@ public sealed class AppVersionTests
+     [InlineData("14.0.0-a5", "14.0.0-a4", 1)]
+     [InlineData("14.0.0-a5", "14.0.0", -1)]
+     [InlineData("14.0.0", "14.0.0-a5", 1)]
++    [InlineData("14.2.1-11", "14.2.1", 1)]
++    [InlineData("14.2.1", "14.2.1-11", -1)]
++    [InlineData("14.2.1-11", "14.2.1-10", 1)]
++    [InlineData("14.2.1-11", "14.2.1-11", 0)]
++    [InlineData("14.2.1-11", "14.2.1-a5", 1)]
+     [InlineData("18446744073709551615.0.0", "14.0.0", 1)]
+     [InlineData("14.1.0+91e22b2", "14.1.0+0abc123", 0)]
+     [InlineData("14.1.0+91e22b2", "14.0.2", 1)]
+@@ -25,6 +30,9 @@ public sealed class AppVersionTests
+     [InlineData("14.0.0-beta1")]
+     [InlineData("14.00.0")]
+     [InlineData("14.0.0-a01")]
++    [InlineData("14.0.0-0")]
++    [InlineData("14.0.0-05")]
++    [InlineData("14.0.0-5x")]
+     [InlineData("18446744073709551616.0.0")]
+     [InlineData("+14.0.0")]
+     [InlineData("14.0.0+")]
+@@ -36,8 +44,10 @@ public sealed class AppVersionTests
+     [Theory]
+     [InlineData("0.0.0-dev", "development build")]
+     [InlineData("14.0", "target version")]
++    [InlineData("14.2.1", "fork build")]
+     [InlineData("14.0.0-a5", "stable")]
+     [InlineData("14.0.0-a5+91e22b2", "stable")]
++    [InlineData("14.2.1-11+91e22b2", "fork build")]
+     public void ReleaseTarget_requires_a_stable_bound_version(string version, string message)
+     {
+         var error = Assert.Throws<ManagerException>(() => new ReleaseTarget(version, TargetArchitecture.X64).Validate());
+@@ -47,10 +57,13 @@ public sealed class AppVersionTests
+     [Fact]
+     public void ReleaseTarget_uses_the_published_asset_names()
+     {
+-        Assert.Equal("Metrolist-Desktop-windows.zip", new ReleaseTarget("14.1.0", TargetArchitecture.X64).DesktopAssetName);
+-        Assert.Equal("metrolist-desktop-windows-arm64-14.1.0.zip", new ReleaseTarget("14.1.0", TargetArchitecture.Arm64).DesktopAssetName);
+-        Assert.Equal("v14.1.0", new ReleaseTarget("14.1.0", TargetArchitecture.Arm64).ReleaseTag);
+-        Assert.Equal("nightly", new ReleaseTarget("14.1.0+91e22b2", TargetArchitecture.X64).ReleaseTag);
+-        Assert.Throws<ManagerException>(() => new ReleaseTarget("14.1.0+91e22b2", TargetArchitecture.Arm64).Validate());
++        var target = new ReleaseTarget("14.2.1-11", TargetArchitecture.X64);
++        target.Validate();
++        Assert.Equal("relaxxx89", ReleaseTarget.RepositoryOwner);
++        Assert.Equal("Metrolist-Anticensor", ReleaseTarget.RepositoryName);
++        Assert.Equal("v14.2.1-11", target.ReleaseTag);
++        Assert.Equal("Metrolist-Anticensor-windows-x64-14.2.1-11.zip", target.DesktopAssetName);
++        Assert.False(target.IsNightly);
++        Assert.Throws<ManagerException>(() => new ReleaseTarget("14.2.1-11", TargetArchitecture.Arm64).Validate());
+     }
+ }
+diff --git a/tests/MetrolistManager.Tests/GitHubReleaseClientTests.cs b/tests/MetrolistManager.Tests/GitHubReleaseClientTests.cs
+index f117cb1..dbf347b 100644
+--- a/tests/MetrolistManager.Tests/GitHubReleaseClientTests.cs
++++ b/tests/MetrolistManager.Tests/GitHubReleaseClientTests.cs
+@@ -12,22 +12,50 @@ public sealed class GitHubReleaseClientTests
+     [Fact]
+     public async Task FindAsset_and_download_verify_the_published_digest()
+     {
++        var version = Environment.GetEnvironmentVariable("METROLIST_MANAGER_E2E_VERSION") is { Length: > 0 } configured
++            ? configured
++            : "14.2.1-11";
++        var target = new ReleaseTarget(version, TargetArchitecture.X64);
++        target.Validate();
+         var content = Encoding.UTF8.GetBytes("verified payload");
+-        using var http = new HttpClient(new StubHandler(request => request.RequestUri!.AbsolutePath switch
++        using var http = new HttpClient(new StubHandler(request =>
+         {
+-            "/repos/MetrolistGroup/Metrolist/releases/tags/v14.0.1" => Json(Release(Digest(content), content.Length, "https://downloads.example.test/app.zip")),
+-            "/app.zip" => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) },
+-            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
++            var path = request.RequestUri!.AbsolutePath;
++            if (path == $"/repos/relaxxx89/Metrolist-Anticensor/releases/tags/v{version}")
++            {
++                return Json(ForkRelease(version, Digest(content), content.Length, $"https://downloads.example.test/{target.DesktopAssetName}"));
++            }
++            if (path == $"/{target.DesktopAssetName}")
++            {
++                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) };
++            }
++            return new HttpResponseMessage(HttpStatusCode.NotFound);
+         }));
+         var client = new GitHubReleaseClient(http, "test", Api);
+-        var asset = await client.FindAssetAsync("MetrolistGroup", "Metrolist", "v14.0.1", "app.zip", false, TestContext.Current.CancellationToken);
++        var asset = await client.FindAssetAsync(ReleaseTarget.RepositoryOwner, ReleaseTarget.RepositoryName, target.ReleaseTag,
++            target.DesktopAssetName, target.IsNightly, TestContext.Current.CancellationToken);
+ 
+         using var temp = new TempDirectory();
+-        var destination = temp.Combine("app.zip");
++        var destination = temp.Combine(asset.Name);
+         await client.DownloadAsync(asset, destination, null, TestContext.Current.CancellationToken);
+         Assert.Equal(content, await File.ReadAllBytesAsync(destination, TestContext.Current.CancellationToken));
+     }
+ 
++    [Fact]
++    public async Task FindAsset_does_not_fall_back_to_the_upstream_portable_asset()
++    {
++        var content = Encoding.UTF8.GetBytes("upstream payload");
++        var release = $$"""{"tag_name":"v14.2.1-11","draft":false,"prerelease":false,"assets":[{"name":"Metrolist-Desktop-windows.zip","state":"uploaded","size":{{content.Length}},"digest":"{{Digest(content)}}","browser_download_url":"https://downloads.example.test/upstream.zip"}]}""";
++        using var http = new HttpClient(new StubHandler(request => request.RequestUri!.AbsolutePath == "/repos/relaxxx89/Metrolist-Anticensor/releases/tags/v14.2.1-11"
++            ? Json(release)
++            : new HttpResponseMessage(HttpStatusCode.NotFound)));
++        var client = new GitHubReleaseClient(http, "test", Api);
++        var error = await Assert.ThrowsAsync<ManagerException>(() => client.FindAssetAsync(
++            ReleaseTarget.RepositoryOwner, ReleaseTarget.RepositoryName, "v14.2.1-11",
++            "Metrolist-Anticensor-windows-x64-14.2.1-11.zip", false, TestContext.Current.CancellationToken));
++        Assert.Contains("does not contain", error.Message, StringComparison.Ordinal);
++    }
++
+     [Theory]
+     [InlineData("null", 10, "https://example.test/app.zip")]
+     [InlineData("\"md5:abc\"", 10, "https://example.test/app.zip")]
+@@ -95,6 +123,9 @@ public sealed class GitHubReleaseClientTests
+ 
+     private static string Digest(byte[] content) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(content));
+ 
++    private static string ForkRelease(string version, string digest, long size, string url) =>
++        $$"""{"tag_name":"v{{version}}","draft":false,"prerelease":false,"assets":[{"name":"Metrolist-Anticensor-windows-x64-{{version}}.zip","state":"uploaded","size":{{size}},"digest":"{{digest}}","browser_download_url":"{{url}}"}]}""";
++
+     private static string Release(string digest, long size, string url) =>
+         $$"""{"tag_name":"v14.0.1","draft":false,"prerelease":false,"assets":[{"name":"other.zip","state":"uploaded","size":1,"digest":null,"browser_download_url":""},{"name":"app.zip","state":"uploaded","size":{{size}},"digest":"{{digest}}","browser_download_url":"{{url}}"}]}""";
+ 
