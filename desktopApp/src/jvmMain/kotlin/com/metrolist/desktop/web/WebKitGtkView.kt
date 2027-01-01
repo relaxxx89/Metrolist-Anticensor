@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.metrolist.desktop.utils.linuxWebViewLocalProxyExceptions
 import com.metrolist.desktop.utils.linuxWebViewProxyUri
+import com.metrolist.desktop.utils.linuxWebViewVkProxyExceptions
 import com.metrolist.shared.network.desktopNetworkProxy
 import com.sun.jna.Callback
 import com.sun.jna.Library
@@ -22,6 +23,8 @@ import io.github.kdroidfilter.webview.wry.WebViewException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.io.IOException
+
+private const val WEBKIT_NETWORK_ERROR_CANCELLED = 302
 
 /**
  * A WebKitGTK view for native Wayland windows, where wry cannot attach to an X11 parent.
@@ -40,6 +43,8 @@ internal class WebKitGtkView(
         private set
     var isLoading by mutableStateOf(false)
         private set
+    var loadFailed by mutableStateOf(false)
+        private set
 
     private val cookieManager: Pointer
     private val proxyConfigured: Boolean
@@ -50,13 +55,20 @@ internal class WebKitGtkView(
         LoadChangedHandler { event, uri ->
             currentUrl = uri ?: currentUrl
             isLoading = event != LOAD_FINISHED
+            if (event == LOAD_STARTED) loadFailed = false
             finishedUrl = if (event == LOAD_FINISHED) uri else null
         }
+    private val loadFailedHandler: LoadFailedHandler
     private val decidePolicy = allowNavigation?.let(::NavigationPolicyHandler)
     private val pending = mutableSetOf<AsyncResultHandler>()
     private val handlerIds = mutableListOf<Long>()
 
     init {
+        loadFailedHandler =
+            LoadFailedHandler(WebKit.lib.webkit_network_error_quark()) {
+                loadFailed = true
+                isLoading = false
+            }
         val manager =
             if (dataDirectory == null) {
                 WebKit.lib.webkit_website_data_manager_new_ephemeral()
@@ -91,6 +103,7 @@ internal class WebKitGtkView(
             WebKit.lib.webkit_user_script_unref(script)
         }
         handlerIds += GObject.lib.g_signal_connect_data(widget, "load-changed", loadChanged, null, null, 0)
+        handlerIds += GObject.lib.g_signal_connect_data(widget, "load-failed", loadFailedHandler, null, null, 0)
         decidePolicy?.let { handlerIds += GObject.lib.g_signal_connect_data(widget, "decide-policy", it, null, null, 0) }
         Gtk.lib.gtk_widget_show(widget)
     }
@@ -109,7 +122,7 @@ internal class WebKitGtkView(
                     reportProxyFailure("Desktop proxy configuration is invalid")
                     return false
                 }
-        val ignoreHosts = StringArray(linuxWebViewLocalProxyExceptions.toTypedArray())
+        val ignoreHosts = StringArray((linuxWebViewLocalProxyExceptions + linuxWebViewVkProxyExceptions).toTypedArray())
         val settings =
             WebKit.lib.webkit_network_proxy_settings_new(proxyUri, ignoreHosts)
                 ?: run {
@@ -135,6 +148,7 @@ internal class WebKitGtkView(
     fun loadUrl(url: String) {
         if (!proxyConfigured) return
         finishedUrl = null
+        loadFailed = false
         isLoading = true
         WebKit.lib.webkit_web_view_load_uri(widget, url)
     }
@@ -214,6 +228,25 @@ internal class WebKitGtkView(
         GObject.lib.g_object_unref(widget)
     }
 
+    private class LoadFailedHandler(
+        private val networkErrorQuark: Int,
+        private val onFailed: () -> Unit,
+    ) : LoadFailedCallback {
+        override fun invoke(
+            webView: Pointer,
+            loadEvent: Int,
+            failingUri: Pointer?,
+            error: Pointer?,
+            userData: Pointer?,
+        ): Boolean {
+            if (error != null && error.getInt(0) == networkErrorQuark && error.getInt(4) == WEBKIT_NETWORK_ERROR_CANCELLED) {
+                return false
+            }
+            onFailed()
+            return false
+        }
+    }
+
     private class LoadChangedHandler(
         private val onChanged: (event: Int, uri: String?) -> Unit,
     ) : LoadChangedCallback {
@@ -269,6 +302,16 @@ internal class WebKitGtkView(
         ): Boolean
     }
 
+    interface LoadFailedCallback : Callback {
+        fun invoke(
+            webView: Pointer,
+            loadEvent: Int,
+            failingUri: Pointer?,
+            error: Pointer?,
+            userData: Pointer?,
+        ): Boolean
+    }
+
     interface AsyncReadyCallback : Callback {
         fun invoke(
             source: Pointer?,
@@ -295,6 +338,8 @@ internal class WebKitGtkView(
             proxyMode: Int,
             proxySettings: Pointer?,
         )
+
+        fun webkit_network_error_quark(): Int
 
         fun webkit_web_context_new_with_website_data_manager(manager: Pointer): Pointer
 
@@ -456,6 +501,7 @@ internal class WebKitGtkView(
     }
 
     companion object {
+        private const val LOAD_STARTED = 0
         private const val LOAD_FINISHED = 3
         private const val NETWORK_PROXY_MODE_CUSTOM = 2
         private const val POLICY_NAVIGATION_ACTION = 0

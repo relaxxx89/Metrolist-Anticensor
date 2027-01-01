@@ -33,6 +33,7 @@ import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.import_provider_vk
 import com.metrolist.shared.generated.resources.loading
 import com.metrolist.shared.generated.resources.try_again
+import com.metrolist.shared.generated.resources.vk_web_error_browser
 import com.metrolist.shared.generated.resources.vk_web_slow_load
 import com.metrolist.shared.utils.OsUtil
 import com.metrolist.shared.vkimport.VkCollection
@@ -47,7 +48,6 @@ import java.net.URI
 
 private const val VK_EVALUATE_TIMEOUT_MS = 10_000L
 private const val VK_SLOW_LOAD_TIMEOUT_MS = 10_000L
-private const val VK_LINUX_SIGN_IN_URL = "https://m.vk.com/"
 private val VK_MUSIC_HOSTS = setOf("vk.com", "www.vk.com", "m.vk.com", "vk.ru", "www.vk.ru", "m.vk.ru")
 
 @Composable
@@ -82,7 +82,7 @@ private fun DesktopVkWebSignInContent(
     onLoaded: (List<VkCollection>) -> Unit,
     onBack: () -> Unit,
 ) {
-    val signInUrl = if (OsUtil.isLinux) VK_LINUX_SIGN_IN_URL else VkWebReader.MUSIC_URL
+    val signInUrl = VkWebReader.SIGN_IN_URL
     val browser =
         rememberDesktopBrowser(
             initialUrl = signInUrl,
@@ -118,7 +118,7 @@ private fun DesktopVkWebSignInContent(
         onBack = onBack,
         evaluate = evaluate,
         openMusic = openMusic,
-        onReloadSignIn = if (OsUtil.isLinux) reloadSignIn else null,
+        onReloadSignIn = reloadSignIn,
         browser = { modifier ->
             Column(modifier) {
                 DesktopVkBrowserLoadStatus(browser = browser, onRetry = retry)
@@ -136,10 +136,11 @@ private fun DesktopVkBrowserLoadStatus(
 ) {
     var slowLoad by remember { mutableStateOf(false) }
     var retryAttempt by remember { mutableIntStateOf(0) }
-    val pending = browser.isLoading || browser.finishedUrl.isNullOrBlank()
-    LaunchedEffect(pending, retryAttempt) {
+    val failed = browser.loadFailed
+    val pending = failed || browser.isLoading || browser.finishedUrl.isNullOrBlank()
+    LaunchedEffect(pending, failed, retryAttempt) {
         slowLoad = false
-        if (pending) {
+        if (pending && !failed) {
             delay(VK_SLOW_LOAD_TIMEOUT_MS)
             slowLoad = true
         }
@@ -149,7 +150,27 @@ private fun DesktopVkBrowserLoadStatus(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (slowLoad) {
+        if (failed) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    stringResource(Res.string.vk_web_error_browser),
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                OutlinedButton(onClick = {
+                    slowLoad = false
+                    retryAttempt++
+                    onRetry()
+                }, shapes = ButtonDefaults.shapes()) {
+                    Text(stringResource(Res.string.try_again))
+                }
+            }
+        } else if (slowLoad) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -191,7 +212,7 @@ private suspend fun evaluateVkScript(
         withContext(Dispatchers.Main) {
             // wry and WebKitGTK can keep reporting the last loaded URL after an SPA route change,
             // so allow the trusted VK host and let the script's own route guard reject other pages.
-            if (browser.isLoading || !isTrustedVkMusicHost(browser.currentUrl ?: browser.finishedUrl)) {
+            if (browser.isLoading || browser.loadFailed || !isTrustedVkMusicHost(browser.currentUrl ?: browser.finishedUrl)) {
                 ""
             } else {
                 browser.evaluateJavaScript(script)

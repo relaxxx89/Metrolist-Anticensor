@@ -51,8 +51,8 @@ internal object VkLibraryReader {
         val title = sanitizeVkLibraryName(libraryName)
         val initial = probeMusicPage(evaluate)
         val account =
-            if (initial?.music == true) {
-                initial.account ?: waitForMusicPage(evaluate)
+            if (initial?.music == true && initial.account != null) {
+                initial.account
             } else {
                 try {
                     openMusic()

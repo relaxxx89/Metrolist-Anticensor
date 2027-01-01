@@ -51,6 +51,16 @@ internal val linuxWebViewLocalProxyExceptions: List<String> =
         "ff00::/8",
     )
 
+/**
+ * VK sign-in and music hosts that connect directly so embedded VK pages do not depend on the built-in
+ * proxy. Bare domains also match their subdomains, including m, id and login hosts.
+ */
+internal val linuxWebViewVkProxyExceptions: List<String> =
+    listOf(
+        "vk.com",
+        "vk.ru",
+    )
+
 /** Whether the built-in proxy is disabled or exposes a usable proxy URI for network WebViews. */
 internal fun isDesktopWebViewProxyUsable(): Boolean {
     val proxy =
@@ -65,7 +75,8 @@ internal fun isDesktopWebViewProxyUsable(): Boolean {
 /**
  * Wry exposes no per-view proxy option, so WebKitGTK's default proxy resolver reads these process variables.
  * Run after settings load and before any WebView starts. libproxy keeps GLib from preferring GNOME's desktop
- * proxy settings; the values never contain credentials, and no_proxy keeps local and LAN hosts direct.
+ * proxy settings; the values never contain credentials, and no_proxy keeps local and LAN hosts direct while
+ * VK sign-in and music hosts bypass the proxy.
  */
 internal fun configureLinuxWebViewProxyEnvironment(
     osName: String = System.getProperty("os.name"),
@@ -85,7 +96,11 @@ internal fun configureLinuxWebViewProxyEnvironment(
     return setEnvironment("GIO_USE_PROXY_RESOLVER", "libproxy", 1) == 0 &&
         setEnvironment("http_proxy", proxyUri, 1) == 0 &&
         setEnvironment("https_proxy", proxyUri, 1) == 0 &&
-        setEnvironment("no_proxy", linuxWebViewLocalProxyExceptions.joinToString(","), 1) == 0
+        setEnvironment(
+            "no_proxy",
+            (linuxWebViewLocalProxyExceptions + linuxWebViewVkProxyExceptions).joinToString(","),
+            1,
+        ) == 0
 }
 
 /** Proxy URI for WebKitGTK and its default GLib resolver; snapshots carry no credentials. */

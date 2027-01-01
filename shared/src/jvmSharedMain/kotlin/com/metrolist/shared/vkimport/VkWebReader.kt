@@ -55,6 +55,7 @@ internal class VkWebReadException(
 ) : IllegalStateException(message)
 
 object VkWebReader {
+    const val SIGN_IN_URL = "https://m.vk.com/"
     const val MUSIC_URL = "https://vk.com/audio"
 
     fun allowNavigation(url: String): Boolean {

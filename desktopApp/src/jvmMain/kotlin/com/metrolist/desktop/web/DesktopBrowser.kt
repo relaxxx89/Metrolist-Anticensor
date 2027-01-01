@@ -38,6 +38,9 @@ internal interface DesktopBrowser {
 
     val isLoading: Boolean
 
+    /** True after the last main-frame load failed, until a new load starts. */
+    val loadFailed: Boolean get() = false
+
     /** Cookies the browser sends to [url], including HttpOnly ones. */
     suspend fun cookies(url: String): List<BrowserCookie>
 
@@ -109,6 +112,8 @@ internal fun rememberDesktopBrowser(
             override val currentUrl get() = state.lastLoadedUrl
             override val isLoading get() = state.loadingState is LoadingState.Loading
 
+            override val loadFailed get() = state.errorsForCurrentRequest.any { it.isFromMainFrame }
+
             override suspend fun cookies(url: String) = state.cookieManager.getCookies(url).map { BrowserCookie(it.name, it.value) }
 
             override suspend fun storedCookies() = readWryStoredCookies(state.cookieManager)
@@ -133,6 +138,8 @@ private class WebKitGtkBrowser(
     override val finishedUrl get() = view.finishedUrl
     override val currentUrl get() = view.currentUrl
     override val isLoading get() = view.isLoading
+
+    override val loadFailed get() = view.loadFailed
 
     override suspend fun cookies(url: String) = view.cookies(url).map { (name, value) -> BrowserCookie(name, value) }
 
