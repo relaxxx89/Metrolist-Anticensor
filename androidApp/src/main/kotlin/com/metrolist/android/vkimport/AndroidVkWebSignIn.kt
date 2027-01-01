@@ -3,13 +3,18 @@
 package com.metrolist.android.vkimport
 
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Insets
 import android.graphics.Rect
 import android.os.Build
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
@@ -19,6 +24,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -68,12 +77,13 @@ import com.metrolist.shared.generated.resources.loading
 import com.metrolist.shared.generated.resources.login_webview_unavailable
 import com.metrolist.shared.generated.resources.try_again
 import com.metrolist.shared.generated.resources.vk_web_blocked_navigation
-import com.metrolist.shared.generated.resources.vk_web_debug_layer_none
-import com.metrolist.shared.generated.resources.vk_web_debug_layer_software
+import com.metrolist.shared.generated.resources.vk_web_debug_native_id
+import com.metrolist.shared.generated.resources.vk_web_debug_native_title
 import com.metrolist.shared.generated.resources.vk_web_debug_open_id
 import com.metrolist.shared.generated.resources.vk_web_debug_status
 import com.metrolist.shared.generated.resources.vk_web_error_browser
 import com.metrolist.shared.generated.resources.vk_web_open_desktop
+import com.metrolist.shared.generated.resources.vk_web_sign_in
 import com.metrolist.shared.generated.resources.vk_web_slow_load
 import com.metrolist.shared.ui.navigation.NavigationBackHandler
 import com.metrolist.shared.utils.BlockScreenshots
@@ -182,7 +192,6 @@ private class VkWebSessionState {
     var blockedReason by mutableStateOf<VkBlockReason?>(null)
     var debugStatus by mutableStateOf(VkDebugStatus())
     var idAuth by mutableStateOf(false)
-    var softwareLayer by mutableStateOf(false)
     var generation by mutableIntStateOf(0)
     var loadAttempt by mutableIntStateOf(0)
     var nativeUserAgent: String? = null
@@ -242,6 +251,8 @@ private class VkWebView(
 private class VkWebViewController(
     val view: WebView,
     private val state: VkWebSessionState,
+    private val countConsoleErrors: Boolean = true,
+    private val onRendererGoneCallback: (() -> Unit)? = null,
 ) {
     var rendererGone: Boolean = false
         private set
@@ -250,14 +261,7 @@ private class VkWebViewController(
     init {
         view.configureVkWebView()
         view.webViewClient = VkWebViewClient(this)
-        view.webChromeClient = VkWebChromeClient(this)
-        if (BuildConfig.DEBUG) {
-            view.setLayerType(
-                if (state.softwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE,
-                null,
-            )
-            view.invalidate()
-        }
+        view.webChromeClient = VkWebChromeClient(this, countConsoleErrors)
     }
 
     fun start() {
@@ -283,15 +287,6 @@ private class VkWebViewController(
             } else {
                 state.nativeUserAgent ?: WebSettings.getDefaultUserAgent(view.context)
             }
-    }
-
-    fun applySoftwareLayer(enabled: Boolean) {
-        if (!BuildConfig.DEBUG || !isActive()) return
-        view.setLayerType(
-            if (enabled) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE,
-            null,
-        )
-        view.invalidate()
     }
 
     fun isActive(): Boolean = !rendererGone && !disposed && state.activeController === this
@@ -444,6 +439,7 @@ private class VkWebViewController(
         state.awaitingNewPage = false
         state.rendererGone = true
         state.activeController = null
+        onRendererGoneCallback?.invoke()
     }
 
     fun dispose() {
@@ -459,9 +455,10 @@ private class VkWebViewController(
 
 private class VkWebChromeClient(
     private val controller: VkWebViewController,
+    private val countConsoleErrors: Boolean,
 ) : WebChromeClient() {
     override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-        if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+        if (countConsoleErrors && consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
             controller.onJsError()
         }
         return super.onConsoleMessage(consoleMessage)
@@ -539,6 +536,172 @@ private class VkWebViewClient(
     }
 }
 
+private class VkNativeIdDialogSlot {
+    var host: VkNativeIdDialogHost? = null
+}
+
+private class VkNativeIdDialogHost(
+    context: Context,
+    private val lifecycle: Lifecycle,
+    private val backLabel: String,
+    private val titleLabel: String,
+    private val mobileSignInLabel: String,
+    private val onClosed: () -> Unit,
+) {
+    private val dialog = Dialog(context)
+    private val state = VkWebSessionState().apply { entry = VkEntry.IdEntry }
+    private var controller: VkWebViewController? = null
+    private var webView: WebView? = null
+    private var layoutListener: View.OnLayoutChangeListener? = null
+    private var lifecycleAdded = false
+    private var started = false
+    private var disposed = false
+
+    private val lifecycleObserver =
+        LifecycleEventObserver { _, event ->
+            if (disposed) return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> webView?.onResume()
+                Lifecycle.Event.ON_PAUSE -> webView?.onPause()
+                Lifecycle.Event.ON_DESTROY -> dispose()
+                else -> Unit
+            }
+        }
+
+    fun show(): Boolean {
+        if (disposed) return false
+        val window = dialog.window
+        if (window == null) {
+            dispose()
+            return false
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if ((window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) == 0) {
+            dispose()
+            return false
+        }
+        val context = dialog.context
+        val density = context.resources.displayMetrics.density
+
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        val root =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+        val toolbar =
+            LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(2), dp(4), dp(2))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+        val backButton =
+            Button(context).apply {
+                text = backLabel
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener { dialog.dismiss() }
+            }
+        val titleView =
+            TextView(context).apply {
+                text = titleLabel
+                gravity = Gravity.CENTER_VERTICAL
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(4), 0, dp(4), 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        val mobileButton =
+            Button(context).apply {
+                text = mobileSignInLabel
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                setOnClickListener {
+                    if (disposed) return@setOnClickListener
+                    state.entry = VkEntry.SignIn
+                    if (started) controller?.loadEntry(VkEntry.SignIn)
+                }
+            }
+        toolbar.addView(backButton)
+        toolbar.addView(titleView)
+        toolbar.addView(mobileButton)
+
+        val view = WebView(context)
+        view.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        webView = view
+        val activeController =
+            VkWebViewController(
+                view = view,
+                state = state,
+                countConsoleErrors = false,
+                onRendererGoneCallback = { dialog.dismiss() },
+            )
+        controller = activeController
+        state.activeController = activeController
+        root.addView(toolbar)
+        root.addView(view)
+        dialog.setContentView(root)
+        dialog.setOnDismissListener { dispose() }
+        lifecycle.addObserver(lifecycleObserver)
+        lifecycleAdded = true
+        val listener =
+            View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (!disposed && !started) {
+                    val activeView = webView
+                    if (activeView != null && activeView.isAttachedToWindow && activeView.width > 0 && activeView.height > 0) {
+                        started = true
+                        layoutListener?.let(activeView::removeOnLayoutChangeListener)
+                        layoutListener = null
+                        controller?.start()
+                    }
+                }
+            }
+        layoutListener = listener
+        view.addOnLayoutChangeListener(listener)
+        return try {
+            dialog.show()
+            if (!dialog.isShowing) {
+                dispose()
+                false
+            } else {
+                true
+            }
+        } catch (_: RuntimeException) {
+            dispose()
+            false
+        }
+    }
+
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        started = false
+        val view = webView
+        webView = null
+        val listener = layoutListener
+        layoutListener = null
+        if (view != null && listener != null) view.removeOnLayoutChangeListener(listener)
+        if (lifecycleAdded) {
+            lifecycle.removeObserver(lifecycleObserver)
+            lifecycleAdded = false
+        }
+        state.activeController = null
+        val activeController = controller
+        controller = null
+        dialog.setOnDismissListener(null)
+        if (view != null) {
+            (view.parent as? ViewGroup)?.removeView(view)
+        }
+        activeController?.dispose()
+        if (dialog.isShowing) dialog.dismiss()
+        onClosed()
+    }
+}
+
 @Composable
 internal fun AndroidVkWebSignIn(
     onLoaded: (List<VkCollection>) -> Unit,
@@ -549,6 +712,8 @@ internal fun AndroidVkWebSignIn(
     val controllers = remember { mutableMapOf<WebView, VkWebViewController>() }
     var webViewUnavailable by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    val nativeDialogSlot = remember { VkNativeIdDialogSlot() }
 
     if (webViewUnavailable) {
         VkWebUnavailableContent(onBack = onBack)
@@ -622,6 +787,13 @@ internal fun AndroidVkWebSignIn(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            nativeDialogSlot.host?.dispose()
+            nativeDialogSlot.host = null
+        }
+    }
+
     LaunchedEffect(state.loading, state.failed, state.rendererGone, state.loadAttempt) {
         state.slowLoad = false
         if (state.loading && !state.failed && !state.rendererGone) {
@@ -640,6 +812,9 @@ internal fun AndroidVkWebSignIn(
             Column(modifier) {
                 if (BuildConfig.DEBUG) {
                     val debug = state.debugStatus
+                    val backLabel = stringResource(Res.string.back)
+                    val nativeTitleLabel = stringResource(Res.string.vk_web_debug_native_title)
+                    val mobileSignInLabel = stringResource(Res.string.vk_web_sign_in)
                     Text(
                         stringResource(
                             Res.string.vk_web_debug_status,
@@ -671,21 +846,25 @@ internal fun AndroidVkWebSignIn(
                     ) {
                         TextButton(
                             onClick = {
-                                val enabled = !state.softwareLayer
-                                state.softwareLayer = enabled
-                                state.activeController?.applySoftwareLayer(enabled)
+                                nativeDialogSlot.host?.dispose()
+                                nativeDialogSlot.host = null
+                                val host =
+                                    VkNativeIdDialogHost(
+                                        context = context,
+                                        lifecycle = lifecycleOwner.lifecycle,
+                                        backLabel = backLabel,
+                                        titleLabel = nativeTitleLabel,
+                                        mobileSignInLabel = mobileSignInLabel,
+                                        onClosed = { nativeDialogSlot.host = null },
+                                    )
+                                nativeDialogSlot.host = host
+                                if (!host.show() && nativeDialogSlot.host === host) {
+                                    nativeDialogSlot.host = null
+                                }
                             },
                             shapes = ButtonDefaults.shapes(),
                         ) {
-                            Text(
-                                stringResource(
-                                    if (state.softwareLayer) {
-                                        Res.string.vk_web_debug_layer_software
-                                    } else {
-                                        Res.string.vk_web_debug_layer_none
-                                    },
-                                ),
-                            )
+                            Text(stringResource(Res.string.vk_web_debug_native_id))
                         }
                         TextButton(
                             onClick = openIdEntry,
