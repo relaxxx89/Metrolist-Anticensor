@@ -28,6 +28,7 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.update.NIGHTLY_TAG
 import com.metrolist.shared.update.ReleaseVersion
 import com.metrolist.shared.update.checkNightly
+import com.metrolist.shared.update.compareForkReleaseVersions
 import com.metrolist.shared.update.followsNightlyUpdates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -50,6 +51,9 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
+private const val MAX_APK_BYTES = 512L * 1024 * 1024
+private val APK_DIGEST_PATTERN = Regex("^sha256:[0-9a-fA-F]{64}$")
+
 @Serializable
 data class GitHubRelease(
     @SerialName("tag_name") val tagName: String,
@@ -68,7 +72,7 @@ data class GitHubRelease(
     /** Nightlies share one tag, so their package digest tells them apart. */
     val updateKey: String get() = if (isNightly) "$NIGHTLY_TAG:${apk?.digest}" else version
     val isPublishedStable: Boolean
-        get() = !draft && !prerelease && isStableReleaseVersion(tagName)
+        get() = !draft && !prerelease && ReleaseVersion.parse(tagName)?.prerelease?.isEmpty() == true
     val apk: GitHubReleaseAsset?
         get() {
             val candidates =
@@ -83,9 +87,19 @@ data class GitHubRelease(
                     listOf("metrolist-android-$version.apk", "metrolist-android-$version-universal.apk")
             return preferredNames.firstNotNullOfOrNull { preferred ->
                 candidates.singleOrNull { it.name.equals(preferred, ignoreCase = true) }
-            } ?: candidates.singleOrNull { it.name.startsWith(FORK_APK_PREFIX, ignoreCase = true) }
-                ?: candidates.singleOrNull { it.name.contains("android", ignoreCase = true) }
+            } ?: candidates.singleOrNull {
+                it.name.startsWith(FORK_APK_PREFIX, ignoreCase = true) && it.name.contains(version, ignoreCase = true)
+            } ?: candidates.singleOrNull {
+                it.name.contains("android", ignoreCase = true) && it.name.contains(version, ignoreCase = true)
+            }
         }
+    val installableApk: GitHubReleaseAsset?
+        get() =
+            apk?.takeIf { asset ->
+                asset.state == "uploaded" &&
+                    asset.size in 1..MAX_APK_BYTES &&
+                    asset.digest?.matches(APK_DIGEST_PATTERN) == true
+            }
 }
 
 @Serializable
@@ -138,7 +152,6 @@ object AppUpdateManager {
     private const val NOTIFICATION_ID = 1400
     private const val INSTALL_RESULT_NOTIFICATION_ID = 1401
     private const val INSTALL_PROMPT_NOTIFICATION_ID = 1402
-    private const val MAX_APK_BYTES = 512L * 1024 * 1024
     private const val MIN_FREE_SPACE_BYTES = 16L * 1024 * 1024
 
     val currentVersion: String = BuildConfig.VERSION_NAME
@@ -322,7 +335,8 @@ object AppUpdateManager {
                     if (!crashRecovery) Settings.shared.lastUpdateCheckTimestamp = now
                     val update =
                         publicReleases.firstOrNull { release ->
-                            (crashRecovery || release.isPublishedStable) &&
+                            release.isPublishedStable &&
+                                release.installableApk != null &&
                                 compareStableVersions(release.version, currentVersion) > 0
                         } ?: allReleases.firstOrNull(GitHubRelease::isNightly)?.takeIf { nightly ->
                             // A crash offers the nightly even on the stable channel, since it may already carry the fix.
@@ -361,7 +375,7 @@ object AppUpdateManager {
         // A nightly rebuilt after the check replaced its asset. The fresh digest still comes from the GitHub API,
         // and the signing-key check still applies to the new package.
         val fresh = withContext(Dispatchers.IO) { runCatching(::fetchNightlyRelease).getOrNull() } ?: return
-        if (fresh.apk?.digest == null || fresh.updateKey == release.updateKey) return
+        if (fresh.installableApk?.digest == null || fresh.updateKey == release.updateKey) return
         if (!crashRecovery) Settings.shared.cachedAvailableUpdateJson = json.encodeToString(fresh)
         downloadOnce(context, fresh, crashRecovery, skipVerification)
     }
@@ -401,7 +415,7 @@ object AppUpdateManager {
             }
             nextAttemptToken()
             cancelInstallResultNotification(context)
-            val asset = release.apk
+            val asset = release.installableApk
             if (asset == null) {
                 mutableState.value = AppUpdateState.Error(UpdateFailure.NO_APK, release)
                 return@withLock
@@ -919,7 +933,7 @@ object AppUpdateManager {
                 if (it.isNightly) {
                     followsNightlyUpdates(Settings.shared.updateChannel, currentVersion) && isNewNightly(it, confirm = true)
                 } else {
-                    it.isPublishedStable && compareStableVersions(it.version, currentVersion) > 0
+                    it.isPublishedStable && it.installableApk != null && compareStableVersions(it.version, currentVersion) > 0
                 }
             }
 
@@ -927,7 +941,8 @@ object AppUpdateManager {
         release: GitHubRelease,
         confirm: Boolean,
     ): Boolean {
-        val result = checkNightly(currentVersion, release.targetCommit, release.apk?.digest, Settings.shared.installedNightlyDigest)
+        val result =
+            checkNightly(currentVersion, release.targetCommit, release.installableApk?.digest, Settings.shared.installedNightlyDigest)
         if (confirm) Settings.shared.installedNightlyDigest = result.installedDigest
         return result.available
     }
@@ -1069,47 +1084,9 @@ private val PREFERRED_APK_NAMES =
         "androidApp-release.apk",
         "nightly-Metrolist-Android-release.apk",
     )
-private val BLOCKED_APK_MARKERS = listOf("debug", "unsigned", "unaligned", "test", "benchmark")
-private val BUILD_SUFFIX_PATTERN = Regex("^(v?[0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)$")
+private val BLOCKED_APK_MARKERS = listOf("debug", "foss", "unsigned", "unaligned", "test", "benchmark")
 
-private data class ParsedReleaseVersion(
-    val version: ReleaseVersion,
-    val build: Int?,
-)
-
-private fun parseReleaseVersion(value: String): ParsedReleaseVersion? {
-    val match = BUILD_SUFFIX_PATTERN.matchEntire(value)
-    val base = match?.groupValues?.get(1) ?: value
-    val build =
-        if (match == null) {
-            null
-        } else {
-            match.groupValues[2].toIntOrNull() ?: return null
-        }
-    return ParsedReleaseVersion(ReleaseVersion.parse(base) ?: return null, build)
-}
-
-private fun isStableReleaseVersion(value: String): Boolean = parseReleaseVersion(value)?.version?.prerelease?.isEmpty() == true
-
-/**
- * Compares versions as update candidates without treating a fork build suffix as a newer release on a plain app
- * version. The build number only breaks ties when both sides carry one.
- */
 internal fun compareStableVersions(
     candidate: String,
     current: String,
-): Int {
-    val candidateVersion = parseReleaseVersion(candidate) ?: return 0
-    val currentVersion = parseReleaseVersion(current) ?: return 0
-    candidateVersion.version
-        .compareTo(currentVersion.version)
-        .takeIf { it != 0 }
-        ?.let { return it }
-    val candidateBuild = candidateVersion.build
-    val currentBuild = currentVersion.build
-    return when {
-        candidateBuild == null -> if (currentBuild == null) 0 else -1
-        currentBuild == null -> 0
-        else -> candidateBuild.compareTo(currentBuild)
-    }
-}
+): Int = compareForkReleaseVersions(candidate, current)

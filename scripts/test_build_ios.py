@@ -47,6 +47,7 @@ def main():
     assert xcode_project.count("baseConfigurationReference = 0418C23F19355BB18E625B53 /* Config.xcconfig */;") == 4
     framework_phase = xcode_project.split('name = "Compile Kotlin Multiplatform Framework";', 1)[1].split("/* End PBXShellScriptBuildPhase section */", 1)[0]
     assert "./gradlew :shared:embedAndSignAppleFrameworkForXcode" in framework_phase
+    assert "ORG_GRADLE_PROJECT_appVersion:+-PappVersion=" in framework_phase
     assert "bash scripts/ios_version.sh" in framework_phase
     assert '"$(DERIVED_FILE_DIR)/MetrolistVersion.h"' in framework_phase
     assert "INFOPLIST_PREPROCESS = YES" in xcconfig
@@ -176,6 +177,25 @@ def main():
         args = args_file.read_text().splitlines()
         assert "MARKETING_VERSION=14.0.0" in args
         assert "CURRENT_PROJECT_VERSION=14.0.0.10" in args
+        (root / "gradle.properties").write_text("appVersion=14.2.1\n")
+        fork_env = dict(env, ORG_GRADLE_PROJECT_appVersion="14.2.1-15", METROLIST_BUILD_NUMBER="15")
+        subprocess.run(["bash", str(root / "scripts/ios_version.sh"), str(header)], env=fork_env, check=True)
+        assert header.read_text() == (
+            "#define METROLIST_VERSION 14.2.1\n#define METROLIST_BUILD_VERSION 14.2.1.15\n"
+        )
+        plist = subprocess.run(
+            ["cpp", "-P", "-traditional-cpp", "-include", str(header),
+             str(repository / "iosApp/Configuration/Info.plist")],
+            env=fork_env, check=True, capture_output=True,
+        )
+        info = plistlib.loads(plist.stdout.strip())
+        assert info["CFBundleShortVersionString"] == "14.2.1"
+        assert info["CFBundleVersion"] == "14.2.1.15"
+        result = subprocess.run(["bash", str(script), "--ipa"], env=fork_env, capture_output=True, text=True)
+        assert result.returncode == 77, (result.stdout, result.stderr)
+        args = args_file.read_text().splitlines()
+        assert "MARKETING_VERSION=14.2.1" in args
+        assert "CURRENT_PROJECT_VERSION=14.2.1.15" in args
         (root / "gradle.properties").write_text("appVersion=15.0.0\n")
         override_env = dict(env, ORG_GRADLE_PROJECT_appVersion="14.0.0+abcdef0")
         subprocess.run(["bash", str(root / "scripts/ios_version.sh"), str(header)], env=override_env, check=True)

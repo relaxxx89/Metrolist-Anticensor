@@ -39,6 +39,7 @@ class GenerateAltStoreSourceTest(unittest.TestCase):
                 app_name="Metrolist Anticensor",
                 developer_name="relaxxx89",
                 description="A Material Design YouTube Music client with uncensored playback.",
+                version_description="- Краткие изменения",
             )
             self.assertEqual("Metrolist Anticensor", result["name"])
             self.assertEqual("com.relaxxx89.metrolist-anticensor.source", result["identifier"])
@@ -59,6 +60,7 @@ class GenerateAltStoreSourceTest(unittest.TestCase):
                     "size": 7,
                     "minOSVersion": "15.0",
                     "buildVersion": "14.2.1.10",
+                    "localizedDescription": "- Краткие изменения",
                 },
                 app["versions"][0],
             )

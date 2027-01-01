@@ -8,13 +8,32 @@ import kotlin.test.assertTrue
 class ReleaseVersionTest {
     @Test
     fun forkBuildNumbersOrderAfterTheBaseReleaseAndByNumber() {
-        val versions = listOf("14.2.1", "v14.2.1-1", "v14.2.1-9", "v14.2.1-10", "v14.2.2", "v14.2.2-1")
+        val versions = listOf("14.2.1", "v14.2.1-1", "v14.2.1-9", "v14.2.1-10", "v14.2.2", "14.2.2-1")
         versions.zipWithNext().forEach { (older, newer) ->
             assertTrue(requireNotNull(ReleaseVersion.parse(newer)) > requireNotNull(ReleaseVersion.parse(older)), "$newer > $older")
         }
         val forkBuild = requireNotNull(ReleaseVersion.parse("v14.2.1-10"))
         assertEquals(emptyList(), forkBuild.prerelease)
         assertEquals(10, forkBuild.build)
+    }
+
+    @Test
+    fun numberedBuildDoesNotReplaceLegacyPlainInstallOnSameBase() {
+        assertEquals(0, compareForkReleaseVersions("14.2.1-10", "14.2.1"))
+        assertTrue(compareForkReleaseVersions("14.2.1", "14.2.1-10") < 0)
+        assertTrue(compareForkReleaseVersions("14.2.1-11", "14.2.1-10") > 0)
+        assertTrue(compareForkReleaseVersions("14.2.2-1", "14.2.1") > 0)
+    }
+
+    @Test
+    fun aurPackageVersionKeepsBaseAndPackageRelease() {
+        val aur = requireNotNull(parseAurPackageVersion("14.2.1+aur.31"))
+        assertEquals("14.2.1", aur.base)
+        assertEquals(31, aur.pkgrel)
+        assertTrue(isAurPackageVersion("14.2.1+aur.31"))
+        assertNull(parseAurPackageVersion("14.2.1-31"))
+        assertNull(parseAurPackageVersion("14.2.1+aur.0"))
+        assertNull(parseAurPackageVersion("not-a-release"))
     }
 
     @Test

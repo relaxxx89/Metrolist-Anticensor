@@ -17,6 +17,8 @@ Use the same signing account and resulting bundle ID for updates. Check the expi
 
 To receive updates in AltStore or SideStore, add the source `https://github.com/MetrolistGroup/Metrolist/releases/latest/download/metrolist-altstore.json`. Each stable release regenerates it. Metrolist also shows a notice once per new stable release and opens its release page; it does not install anything.
 
+Fork IPAs through `14.2.1-15` embed only the base version `14.2.1`, so the in-app notice can point at the already installed release once. Refresh manually to the next build, which embeds the numbered fork version and suppresses notices for that same version.
+
 ## Signing and entitlements
 
 The source bundle ID is `com.metrolist.MetrolistApp`. Tools may rewrite it. The Xcode project defines the app and a WidgetKit extension. Both use the app group `group.com.metrolist.MetrolistApp` to share playback state, playlists, recognition results and artwork. Re-sign both binaries with the same app group. Signing tools may rename the group, as SideStore does by appending the team ID; the app and the widget each read the renamed group from their embedded provisioning profile.

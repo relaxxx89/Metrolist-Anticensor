@@ -85,6 +85,7 @@ import com.metrolist.shared.generated.resources.metro_easter_egg_disabled
 import com.metrolist.shared.generated.resources.metro_easter_egg_enabled
 import com.metrolist.shared.generated.resources.play
 import com.metrolist.shared.generated.resources.stands_with_palestine
+import com.metrolist.shared.generated.resources.updates_aur_version
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.settings.SliderStyle
 import com.metrolist.shared.ui.components.CollapsingTopAppBar
@@ -92,12 +93,21 @@ import com.metrolist.shared.ui.components.images.AsyncImage
 import com.metrolist.shared.ui.icons.MetrolistIcons
 import com.metrolist.shared.ui.utils.toPolygonShape
 import com.metrolist.shared.ui.utils.verticalScrollWithDrag
+import com.metrolist.shared.update.ReleaseVersion
+import com.metrolist.shared.update.parseAurPackageVersion
 import com.metrolist.shared.utils.getAppArchitecture
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.stringResource
 
 /** Appends the fork suffix to unmodified upstream version strings before display. */
-fun displayForkVersion(version: String): String = if (version.contains("Anticensor")) version else "$version-Anticensor"
+@Composable
+fun displayForkVersion(version: String): String {
+    if (version.contains("Anticensor")) return version
+    val aur = parseAurPackageVersion(version)
+    if (aur != null) return stringResource(Res.string.updates_aur_version, aur.base, aur.pkgrel.toString())
+    if (ReleaseVersion.parse(version)?.build?.let { it > 0 } == true) return version
+    return "$version-Anticensor"
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
