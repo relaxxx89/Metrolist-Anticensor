@@ -3,8 +3,12 @@
 package com.metrolist.android.vkimport
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Insets
+import android.os.Build
 import android.view.View
+import android.view.WindowInsets
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -13,15 +17,14 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,10 +44,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -52,6 +54,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.isVisible
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -66,7 +69,6 @@ import com.metrolist.shared.generated.resources.vk_web_blocked_navigation
 import com.metrolist.shared.generated.resources.vk_web_debug_status
 import com.metrolist.shared.generated.resources.vk_web_error_browser
 import com.metrolist.shared.generated.resources.vk_web_open_desktop
-import com.metrolist.shared.generated.resources.vk_web_reset_view
 import com.metrolist.shared.generated.resources.vk_web_slow_load
 import com.metrolist.shared.ui.navigation.NavigationBackHandler
 import com.metrolist.shared.utils.BlockScreenshots
@@ -117,8 +119,8 @@ private enum class VkDebugHost(
     Www("WWW"),
     Mobile("M"),
     Id("ID"),
-    Login("LG"),
-    Oauth("OA"),
+    Login("LOGIN"),
+    Oauth("OAUTH"),
 }
 
 private enum class VkPageEvent(
@@ -155,6 +157,8 @@ private data class VkDebugStatus(
     val viewportHeight: Int = 0,
     val scrollY: Int = 0,
     val contentHeight: Int = 0,
+    val hardwareAccelerated: Boolean = false,
+    val frameVisibility: Int = 0,
 )
 
 private class VkWebSessionState {
@@ -166,7 +170,6 @@ private class VkWebSessionState {
     var blockedReason by mutableStateOf<VkBlockReason?>(null)
     var debugStatus by mutableStateOf(VkDebugStatus())
     var idAuth by mutableStateOf(false)
-    var viewportPulse by mutableStateOf(false)
     var generation by mutableIntStateOf(0)
     var loadAttempt by mutableIntStateOf(0)
     var nativeUserAgent: String? = null
@@ -200,6 +203,29 @@ private fun vkHostCategory(url: String?): VkDebugHost? {
     }
 }
 
+private class VkWebView(
+    context: Context,
+) : WebView(context) {
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return super.onApplyWindowInsets(insets)
+        return super.onApplyWindowInsets(stripHandledInsets(insets))
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun stripHandledInsets(insets: WindowInsets): WindowInsets {
+        // WebView M139+ applies IME and M144+ system bars to its visual viewport itself.
+        // Compose already applies those insets to this view, so zero them here to avoid ghost padding.
+        val handledTypes =
+            WindowInsets.Type.ime() or
+                WindowInsets.Type.systemBars() or
+                WindowInsets.Type.displayCutout()
+        val builder = WindowInsets.Builder(insets)
+        builder.setInsets(handledTypes, Insets.NONE)
+        builder.setVisible(handledTypes, false)
+        return builder.build()
+    }
+}
+
 private class VkWebViewController(
     val view: WebView,
     private val state: VkWebSessionState,
@@ -207,8 +233,6 @@ private class VkWebViewController(
     var rendererGone: Boolean = false
         private set
     private var disposed: Boolean = false
-    private var authScrollResetDone: Boolean = false
-    private var authImeCloseChecked: Boolean = false
 
     init {
         view.configureVkWebView()
@@ -252,43 +276,20 @@ private class VkWebViewController(
     }
 
     fun refreshDebugMetrics() {
+        val visibility =
+            (if (view.isAttachedToWindow) 1 else 0) or
+                (if (view.isShown) 2 else 0) or
+                (if (view.windowVisibility == View.VISIBLE) 4 else 0) or
+                (if (view.isVisible) 8 else 0) or
+                (if (view.hasWindowFocus()) 16 else 0)
         state.debugStatus =
             state.debugStatus.copy(
                 viewportHeight = view.height.coerceAtLeast(0),
                 scrollY = view.scrollY.coerceAtLeast(0),
                 contentHeight = view.contentHeight.coerceAtLeast(0),
+                hardwareAccelerated = view.isHardwareAccelerated,
+                frameVisibility = visibility,
             )
-    }
-
-    private fun maybeResetAuthScroll() {
-        if (!isActive() || !state.idAuth || authScrollResetDone) return
-        if (view.scrollY != 0) {
-            view.scrollTo(0, 0)
-            authScrollResetDone = true
-        }
-        refreshDebugMetrics()
-    }
-
-    fun recheckAuthScrollAfterImeClose() {
-        if (!isActive() || !state.idAuth || authImeCloseChecked) return
-        authImeCloseChecked = true
-        view.requestLayout()
-        maybeResetAuthScroll()
-    }
-
-    fun resetAuthViewport() {
-        if (!isActive()) return
-        authScrollResetDone = true
-        view.scrollTo(0, 0)
-        view.requestLayout()
-        view.invalidate()
-        refreshDebugMetrics()
-        view.post {
-            if (!isActive()) return@post
-            view.scrollTo(0, 0)
-            view.requestLayout()
-            refreshDebugMetrics()
-        }
     }
 
     fun onPageStarted(url: String?) {
@@ -308,12 +309,7 @@ private class VkWebViewController(
         state.failed = false
         state.blockedReason = null
         val category = vkHostCategory(url)
-        val wasIdAuth = state.idAuth
         state.idAuth = category == VkDebugHost.Id
-        if (state.idAuth && !wasIdAuth) {
-            authScrollResetDone = false
-            authImeCloseChecked = false
-        }
         state.debugStatus =
             state.debugStatus.copy(
                 host = category ?: state.debugStatus.host,
@@ -332,12 +328,6 @@ private class VkWebViewController(
                 event = VkPageEvent.Committed,
             )
         refreshDebugMetrics()
-        if (state.idAuth) {
-            view.post {
-                if (!isActive()) return@post
-                maybeResetAuthScroll()
-            }
-        }
     }
 
     fun onPageFinished(url: String?) {
@@ -352,12 +342,6 @@ private class VkWebViewController(
         state.loading = false
         state.slowLoad = false
         refreshDebugMetrics()
-        if (state.idAuth) {
-            view.post {
-                if (!isActive()) return@post
-                maybeResetAuthScroll()
-            }
-        }
     }
 
     fun onBlockedNavigation(url: String?) {
@@ -475,10 +459,7 @@ internal fun AndroidVkWebSignIn(
     val state = remember { VkWebSessionState() }
     val controllers = remember { mutableMapOf<WebView, VkWebViewController>() }
     var webViewUnavailable by remember { mutableStateOf(false) }
-    var imeWasVisible by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val density = LocalDensity.current
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
 
     if (webViewUnavailable) {
         VkWebUnavailableContent(onBack = onBack)
@@ -559,32 +540,12 @@ internal fun AndroidVkWebSignIn(
         }
     }
 
-    LaunchedEffect(imeVisible, state.idAuth) {
-        withFrameNanos { }
-        val controller = state.activeController
-        controller?.refreshDebugMetrics()
-        if (!imeVisible && state.idAuth && imeWasVisible) {
-            controller?.recheckAuthScrollAfterImeClose()
-        }
-        imeWasVisible = imeVisible
-    }
-
-    LaunchedEffect(state.viewportPulse) {
-        if (state.viewportPulse) {
-            withFrameNanos { }
-            state.viewportPulse = false
-            withFrameNanos { }
-            state.activeController?.resetAuthViewport()
-        }
-    }
-
     VkWebPane(
         onLoaded = onLoaded,
         onBack = onBack,
         evaluate = evaluate,
         openMusic = openMusic,
         onReloadSignIn = reloadSignIn,
-        hideBottomControls = state.idAuth,
         browser = { modifier ->
             Column(modifier) {
                 if (BuildConfig.DEBUG) {
@@ -596,6 +557,8 @@ internal fun AndroidVkWebSignIn(
                             debug.scrollY,
                             debug.contentHeight,
                             if (state.idAuth) 1 else 0,
+                            if (debug.hardwareAccelerated) 1 else 0,
+                            debug.frameVisibility,
                             debug.host?.code ?: VK_DEBUG_NONE,
                             debug.event?.code ?: VK_DEBUG_NONE,
                             debug.blocked?.code ?: VK_DEBUG_NONE,
@@ -604,7 +567,7 @@ internal fun AndroidVkWebSignIn(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -619,17 +582,11 @@ internal fun AndroidVkWebSignIn(
                             modifier = Modifier.weight(1f).padding(start = 4.dp),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     } else {
                         Spacer(Modifier.weight(1f))
-                    }
-                    if (state.idAuth) {
-                        TextButton(
-                            onClick = { state.viewportPulse = true },
-                            shapes = ButtonDefaults.shapes(),
-                        ) {
-                            Text(stringResource(Res.string.vk_web_reset_view))
-                        }
                     }
                     TextButton(
                         onClick = openDesktopVk,
@@ -638,20 +595,18 @@ internal fun AndroidVkWebSignIn(
                         Text(stringResource(Res.string.vk_web_open_desktop))
                     }
                 }
-                if (!state.failed && !state.rendererGone) {
-                    VkAndroidLoadStatus(
-                        loading = state.loading && !state.idAuth,
-                        slowLoad = state.slowLoad,
-                        onRetry = retry,
-                    )
-                }
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     if (!state.rendererGone) {
                         key(state.generation) {
                             AndroidView(
-                                modifier = Modifier.fillMaxSize().padding(bottom = if (state.viewportPulse) 1.dp else 0.dp),
+                                modifier =
+                                    Modifier
+                                        .fillMaxSize()
+                                        .onGloballyPositioned {
+                                            if (BuildConfig.DEBUG) state.activeController?.refreshDebugMetrics()
+                                        },
                                 factory = { viewContext ->
-                                    val view = runCatching { WebView(viewContext) }.getOrNull()
+                                    val view = runCatching { VkWebView(viewContext) }.getOrNull()
                                     if (view == null) {
                                         webViewUnavailable = true
                                         View(viewContext)
@@ -680,6 +635,14 @@ internal fun AndroidVkWebSignIn(
                                 },
                             )
                         }
+                    }
+                    if (!state.failed && !state.rendererGone) {
+                        VkAndroidLoadStatus(
+                            loading = state.loading,
+                            slowLoad = state.slowLoad,
+                            onRetry = retry,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
                     }
                     if (state.failed) {
                         VkWebLoadError(onRetry = retry)
@@ -725,38 +688,41 @@ private fun VkAndroidLoadStatus(
     loading: Boolean,
     slowLoad: Boolean,
     onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     if (!loading && !slowLoad) return
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (slowLoad) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+    Surface(modifier = modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (slowLoad) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        stringResource(Res.string.vk_web_slow_load),
+                        modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(onClick = onRetry, shapes = ButtonDefaults.shapes()) {
+                        Text(stringResource(Res.string.try_again))
+                    }
+                }
+                if (loading) {
+                    LinearWavyProgressIndicator(Modifier.fillMaxWidth())
+                }
+            } else {
+                LinearWavyProgressIndicator(Modifier.fillMaxWidth())
                 Text(
-                    stringResource(Res.string.vk_web_slow_load),
-                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    stringResource(Res.string.loading),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedButton(onClick = onRetry, shapes = ButtonDefaults.shapes()) {
-                    Text(stringResource(Res.string.try_again))
-                }
             }
-            if (loading) {
-                LinearWavyProgressIndicator(Modifier.fillMaxWidth())
-            }
-        } else {
-            LinearWavyProgressIndicator(Modifier.fillMaxWidth())
-            Text(
-                stringResource(Res.string.loading),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

@@ -123,7 +123,6 @@ fun VkWebPane(
     evaluate: suspend (String) -> String,
     openMusic: () -> Unit,
     onReloadSignIn: (() -> Unit)? = null,
-    hideBottomControls: Boolean = false,
     browser: @Composable (Modifier) -> Unit,
 ) {
     val libraryName = stringResource(Res.string.vk_library_name)
@@ -305,7 +304,6 @@ fun VkWebPane(
             }
             HorizontalDivider()
             browser(Modifier.fillMaxWidth().weight(1f))
-            if (hideBottomControls) return@Column
             HorizontalDivider()
             Column(
                 modifier =
