@@ -82,4 +82,51 @@ class SoundCloudStreamResolverTest {
         assertEquals(fetchedAtMs + 4L * 60L * 1000L, expiry.toEpochMilliseconds())
         assertEquals(expiry, SoundCloudStreamResolver.cacheExpiresAt(fetchedAtMs))
     }
+
+    @Test
+    fun policyRejectsSnipBlockAndSnippedPreviews() {
+        assertTrue(SoundCloudStreamPolicy.isRejectedTrackPolicy("SNIP"))
+        assertTrue(SoundCloudStreamPolicy.isRejectedTrackPolicy(" block "))
+        assertFalse(SoundCloudStreamPolicy.isRejectedTrackPolicy("ALLOW"))
+        assertFalse(SoundCloudStreamPolicy.isRejectedTrackPolicy(null))
+
+        val url = "https://cf-media.sndcdn.com/track.audio?token=1"
+        assertTrue(SoundCloudStreamPolicy.isPlayableTranscoding(url, "progressive", snipped = false))
+        assertTrue(SoundCloudStreamPolicy.isPlayableTranscoding(url, "HLS", snipped = false))
+        assertFalse(SoundCloudStreamPolicy.isPlayableTranscoding(url, "progressive", snipped = true))
+        assertFalse(SoundCloudStreamPolicy.isPlayableTranscoding(url, "encrypted", snipped = false))
+        assertFalse(SoundCloudStreamPolicy.isPlayableTranscoding("", "progressive", snipped = false))
+    }
+
+    @Test
+    fun hlsProtocolIsDetectedEvenWithMpegMimeAndNoUrlSuffix() {
+        assertTrue(
+            SoundCloudStreamPolicy.isHlsStream(
+                protocol = "hls",
+                mimeType = "audio/mpeg",
+                streamUrl = "https://playback.media-streaming.soundcloud.cloud/stream?token=1",
+            ),
+        )
+        assertTrue(
+            SoundCloudStreamPolicy.isHlsStream(
+                protocol = "progressive",
+                mimeType = "application/vnd.apple.mpegurl",
+                streamUrl = "https://cf-media.sndcdn.com/stream",
+            ),
+        )
+        assertTrue(
+            SoundCloudStreamPolicy.isHlsStream(
+                protocol = "progressive",
+                mimeType = "audio/mpeg",
+                streamUrl = "https://cf-hls-media.sndcdn.com/playlist.m3u8?token=1",
+            ),
+        )
+        assertFalse(
+            SoundCloudStreamPolicy.isHlsStream(
+                protocol = "progressive",
+                mimeType = "audio/mpeg",
+                streamUrl = "https://cf-media.sndcdn.com/track.audio?token=1",
+            ),
+        )
+    }
 }

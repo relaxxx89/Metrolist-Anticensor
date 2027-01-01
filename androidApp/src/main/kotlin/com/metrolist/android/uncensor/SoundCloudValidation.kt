@@ -5,6 +5,10 @@
 
 package com.metrolist.android.uncensor
 
+import com.metrolist.shared.uncensor.SoundCloudStreamPolicy
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+
 internal enum class SoundCloudAudioContainer(
     val extension: String,
 ) {
@@ -13,19 +17,38 @@ internal enum class SoundCloudAudioContainer(
 }
 
 internal object SoundCloudValidation {
-    const val MAX_HLS_SEGMENTS = 2_000
-    const val RESOLVE_TTL_MS = 4 * 60 * 1_000L
+    const val MAX_HLS_SEGMENTS = SoundCloudStreamPolicy.MAX_HLS_SEGMENTS
+    const val RESOLVE_TTL_MS = SoundCloudStreamPolicy.RESOLVE_TTL_MS
 
     fun isResolveCacheFresh(
         fetchedAtMs: Long,
         nowMs: Long,
         ttlMs: Long = RESOLVE_TTL_MS,
-    ): Boolean = fetchedAtMs > 0L && nowMs < resolveExpiryEpochMs(fetchedAtMs, ttlMs)
+    ): Boolean = SoundCloudStreamPolicy.isResolveCacheFresh(fetchedAtMs, nowMs, ttlMs)
 
     fun resolveExpiryEpochMs(
         fetchedAtMs: Long,
         ttlMs: Long = RESOLVE_TTL_MS,
-    ): Long = fetchedAtMs + ttlMs
+    ): Long = SoundCloudStreamPolicy.resolveExpiryEpochMs(fetchedAtMs, ttlMs)
+
+    /** Inputs on Android minSdk 24 lack InputStream.readNBytes, so read at most [maxBytes] bytes. */
+    fun readBounded(
+        input: InputStream,
+        maxBytes: Int,
+    ): ByteArray {
+        require(maxBytes >= 0) { "maxBytes cannot be negative" }
+        val output = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+        val buffer = ByteArray(8 * 1024)
+        var remaining = maxBytes
+        while (remaining > 0) {
+            val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read < 0) break
+            if (read == 0) continue
+            output.write(buffer, 0, read)
+            remaining -= read
+        }
+        return output.toByteArray()
+    }
 
     fun isHtmlContentType(value: String?): Boolean {
         val type =
