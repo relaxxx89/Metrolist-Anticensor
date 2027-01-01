@@ -303,12 +303,23 @@ class PlaylistImportManager(
         provider: ImportSourceType?,
         sourceYouTubePlaylistId: String? = null,
         coverUrl: String? = null,
+        stopOnFirstRemoteAddFailure: Boolean = false,
         onProgress: (imported: Int, total: Int, currentSong: SongItem?) -> Unit = { _, _, _ -> },
     ): Result<ImportResult> {
         repository.checkPlaylistSession(resolution.session)
         val matches = resolution.matches
         val songs = matches.map { it.second }
-        val result = importVerbose(name, songs, destination, sourceYouTubePlaylistId, coverUrl, resolution.session, onProgress)
+        val result =
+            importVerbose(
+                name,
+                songs,
+                destination,
+                sourceYouTubePlaylistId,
+                coverUrl,
+                resolution.session,
+                stopOnFirstRemoteAddFailure,
+                onProgress,
+            )
         val playlist = result.getOrNull()?.playlist ?: (result.exceptionOrNull() as? IncompleteImportException)?.playlist
         if (provider != null && playlist != null) {
             val importedIds = database.dao().playlistSongMaps(playlist.id, 0).mapTo(mutableSetOf()) { it.songId }
@@ -452,6 +463,7 @@ class PlaylistImportManager(
         sourceYouTubePlaylistId: String? = null,
         coverUrl: String? = null,
         session: PlaybackTrackingSession = repository.playbackTrackingSession(),
+        stopOnFirstRemoteAddFailure: Boolean = false,
         onProgress: (imported: Int, total: Int, currentSong: SongItem?) -> Unit = { _, _, _ -> },
     ): Result<ImportResult> {
         val importSongs = if (destination == Destination.Favorites) songs.distinctBy { it.id } else songs
@@ -639,7 +651,7 @@ class PlaylistImportManager(
                 }
                 var failedSongCount = 0
                 var firstFailure: Throwable? = null
-                importSongs.forEach { song ->
+                for ((index, song) in importSongs.withIndex()) {
                     val occurrence = nextOccurrence(song)
                     val addedRemotely = remoteCounts.getOrElse(song.id) { 0 } < occurrence
                     if (addedRemotely) {
@@ -648,7 +660,12 @@ class PlaylistImportManager(
                             failedSongCount++
                             if (firstFailure == null) firstFailure = addResult.exceptionOrNull()
                             onProgress(importedSongCount, importSongs.size, song)
-                            return@forEach
+                            if (stopOnFirstRemoteAddFailure) {
+                                // Fail fast leaves the rest of the playlist unimported, so count the remaining suffix.
+                                failedSongCount = importSongs.size - index
+                                break
+                            }
+                            continue
                         }
                         remoteCounts[song.id] = occurrence
                     }
