@@ -5229,7 +5229,13 @@
     <string name="vk_web_get_tracks">Get my tracks</string>
     <!-- Translators: Button that opens the user's VK music page inside the web view. -->
     <string name="vk_web_my_music">My music</string>
-    <!-- Translators: Message shown in the desktop VK web view when the page takes too long to load. -->
+    <!-- Translators: Button that opens the desktop VK landing page in the Android VK sign-in view. -->
+    <string name="vk_web_open_desktop">Open desktop VK</string>
+    <!-- Translators: Notice shown in the Android VK sign-in view when a link is blocked. -->
+    <string name="vk_web_blocked_navigation">This link was blocked. Continue on this page or open the desktop VK page.</string>
+    <!-- Translators: Debug-only Android VK sign-in diagnostic line. %1$s to %4$s are short fixed status codes. -->
+    <string name="vk_web_debug_status">VK QA H=%1$s P=%2$s B=%3$s F=%4$s</string>
+    <!-- Translators: Message shown in the VK web view when the page takes too long to load. -->
     <string name="vk_web_slow_load">VK Music is taking a while to load. Check your connection and try again.</string>
     <!-- Translators: Button that reads the tracks shown on the open VK page. -->
     <string name="vk_web_read_list">Read open list</string>

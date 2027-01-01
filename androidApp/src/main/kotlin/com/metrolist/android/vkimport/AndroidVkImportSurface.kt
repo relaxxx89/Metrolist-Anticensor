@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.SheetValue
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -20,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.metrolist.android.playlistimport.AndroidPlaylistImportTransfer
 import com.metrolist.android.ui.component.AdaptiveModalBottomSheet
 import com.metrolist.android.utils.displayName
@@ -158,6 +160,8 @@ internal fun AndroidVkImportSurface(
         ModalBottomSheet(
             onDismissRequest = { if (!busy) onDismiss() },
             sheetState = sheetState,
+            // The sheet is a separate dialog window, so keep VK sign-in out of screen recordings there too.
+            properties = ModalBottomSheetProperties(securePolicy = SecureFlagPolicy.SecureOn),
             dragHandle = null,
             gesturesEnabled = false,
         ) {
