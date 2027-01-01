@@ -122,6 +122,7 @@ import com.metrolist.shared.generated.resources.audit2_offline_paused
 import com.metrolist.shared.generated.resources.audit2_offline_skipped
 import com.metrolist.shared.generated.resources.playback_unable_to_play_queued_track
 import com.metrolist.shared.generated.resources.search_no_results
+import com.metrolist.shared.generated.resources.uncensor_notice_fallback_original
 import com.metrolist.shared.model.RadioQueueChip
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.model.canSwitchToAudioTrack
@@ -556,6 +557,7 @@ class MusicService :
     private val castDisconnectSuppression = CastDisconnectSuppression()
     private var streamRecoveryVideoId: String? = null
     private var streamRecoveryBudget: PlaybackRecoveryBudget? = null
+    private var replacementRecoveryRefreshVideoId: String? = null
     private var consecutiveFailureSkips = 0
     private val healthyQueueRequestIds = linkedSetOf<Long>()
 
@@ -733,6 +735,7 @@ class MusicService :
                 onSessionReset = {
                     streamRecoveryVideoId = null
                     streamRecoveryBudget = null
+                    replacementRecoveryRefreshVideoId = null
                 },
                 onVideoSelected = { song -> videoMode.selectVideoForQueue(song) },
                 castState = { castManager.state.value },
@@ -2008,6 +2011,7 @@ class MusicService :
                 ) {
                     consecutiveFailureSkips = 0
                     healthyQueueRequestIds += requestId
+                    replacementRecoveryRefreshVideoId = null
                     while (healthyQueueRequestIds.size > MAX_HEALTHY_REQUEST_HISTORY) {
                         healthyQueueRequestIds.remove(healthyQueueRequestIds.first())
                     }
@@ -2090,6 +2094,59 @@ class MusicService :
         )
         return true
     }
+
+    private fun replacementRefreshAllowedFor(videoId: String): Boolean = replacementRecoveryRefreshVideoId != videoId
+
+    private fun markReplacementRefreshAttempted(videoId: String) {
+        replacementRecoveryRefreshVideoId = videoId
+    }
+
+    private fun shouldAnnounceUncensorFallback(song: SongItem): Boolean {
+        val rules = AndroidLocalUncensor.rules()
+        val hasRule = rules.containsKey(song.id)
+        return shouldNotifyUncensorOriginalFallback(
+            replacementEnabled = Settings.shared.localUncensorEnabled,
+            excludedForSession = AndroidLocalUncensor.isExcludedForSession(song.id),
+            explicitlyExcludedByRule = hasRule && rules[song.id] == null,
+        )
+    }
+
+    private suspend fun announceUncensorOriginalFallback() {
+        PlaybackSnackbarEvents.emit(getString(Res.string.uncensor_notice_fallback_original))
+    }
+
+    private suspend fun resolveAndroidUncensorReplacement(
+        song: SongItem,
+        failedResource: PlaybackResource,
+    ): PlaybackResource? =
+        withContext(Dispatchers.IO) {
+            val connected = PlaybackNetworkStateStore.current.connected
+            if (!Settings.shared.localUncensorEnabled || AndroidLocalUncensor.isExcludedForSession(song.id)) return@withContext null
+            val rulesBefore = AndroidLocalUncensor.rules()
+            val rulePresentBefore = rulesBefore.containsKey(song.id)
+            val ruleBefore = rulesBefore[song.id]
+            if (rulePresentBefore && ruleBefore == null) return@withContext null
+            val folderBefore = Settings.shared.localUncensorFolder
+            val selected = AndroidLocalUncensor.resource(this@MusicService, song, allowStream = connected) ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            if (selected.profileId != SoundCloudUncensor.PROFILE_ID) return@withContext selected
+            val refreshed = SoundCloudUncensor.refreshStreamResource(song, failedResource.url) ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            val latestRules = AndroidLocalUncensor.rules()
+            val latestRulePresent = latestRules.containsKey(song.id)
+            val latestRule = latestRules[song.id]
+            if (!Settings.shared.localUncensorEnabled ||
+                AndroidLocalUncensor.isExcludedForSession(song.id) ||
+                !Settings.shared.localUncensorAutoStream ||
+                Settings.shared.localUncensorFolder != folderBefore ||
+                latestRulePresent != rulePresentBefore ||
+                latestRule != ruleBefore ||
+                !AndroidLocalUncensor.listed(song)
+            ) {
+                return@withContext null
+            }
+            refreshed
+        }
 
     private suspend fun handleStreamFailure(
         failure: PlaybackFailure,
@@ -2199,6 +2256,7 @@ class MusicService :
             (streamRecoveryBudget ?: PlaybackRecoveryBudget.starting(SystemClock.elapsedRealtime()))
                 .forPlaybackFailure(failure.playbackPositionMs, SystemClock.elapsedRealtime(), failureCategory)
         var retryNetworkResource = true
+        var pendingUncensorFallbackNotice = false
         PlaybackEventLog.warn(
             kind = PlaybackEventKind.RECOVERY,
             message = "Android playback recovery started.",
@@ -2280,7 +2338,13 @@ class MusicService :
                     positionMs = failure.playbackPositionMs,
                     excludedProfiles = excludedProfiles,
                     category = failureCategory,
+                    replacementRefresh = {
+                        markReplacementRefreshAttempted(videoId)
+                        failedResource?.let { resolveAndroidUncensorReplacement(song, it) }
+                    },
+                    replacementRefreshAllowed = replacementRefreshAllowedFor(videoId),
                 )
+            if (recoveryResource.replacementRefreshAttempted) markReplacementRefreshAttempted(videoId)
             if (decision.action == PlaybackRecoveryAction.INVALIDATE_NETWORK) retryNetworkResource = false
             budget = recoveryResource.budget
             streamRecoveryBudget = budget
@@ -2297,7 +2361,9 @@ class MusicService :
                 }
                 continue
             }
-
+            if (recoveryResource.replacementFallback && !freshResource.isUncensorReplacement()) {
+                pendingUncensorFallbackNotice = true
+            }
             var prepareFailure: Throwable? = null
             val recovered =
                 player.prepareAndPlay(
@@ -2317,6 +2383,10 @@ class MusicService :
                     seekSource = PlaybackSeekSource("recovery", mapOf("reason" to failure.stage, "category" to failure.category.name)),
                 )
             if (recovered) {
+                if (pendingUncensorFallbackNotice && !freshResource.isUncensorReplacement() && shouldAnnounceUncensorFallback(song)) {
+                    announceUncensorOriginalFallback()
+                }
+                pendingUncensorFallbackNotice = false
                 videoMode.onQueuePlaybackStarted(song, freshResource.hasVideo, freshResource)
                 PlaybackEventLog.info(
                     kind = PlaybackEventKind.RECOVERY,
@@ -2363,11 +2433,29 @@ class MusicService :
                     val recoveryContext = currentCoroutineContext()
                     try {
                         streamResolver.invalidateNetworkScope(PlaybackNetworkStateStore.current)
+                        val currentFailed = failedResource
+                        var refreshedReplacement: PlaybackResource? = null
+                        if (currentFailed?.isUncensorReplacement() == true) {
+                            if (replacementRefreshAllowedFor(videoId)) {
+                                markReplacementRefreshAttempted(videoId)
+                                val candidate = resolveAndroidUncensorReplacement(song, currentFailed)
+                                refreshedReplacement =
+                                    usableRefreshedReplacement(
+                                        failed = currentFailed,
+                                        candidate = candidate,
+                                        sourceSong = song,
+                                        allowSameUrl = true,
+                                    )
+                            }
+                            if (refreshedReplacement == null && shouldAnnounceUncensorFallback(song)) {
+                                pendingUncensorFallbackNotice = true
+                            }
+                        }
                         val excluded =
                             excludedProfiles +
-                                PlaybackRecoveryPolicy.recoveryExclusions(failureCategory, failedResource, failure.playbackPositionMs)
+                                PlaybackRecoveryPolicy.recoveryExclusions(failureCategory, currentFailed, failure.playbackPositionMs)
                         val fresh =
-                            withContext(Dispatchers.IO) {
+                            refreshedReplacement ?: withContext(Dispatchers.IO) {
                                 streamResolver.resolveRemote(
                                     videoId,
                                     if (excluded.isEmpty()) hints else hints.copy(playbackClientOverrideId = null),
@@ -2400,7 +2488,13 @@ class MusicService :
                                         mapOf("reason" to failure.stage, "category" to failure.category.name),
                                     ),
                             )
-                        if (committed) videoMode.onQueuePlaybackStarted(song, fresh.hasVideo, fresh)
+                        if (committed) {
+                            if (pendingUncensorFallbackNotice && !fresh.isUncensorReplacement() && shouldAnnounceUncensorFallback(song)) {
+                                announceUncensorOriginalFallback()
+                            }
+                            pendingUncensorFallbackNotice = false
+                            videoMode.onQueuePlaybackStarted(song, fresh.hasVideo, fresh)
+                        }
                         committed
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -2458,6 +2552,7 @@ class MusicService :
             if (networkFailure) player.pause()
             player.finishInterruptedPlayback(failedPlaybackInstanceId, player.getRealtimePositionMs())
             streamRecoveryBudget = null
+            replacementRecoveryRefreshVideoId = null
             if (shouldAdvanceAfterPlaybackFailure(
                     player.wantsPlayback,
                     failureCategory,
@@ -2479,6 +2574,7 @@ class MusicService :
         stagedShouldCommit: (() -> Boolean)? = null,
     ): Boolean {
         playbackBenchmark.cancel()
+        replacementRecoveryRefreshVideoId = null
         (media3Player as? MediaSessionPlayer)?.setTerminalError(null)
         transitions.cancelAndroidCrossfade()
         transitions.cancelNextTrackPreload()
@@ -2569,6 +2665,7 @@ class MusicService :
                 CastQueueReplacementResult.REMOTE -> {
                     streamRecoveryVideoId = null
                     streamRecoveryBudget = null
+                    replacementRecoveryRefreshVideoId = null
                     if ((!queueCoordinator.isFiniteQueue || Settings.shared.autoLoadMore) &&
                         queueCoordinator.recommendationBootstrapJob == null
                     ) {
@@ -2806,6 +2903,7 @@ class MusicService :
                     }
             }
             var budget = PlaybackRecoveryBudget.starting(SystemClock.elapsedRealtime())
+            var pendingUncensorFallbackNotice = false
             // Prepare the resolved replacement even when it consumed the final recovery request.
             while (canCommitSelection()) {
                 val currentQueueSong =
@@ -2834,6 +2932,12 @@ class MusicService :
                         replaceCurrentQueueItem = playbackSong.id != request.song.id,
                     )
                 ) {
+                    if (pendingUncensorFallbackNotice && !resource.isUncensorReplacement() &&
+                        shouldAnnounceUncensorFallback(playbackSong)
+                    ) {
+                        announceUncensorOriginalFallback()
+                    }
+                    pendingUncensorFallbackNotice = false
                     if (budget.urlRefreshesRemaining < PlaybackRecoveryBudget.URL_REFRESHES) {
                         urlRecoveryBudget =
                             PlaybackRecoveryBudget.starting(SystemClock.elapsedRealtime()).copy(
@@ -2906,27 +3010,39 @@ class MusicService :
                         category = category,
                     )
                 }
+                val failedResource = resource
                 val recovery =
                     recoverPlaybackResource(
                         streamResolver = streamResolver,
                         retryNetworkResource = false,
                         now = Clock.System.now(),
                         action = action,
-                        currentResource = resource,
+                        currentResource = failedResource,
                         failure = currentFailure,
                         videoId = playbackSong.id,
                         hints = hints,
                         sourceSong = playbackSong,
                         budget = budget,
                         category = category,
+                        replacementRefresh = {
+                            markReplacementRefreshAttempted(playbackSong.id)
+                            resolveAndroidUncensorReplacement(playbackSong, failedResource)
+                        },
+                        replacementRefreshAllowed = replacementRefreshAllowedFor(playbackSong.id),
                     )
+                if (recovery.replacementRefreshAttempted) markReplacementRefreshAttempted(playbackSong.id)
                 budget = recovery.budget
-                resource = recovery.resource ?: run {
-                    playbackFailure = recovery.failure ?: currentFailure
-                    errorReason =
-                        recovery.failure?.let { getString(it.playbackErrorResource(Settings.shared.innerTubeCookie.isNotBlank())) }
-                    return false
+                val recoveredResource =
+                    recovery.resource ?: run {
+                        playbackFailure = recovery.failure ?: currentFailure
+                        errorReason =
+                            recovery.failure?.let { getString(it.playbackErrorResource(Settings.shared.innerTubeCookie.isNotBlank())) }
+                        return false
+                    }
+                if (recovery.replacementFallback && !recoveredResource.isUncensorReplacement()) {
+                    pendingUncensorFallbackNotice = true
                 }
+                resource = recoveredResource
             }
             return false
         }
