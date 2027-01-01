@@ -28,7 +28,10 @@ data class UncensorRecording(
 object UncensorMatcher {
     private val punctuation = Regex("""[^\p{L}\p{N}]+""")
     private val artistSeparator = Regex("""(?i)\s+(?:feat(?:uring)?|ft)\.?\s+|\s+[xх]\s+|[,;&/]""")
-    private val featured = Regex("""(?i)(?:\s*[(\[]|\s+)(?:feat(?:uring)?|ft)\.?\s+[^)\]]*[)\]]?""")
+    private val featured =
+        Regex(
+            """(?i)(?:\s*[(\[]\s*(?:feat(?:uring)?|ft)\.?\s+[^()\[\]]*[)\]])|(?:\s+(?:feat(?:uring)?|ft)\.?\s+[^()\[\]]*)""",
+        )
     private val edition = Regex("""(?:^| )(?:без цензуры|нецензурная версия|оригинал|uncensored|explicit|no censor|original version)$""")
     private val clean = Regex("""(?:^| )(?:clean(?: version)?|censored|radio edit|цензурная версия|с цензурой)$""")
     private val separator = Regex("""\s+[-–—]\s+""")
@@ -56,7 +59,6 @@ object UncensorMatcher {
             "full",
             "слив",
             "leak",
-            "og",
         )
     private val unwantedMarkers =
         listOf(
@@ -161,6 +163,11 @@ object UncensorMatcher {
 
     private fun baseTitle(title: String): String = normalize(title.replace(featured, " "))
 
+    private fun artistNameMatches(
+        left: String,
+        right: String,
+    ): Boolean = left == right || alias(left) == alias(right)
+
     private fun title(value: String): String {
         val raw = baseTitle(value)
         return raw
@@ -177,23 +184,35 @@ object UncensorMatcher {
     ) {
         val lookup = alias(title)
         private val artistAliases = artists.map(::alias).toSet()
+        private val primary =
+            primaryArtist?.let(::normalize)?.takeIf(String::isNotBlank) ?: artists.firstOrNull()
 
-        fun matches(other: Identity): Boolean = lookup == other.lookup && artistAliases.any { it in other.artistAliases }
+        private fun primaryMatches(other: Identity): Boolean {
+            val left = primary ?: return true
+            val right = other.primary ?: return true
+            return artistNameMatches(left, right)
+        }
 
-        fun exact(other: Identity): Boolean = title == other.title && artists.any { it in other.artists }
+        private fun exactArtistsMatch(other: Identity): Boolean {
+            val left = primary
+            val right = other.primary
+            if (left != null && right != null && left != right) return false
+            return artists.any { it in other.artists }
+        }
+
+        fun matches(other: Identity): Boolean =
+            lookup == other.lookup &&
+                primaryMatches(other) &&
+                artistAliases.any { it in other.artistAliases }
+
+        fun exact(other: Identity): Boolean = title == other.title && exactArtistsMatch(other)
 
         fun artistMatches(value: String): Boolean {
-            val normalized = normalize(value)
-            if (normalized.isBlank()) return false
-            val parts = artistSet(listOf(value))
-            if (parts.size == 1) {
-                val only = parts.single()
-                if (only !in artists && alias(only) !in artistAliases) return false
-                val primary = primaryArtist ?: return true
-                return only == primary || alias(only) == alias(primary)
-            }
-            return normalized in artists || alias(normalized) in artistAliases ||
-                parts.any { it in artists || alias(it) in artistAliases }
+            val parts = artistSet(listOf(value)).toList()
+            if (parts.isEmpty()) return false
+            val required = primary
+            if (required != null && !artistNameMatches(parts.first(), required)) return false
+            return parts.any { it in artists || alias(it) in artistAliases }
         }
     }
 
@@ -220,7 +239,8 @@ object UncensorMatcher {
 
     fun hasUncensoredTag(value: String): Boolean {
         val spaced = normalize(value)
-        return spaced.isNotBlank() && uncensoredMarkers.any { containsPhrase(spaced, it) }
+        return spaced.isNotBlank() &&
+            (uncensoredMarkers.any { containsPhrase(spaced, it) } || spaced.endsWith(" og"))
     }
 
     private fun stripUncensoredMarkers(value: String): String {
@@ -231,7 +251,9 @@ object UncensorMatcher {
             val needle = " $marker "
             while (padded.contains(needle)) padded = padded.replace(needle, " ")
         }
-        return padded.trim()
+        var stripped = padded.trim()
+        while (stripped.endsWith(" og")) stripped = stripped.removeSuffix(" og")
+        return stripped
     }
 
     fun soundCloudExact(
@@ -305,7 +327,8 @@ object UncensorMatcher {
         val raw = baseTitle(track)
         val fileTitle = baseTitle(baseName)
         if (clean.containsMatchIn(raw) || clean.containsMatchIn(fileTitle)) return null
-        val identity = Identity(title(track), artistSet(listOf(artist)))
+        val artists = artistSet(listOf(artist))
+        val identity = Identity(title(track), artists, artists.firstOrNull())
         if (identity.title.isBlank() || identity.artists.isEmpty()) return null
         return UncensorRecording(
             key = key,
