@@ -6474,6 +6474,8 @@
     <string name="queue_empty_browse">Browse</string>
     <string name="queue_empty_search">Search</string>
     <string name="uncensor_notice_replaced">Playing a local uncensored replacement</string>
+    <!-- Translators: Brief notice shown when playback falls back to the original audio because the replacement could not be used. -->
+    <string name="uncensor_notice_fallback_original">Playing the original audio because the replacement could not be used</string>
     <string name="uncensor_diag_title">Uncensor diagnostics</string>
     <string name="uncensor_diag_updated">Last updated</string>
     <string name="uncensor_diag_sources">Sources</string>

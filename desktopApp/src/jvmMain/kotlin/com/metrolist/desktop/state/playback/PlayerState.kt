@@ -18,6 +18,7 @@ import com.metrolist.desktop.state.auth.AuthState
 import com.metrolist.desktop.storage.DownloadManager
 import com.metrolist.desktop.storage.LocalUncensor
 import com.metrolist.desktop.storage.SongCacheManager
+import com.metrolist.desktop.storage.SoundCloudUncensor
 import com.metrolist.desktop.utils.ComposeTrayManager
 import com.metrolist.desktop.window.playbackWindowVisibility
 import com.metrolist.innertubex.extraction.AudioQuality
@@ -56,6 +57,7 @@ import com.metrolist.shared.generated.resources.playback_error_track_not_found
 import com.metrolist.shared.generated.resources.playback_error_track_unavailable
 import com.metrolist.shared.generated.resources.playback_error_unable_to_play_link
 import com.metrolist.shared.generated.resources.sponsorblock_skipped
+import com.metrolist.shared.generated.resources.uncensor_notice_fallback_original
 import com.metrolist.shared.model.AlbumTiny
 import com.metrolist.shared.model.ArtistTiny
 import com.metrolist.shared.model.MUSIC_VIDEO_TYPE_LIVE
@@ -99,6 +101,7 @@ import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.enqueueOrStartQueue
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.isAudioOutputUnavailable
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import com.metrolist.shared.playback.hasSameStructure
 import com.metrolist.shared.playback.isAtPlaylistEnd
@@ -154,6 +157,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -481,6 +485,7 @@ object PlayerState {
         private set
     private var lastBlockedAutoSkipSongId: String? = null
     private val failureSkipBudget = PlaybackFailureSkipBudget()
+    private var replacementRecoveryRefreshAttempt: Pair<Long, String>? = null
     private val attestationRecovery = DesktopAttestationRecoveryTracker()
     private const val REPORTING_TAG = "DeviceConnectReporting"
     private const val DISCORD_CLOCK_TOLERANCE_MS = 250L
@@ -1525,6 +1530,67 @@ object PlayerState {
         showPlayerError = true
     }
 
+    private fun replacementRefreshConsumed(
+        generation: Long,
+        videoId: String,
+    ): Boolean = replacementRecoveryRefreshAttempt == (generation to videoId)
+
+    private fun markReplacementRefreshAttempted(
+        generation: Long,
+        videoId: String,
+    ) {
+        replacementRecoveryRefreshAttempt = generation to videoId
+    }
+
+    private fun canAttemptUncensorReplacementRefresh(song: SongItem): Boolean {
+        if (keepsCanonicalMedia() || !Settings.shared.localUncensorEnabled || !LocalUncensor.supports(song)) return false
+        val rules = LocalUncensor.rules()
+        return !(rules.containsKey(song.id) && rules[song.id] == null)
+    }
+
+    private fun shouldAnnounceUncensorFallback(song: SongItem): Boolean {
+        if (keepsCanonicalMedia() || !Settings.shared.localUncensorEnabled) return false
+        val rules = LocalUncensor.rules()
+        return !(rules.containsKey(song.id) && rules[song.id] == null)
+    }
+
+    private suspend fun resolveDesktopUncensorReplacement(
+        song: SongItem,
+        failedResource: PlaybackResource,
+    ): PlaybackResource? =
+        withContext(Dispatchers.IO) {
+            if (keepsCanonicalMedia() || !Settings.shared.localUncensorEnabled) return@withContext null
+            val rulesBefore = LocalUncensor.rules()
+            val rulePresentBefore = rulesBefore.containsKey(song.id)
+            val ruleBefore = rulesBefore[song.id]
+            if (rulePresentBefore && ruleBefore == null) return@withContext null
+            val folderBefore = LocalUncensor.folder
+            val selected = LocalUncensor.resource(song) ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            if (selected.profileId != SoundCloudUncensor.PROFILE_ID) return@withContext selected
+            val refreshed = SoundCloudUncensor.refreshStreamResource(song, failedResource.url) ?: return@withContext null
+            currentCoroutineContext().ensureActive()
+            val latestRules = LocalUncensor.rules()
+            val latestRulePresent = latestRules.containsKey(song.id)
+            val latestRule = latestRules[song.id]
+            if (!Settings.shared.localUncensorEnabled ||
+                keepsCanonicalMedia() ||
+                !Settings.shared.localUncensorAutoStream ||
+                LocalUncensor.folder != folderBefore ||
+                latestRulePresent != rulePresentBefore ||
+                latestRule != ruleBefore ||
+                !LocalUncensor.supports(song) ||
+                !LocalUncensor.listed(song)
+            ) {
+                return@withContext null
+            }
+            refreshed
+        }
+
+    private fun announceUncensorOriginalFallback() {
+        scope.launch { AppState.snackbarHostState.showSnackbar(getString(Res.string.uncensor_notice_fallback_original)) }
+    }
+
     private fun handleTerminalPlaybackFailure(
         category: PlaybackFailureCategory,
         originalCategory: PlaybackFailureCategory = category,
@@ -2042,6 +2108,7 @@ object PlayerState {
                         .forPlaybackFailure(failure.playbackPositionMs, System.nanoTime() / 1_000_000L, category)
                 var attempts = 0
                 var pendingResource: PlaybackResource? = null
+                var pendingUncensorFallbackNotice = false
 
                 while (
                     !(failure.isMediaSourceFailure && category == PlaybackFailureCategory.NETWORK) &&
@@ -2089,8 +2156,46 @@ object PlayerState {
                         }
                         attempts++
 
+                        val failedReplacement = resource?.takeIf { it.isUncensorReplacement() && it.videoId == videoId }
+                        val retriesSameResource =
+                            action == PlaybackRecoveryAction.RETRY_SAME_URL ||
+                                action == PlaybackRecoveryAction.REBUILD_RENDERER
+                        var refreshedReplacement: PlaybackResource? = null
+                        if (!retriesSameResource && failedReplacement != null) {
+                            if (
+                                !replacementRefreshConsumed(generation, videoId) &&
+                                canAttemptUncensorReplacementRefresh(track) &&
+                                budget.requestsRemaining > 1
+                            ) {
+                                budget = player.consumeRecoveryRequest(failedPlaybackInstanceId) ?: continue
+                                markReplacementRefreshAttempted(generation, videoId)
+                                val candidate =
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            resolveDesktopUncensorReplacement(track, failedReplacement)
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                refreshedReplacement =
+                                    usableDesktopRefreshedReplacement(
+                                        failed = failedReplacement,
+                                        candidate = candidate,
+                                        track = track,
+                                        allowSameUrl =
+                                            category == PlaybackFailureCategory.NETWORK ||
+                                                action == PlaybackRecoveryAction.INVALIDATE_NETWORK,
+                                    )
+                            }
+                            if (refreshedReplacement == null && shouldAnnounceUncensorFallback(track)) {
+                                pendingUncensorFallbackNotice = true
+                            }
+                        }
                         val shouldReportProfileFailure =
-                            resource != null &&
+                            refreshedReplacement == null &&
+                                resource != null &&
                                 action != PlaybackRecoveryAction.RELOAD_PLAYER_CONFIG &&
                                 (
                                     category == PlaybackFailureCategory.CDN_FORBIDDEN ||
@@ -2113,10 +2218,9 @@ object PlayerState {
                         }
 
                         resolvedResource =
-                            if (
-                                action == PlaybackRecoveryAction.RETRY_SAME_URL ||
-                                action == PlaybackRecoveryAction.REBUILD_RENDERER
-                            ) {
+                            if (refreshedReplacement != null) {
+                                refreshedReplacement
+                            } else if (retriesSameResource) {
                                 resource
                             } else if (budget.requestsRemaining <= 0) {
                                 null
@@ -2216,6 +2320,12 @@ object PlayerState {
                     if (recovered) {
                         if (isCurrentPlaybackTransition(generation) && currentTrack?.id == videoId) {
                             showPlayerError = false
+                            if (pendingUncensorFallbackNotice && !nextResource.isUncensorReplacement() &&
+                                shouldAnnounceUncensorFallback(track)
+                            ) {
+                                announceUncensorOriginalFallback()
+                            }
+                            pendingUncensorFallbackNotice = false
                             val recoveredInstanceId = recoveredPlaybackInstanceId
                             if (player.currentPlaybackInstanceId == recoveredInstanceId) {
                                 val currentPending = pendingResumePosition
@@ -2264,6 +2374,7 @@ object PlayerState {
                     networkRecoveryActive = true
                     try {
                         var recoveredPlaybackInstanceId: Long? = null
+                        var networkRecoveredReplacement = false
                         val recovered =
                             PlaybackNetworkRecovery.recover(
                                 isCurrent = {
@@ -2295,46 +2406,84 @@ object PlayerState {
                                     pendingResource = null
                                     if (!recoveryContext.isActive || !isCurrentRecovery()) return@recover false
                                     val fresh =
-                                        retainedResource ?: withContext(Dispatchers.IO) {
-                                            val excluded =
-                                                excludedProfiles +
-                                                    PlaybackRecoveryPolicy.recoveryExclusions(
-                                                        category,
-                                                        resource,
-                                                        failure.playbackPositionMs,
+                                        retainedResource ?: run {
+                                            val failedReplacement =
+                                                resource?.takeIf { it.isUncensorReplacement() && it.videoId == videoId }
+                                            var refreshedReplacement: PlaybackResource? = null
+                                            if (failedReplacement != null) {
+                                                if (
+                                                    !replacementRefreshConsumed(generation, videoId) &&
+                                                    canAttemptUncensorReplacementRefresh(track)
+                                                ) {
+                                                    markReplacementRefreshAttempted(generation, videoId)
+                                                    val candidate =
+                                                        try {
+                                                            withContext(Dispatchers.IO) {
+                                                                resolveDesktopUncensorReplacement(track, failedReplacement)
+                                                            }
+                                                        } catch (cancelled: CancellationException) {
+                                                            throw cancelled
+                                                        } catch (_: Exception) {
+                                                            null
+                                                        }
+                                                    refreshedReplacement =
+                                                        usableDesktopRefreshedReplacement(
+                                                            failed = failedReplacement,
+                                                            candidate = candidate,
+                                                            track = track,
+                                                            allowSameUrl = true,
+                                                        )
+                                                }
+                                                if (refreshedReplacement == null && shouldAnnounceUncensorFallback(track)) {
+                                                    pendingUncensorFallbackNotice = true
+                                                }
+                                            }
+                                            refreshedReplacement ?: withContext(Dispatchers.IO) {
+                                                val excluded =
+                                                    excludedProfiles +
+                                                        PlaybackRecoveryPolicy.recoveryExclusions(
+                                                            category,
+                                                            resource,
+                                                            failure.playbackPositionMs,
+                                                        )
+                                                if (excluded.isEmpty()) {
+                                                    resolver.refresh(videoId, hints, playbackAudioQuality(), sourceSong = track)
+                                                } else {
+                                                    resolver.resolveRemote(
+                                                        videoId,
+                                                        hints.copy(playbackClientOverrideId = null),
+                                                        playbackAudioQuality(),
+                                                        sourceSong = track,
+                                                        refresh = true,
+                                                        excludedProfiles = excluded,
                                                     )
-                                            if (excluded.isEmpty()) {
-                                                resolver.refresh(videoId, hints, playbackAudioQuality(), sourceSong = track)
-                                            } else {
-                                                resolver.resolveRemote(
-                                                    videoId,
-                                                    hints.copy(playbackClientOverrideId = null),
-                                                    playbackAudioQuality(),
-                                                    sourceSong = track,
-                                                    refresh = true,
-                                                    excludedProfiles = excluded,
-                                                )
+                                                }
                                             }
                                         }
-                                    withContext(Dispatchers.IO) {
-                                        player
-                                            .playRecovered(
-                                                song = track,
-                                                resource = fresh,
-                                                positionMs = pendingResumePosition?.second ?: player.currentPlaybackPositionMs(),
-                                                resumePlayback = player.wantsPlayback,
-                                                handoffPosition = { pendingResumePosition?.second ?: it },
-                                                shouldCommit = {
-                                                    recoveryContext.isActive && isCurrentPlaybackTransition(generation) &&
-                                                        player.currentPlaybackInstanceId == failedPlaybackInstanceId &&
-                                                        currentTrack?.id == videoId
-                                                },
-                                                onPrepareFailure = { it?.let { error -> recoveryError = error } },
-                                                retainFallback = true,
-                                                recoveryPlaybackInstanceId = failedPlaybackInstanceId,
-                                                warmReplacement = !fresh.isLive && pendingResumePosition == null,
-                                            ).also { if (it) recoveredPlaybackInstanceId = player.currentPlaybackInstanceId }
+                                    val networkRecovered =
+                                        withContext(Dispatchers.IO) {
+                                            player
+                                                .playRecovered(
+                                                    song = track,
+                                                    resource = fresh,
+                                                    positionMs = pendingResumePosition?.second ?: player.currentPlaybackPositionMs(),
+                                                    resumePlayback = player.wantsPlayback,
+                                                    handoffPosition = { pendingResumePosition?.second ?: it },
+                                                    shouldCommit = {
+                                                        recoveryContext.isActive && isCurrentPlaybackTransition(generation) &&
+                                                            player.currentPlaybackInstanceId == failedPlaybackInstanceId &&
+                                                            currentTrack?.id == videoId
+                                                    },
+                                                    onPrepareFailure = { it?.let { error -> recoveryError = error } },
+                                                    retainFallback = true,
+                                                    recoveryPlaybackInstanceId = failedPlaybackInstanceId,
+                                                    warmReplacement = !fresh.isLive && pendingResumePosition == null,
+                                                ).also { if (it) recoveredPlaybackInstanceId = player.currentPlaybackInstanceId }
+                                        }
+                                    if (networkRecovered && fresh.isUncensorReplacement()) {
+                                        networkRecoveredReplacement = true
                                     }
+                                    networkRecovered
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (error: Exception) {
@@ -2352,6 +2501,12 @@ object PlayerState {
                             interruptedNetworkPlaybackInstanceId = null
                             pendingResumePosition = null
                             showPlayerError = false
+                            if (pendingUncensorFallbackNotice && !networkRecoveredReplacement &&
+                                shouldAnnounceUncensorFallback(track)
+                            ) {
+                                announceUncensorOriginalFallback()
+                            }
+                            pendingUncensorFallbackNotice = false
                             return@collect
                         }
                     } finally {
@@ -5798,6 +5953,22 @@ object PlayerState {
             skipNext(fromEOF = true)
         }
     }
+}
+
+internal fun usableDesktopRefreshedReplacement(
+    failed: PlaybackResource?,
+    candidate: PlaybackResource?,
+    track: SongItem,
+    allowSameUrl: Boolean = false,
+): PlaybackResource? {
+    if (failed == null || candidate == null) return null
+    if (!failed.isUncensorReplacement() || !candidate.isUncensorReplacement()) return null
+    if (failed.videoId != track.id || candidate.videoId != track.id) return null
+    val sameUrl = candidate.url == failed.url && candidate.profileId == failed.profileId
+    val localUrl =
+        failed.url.startsWith("content://") || failed.url.startsWith("file:") || failed.url.startsWith("legacy-audio:")
+    if (sameUrl && (!allowSameUrl || localUrl)) return null
+    return candidate
 }
 
 internal fun shouldRecoverStalledVideo(
