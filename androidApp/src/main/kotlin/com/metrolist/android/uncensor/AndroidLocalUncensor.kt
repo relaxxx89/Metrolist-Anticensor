@@ -20,6 +20,7 @@ import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
+import com.metrolist.shared.uncensor.isIntactManagedUncensorDownload
 import com.metrolist.shared.uncensor.isManagedUncensorDownload
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
@@ -47,6 +48,7 @@ internal object AndroidLocalUncensor {
     private val extensionSet = extensions.toSet()
     private const val MAX_SCAN_DEPTH = 16
     private const val MAX_SCAN_FILES = 20_000
+    private const val MAX_PENDING_SELECTIONS = 64
     private val scanInterval = 30.seconds
 
     private val started = AtomicBoolean(false)
@@ -55,8 +57,10 @@ internal object AndroidLocalUncensor {
 
     @Volatile private var loudnessStore: UncensorLoudnessStore? = null
     private val loudnessStoreLock = Any()
-    private val sessionExclusionLock = Any()
+    private val stateLock = Any()
     private val sessionExcludedSongIds = mutableSetOf<String>()
+    private val pendingSelections = LinkedHashMap<String, Long>()
+    private var nextSelectionId = 0L
     private val rescanSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     data class Library(
@@ -120,14 +124,41 @@ internal object AndroidLocalUncensor {
     }
 
     fun excludeForSession(songId: String) {
-        synchronized(sessionExclusionLock) { sessionExcludedSongIds += songId }
+        synchronized(stateLock) {
+            sessionExcludedSongIds += songId
+            pendingSelections.remove(songId)
+        }
     }
 
     fun clearSessionExclusion(songId: String) {
-        synchronized(sessionExclusionLock) { sessionExcludedSongIds -= songId }
+        synchronized(stateLock) {
+            sessionExcludedSongIds -= songId
+            pendingSelections.remove(songId)
+        }
     }
 
-    fun isExcludedForSession(songId: String): Boolean = synchronized(sessionExclusionLock) { songId in sessionExcludedSongIds }
+    fun isExcludedForSession(songId: String): Boolean = synchronized(stateLock) { songId in sessionExcludedSongIds }
+
+    fun beginRuleSelection(songId: String): Long =
+        synchronized(stateLock) {
+            val selection = ++nextSelectionId
+            pendingSelections.remove(songId)
+            while (pendingSelections.size >= MAX_PENDING_SELECTIONS) {
+                val oldest = pendingSelections.keys.firstOrNull() ?: break
+                pendingSelections.remove(oldest)
+            }
+            pendingSelections[songId] = selection
+            selection
+        }
+
+    fun cancelRuleSelection(
+        songId: String,
+        selection: Long,
+    ) {
+        synchronized(stateLock) {
+            if (pendingSelections[songId] == selection) pendingSelections.remove(songId)
+        }
+    }
 
     fun defaultMusicDirectory(context: Context): File =
         context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: File(context.filesDir, "Music")
@@ -411,6 +442,8 @@ internal object AndroidLocalUncensor {
         file.isFile && file.length() >= 1024 && file.canRead() &&
             file.extension.lowercase() in extensionSet
 
+    private fun isUsableDownloadedFile(file: File): Boolean = isAudioFile(file) && isIntactManagedUncensorDownload(file)
+
     @Volatile private var catalog = "" to emptyMap<String, List<UncensorMatcher.Identity>>()
     private val catalogLock = Any()
 
@@ -436,7 +469,6 @@ internal object AndroidLocalUncensor {
     }
 
     @Volatile private var rulesCache: Pair<String, Map<String, String?>> = "" to emptyMap()
-    private val rulesLock = Any()
 
     private fun parseRulesLocked(raw: String): Map<String, String?> {
         val cached = rulesCache
@@ -454,15 +486,23 @@ internal object AndroidLocalUncensor {
     fun rules(): Map<String, String?> {
         val raw = Settings.shared.localUncensorRules
         if (rulesCache.first == raw) return rulesCache.second
-        return synchronized(rulesLock) { parseRulesLocked(Settings.shared.localUncensorRules) }
+        return synchronized(stateLock) { parseRulesLocked(Settings.shared.localUncensorRules) }
     }
 
-    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>): Map<String, String?> =
-        synchronized(rulesLock) {
-            val updated = transform(parseRulesLocked(Settings.shared.localUncensorRules))
+    private fun updateRules(
+        invalidate: Collection<String> = emptyList(),
+        transform: (Map<String, String?>) -> Map<String, String?>,
+    ): Map<String, String?> =
+        synchronized(stateLock) {
+            val current = parseRulesLocked(Settings.shared.localUncensorRules)
+            val updated = transform(current)
             val encoded = Json.encodeToString(updated)
             Settings.shared.localUncensorRules = encoded
             rulesCache = encoded to updated
+            invalidate.forEach { pendingSelections.remove(it) }
+            pendingSelections.keys
+                .filter { id -> (id in current) != (id in updated) || current[id] != updated[id] }
+                .forEach { pendingSelections.remove(it) }
             updated
         }
 
@@ -474,7 +514,7 @@ internal object AndroidLocalUncensor {
         val parsed = rulesExportJson.decodeFromString<Map<String, String?>>(raw.trim())
         require(parsed.keys.none { it.isBlank() }) { "Rule song IDs must not be blank" }
         require(parsed.values.none { it != null && it.isBlank() }) { "Rule paths must not be blank" }
-        updateRules { it + parsed }
+        updateRules(invalidate = parsed.keys) { it + parsed }
         return parsed.size
     }
 
@@ -483,28 +523,41 @@ internal object AndroidLocalUncensor {
         id: String,
         uri: Uri?,
         expectedRules: Map<String, String?>? = null,
-    ) {
-        if (uri != null) require(isAudioUri(context, uri))
+        expectedSelection: Long? = null,
+    ): Boolean {
+        try {
+            if (uri != null) require(isAudioUri(context, uri))
+        } catch (error: Throwable) {
+            if (expectedSelection != null) cancelRuleSelection(id, expectedSelection)
+            throw error
+        }
         var applied = false
-        synchronized(rulesLock) {
+        synchronized(stateLock) {
             val current = parseRulesLocked(Settings.shared.localUncensorRules)
+            val selectionValid = expectedSelection == null || pendingSelections[id] == expectedSelection
             val unchanged =
                 expectedRules == null ||
                     ((id in current) == (id in expectedRules) && current[id] == expectedRules[id])
-            if (unchanged) {
+            if (selectionValid && unchanged) {
                 val updated = current + (id to uri?.toString())
                 val encoded = Json.encodeToString(updated)
                 Settings.shared.localUncensorRules = encoded
                 rulesCache = encoded to updated
                 applied = true
             }
+            if (expectedSelection == null || pendingSelections[id] == expectedSelection) {
+                pendingSelections.remove(id)
+            }
+            if (applied) sessionExcludedSongIds -= id
         }
-        if (applied) clearSessionExclusion(id)
+        return applied
     }
 
     fun reset(id: String) {
-        clearSessionExclusion(id)
-        updateRules { it - id }
+        synchronized(stateLock) {
+            updateRules(invalidate = listOf(id)) { it - id }
+            sessionExcludedSongIds -= id
+        }
     }
 
     fun bindDownloadedRecording(
@@ -525,7 +578,7 @@ internal object AndroidLocalUncensor {
     ): Int {
         val candidates = LinkedHashMap<String, String>()
         for ((song, file) in entries) {
-            if (!supports(song) || !isAudioFile(file)) continue
+            if (!supports(song) || !isUsableDownloadedFile(file)) continue
             if (song.id !in candidates) candidates[song.id] = Uri.fromFile(file).toString()
         }
         if (candidates.isEmpty()) return 0
@@ -544,7 +597,7 @@ internal object AndroidLocalUncensor {
             }
         return candidates.count { (songId, uri) ->
             val rule = updated[songId]
-            rule != null && (rule == uri || runCatching { isAudioUri(context, rule.toUri()) }.getOrDefault(false))
+            rule != null && (rule == uri || runCatching { isUsableRule(context, songId, rule) }.getOrDefault(false))
         }
     }
 
@@ -558,15 +611,33 @@ internal object AndroidLocalUncensor {
     )
 
     // A missing automatic download binding behaves like an absent rule; manual overrides and exclusions still block.
-    private fun isManagedDownloadRule(
+    private fun isManagedDownloadUri(
         songId: String,
-        raw: String?,
+        uri: Uri,
     ): Boolean {
-        if (raw == null) return false
-        val uri = raw.toUri()
         if (uri.scheme != "file") return false
         val name = File(uri.path.orEmpty()).name
         return name.isNotBlank() && isManagedUncensorDownload(songId, name)
+    }
+
+    private fun isManagedDownloadRule(
+        songId: String,
+        raw: String?,
+    ): Boolean = raw != null && isManagedDownloadUri(songId, raw.toUri())
+
+    private fun hasIntactManagedAudio(
+        songId: String,
+        uri: Uri,
+    ): Boolean = !isManagedDownloadUri(songId, uri) || isIntactManagedUncensorDownload(File(uri.path.orEmpty()))
+
+    private fun isUsableRule(
+        context: Context,
+        songId: String,
+        raw: String,
+    ): Boolean {
+        val uri = raw.toUri()
+        val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment ?: return false
+        return isAudioUri(context, uri, name) && hasIntactManagedAudio(songId, uri)
     }
 
     internal fun hasBlockingOverride(
@@ -588,7 +659,9 @@ internal object AndroidLocalUncensor {
             val managed = isManagedDownloadRule(song.id, raw)
             val uri = raw.toUri()
             val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment
-            if (name != null && isAudioUri(context, uri, name)) return Match(uri, name, null)
+            if (name != null && isAudioUri(context, uri, name) && hasIntactManagedAudio(song.id, uri)) {
+                return Match(uri, name, null)
+            }
             if (!managed) return null
         }
         val local = _library.value
@@ -596,7 +669,8 @@ internal object AndroidLocalUncensor {
         val target = UncensorMatcher.song(song)
         val best =
             UncensorMatcher.best(target, song.duration, local.byTitle[target.lookup].orEmpty()) { recording ->
-                isAudioUri(context, recording.uri, recording.name)
+                isAudioUri(context, recording.uri, recording.name) &&
+                    hasIntactManagedAudio(song.id, recording.uri)
             }
         return best?.let { Match(it.uri, it.name, it.seconds) }
     }

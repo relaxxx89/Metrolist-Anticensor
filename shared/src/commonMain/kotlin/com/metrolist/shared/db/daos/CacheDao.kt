@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.flowOf
 data class CachedAudioPath(
     val songId: String,
     val filePath: String,
+    val fileSize: Long,
 )
 
 @Dao
@@ -320,7 +321,7 @@ interface CacheDao {
     )
     suspend fun restoreDownloadDates()
 
-    @Query("SELECT songId, filePath FROM cached_audio WHERE kind = :kind AND songId IN (:songIds)")
+    @Query("SELECT songId, filePath, fileSize FROM cached_audio WHERE kind = :kind AND songId IN (:songIds)")
     suspend fun cachedAudioCandidates(
         songIds: List<String>,
         kind: String,

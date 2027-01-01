@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -12,6 +13,7 @@ from test_release_workflows import step_script
 
 ROOT = Path(__file__).resolve().parents[2]
 PARSER = ROOT / '.github/scripts/parse_changelog.sh'
+FORK_NOTES = ROOT / 'scripts/generate_fork_release_notes.py'
 
 
 class ChangelogTest(unittest.TestCase):
@@ -60,6 +62,98 @@ class ChangelogTest(unittest.TestCase):
                 result = subprocess.run(['bash', str(PARSER), *arguments], cwd=directory, capture_output=True, text=True)
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn(error, result.stderr)
+
+    def git(self, root, *args):
+        env = {**os.environ, 'GIT_AUTHOR_DATE': '2026-06-02T00:00:00Z', 'GIT_COMMITTER_DATE': '2026-06-02T00:00:00Z'}
+        return subprocess.check_output(['git', *args], cwd=root, env=env, text=True).strip()
+
+    def fork_repository(self, root):
+        self.git(root, 'init', '-q', '-b', 'main')
+        self.git(root, 'config', 'user.email', 'test@example.invalid')
+        self.git(root, 'config', 'user.name', 'Test')
+        self.git(root, 'commit', '-q', '--allow-empty', '-m', 'chore: base')
+
+    def fork_notes(self, root, previous_tag='v14.2.1-14'):
+        changes = root / 'changes.md'
+        notes = root / 'notes.md'
+        result = subprocess.run([
+            sys.executable, str(FORK_NOTES), '--root', str(root),
+            '--repository', 'relaxxx89/Metrolist-Anticensor',
+            '--upstream-repository', 'MetrolistGroup/Metrolist',
+            '--upstream-tag', 'v14.2.1',
+            '--version', '14.2.1', '--build', '15',
+            '--previous-tag', previous_tag,
+            '--changes-out', str(changes), '--notes-out', str(notes),
+        ], capture_output=True, text=True)
+        return result, changes, notes
+
+    def test_fork_notes_put_curated_changes_before_exact_installation_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fork_repository(root)
+            curated = root / 'scripts/fork-release-notes/v14.2.1-15.md'
+            curated.parent.mkdir(parents=True)
+            curated.write_text('- Исправлено обновление сборки\n')
+            result, changes, notes = self.fork_notes(root)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual('- Исправлено обновление сборки\n', changes.read_text())
+            text = notes.read_text()
+            marker = '<!-- metrolist-installation -->'
+            self.assertEqual(1, text.count(marker))
+            self.assertTrue(text.startswith('- Исправлено обновление сборки\n\n' + marker + '\n'))
+            installation = text.split(marker, 1)[1]
+            head = self.git(root, 'rev-parse', 'HEAD')
+            self.assertIn('https://github.com/MetrolistGroup/Metrolist/releases/tag/v14.2.1', installation)
+            self.assertIn(f'https://github.com/relaxxx89/Metrolist-Anticensor/commit/{head}', installation)
+            self.assertIn('<details>\n<summary>Installation</summary>', installation)
+            self.assertIn('Metrolist-Anticensor-linux-x64-14.2.1-15.AppImage', installation)
+            self.assertIn('metrolist-installer-windows-x64-14.2.1-15.exe', installation)
+            self.assertIn('Metrolist-Anticensor-ios-14.2.1-15.ipa', installation)
+            self.assertIn('metrolist-anticensor-altstore.json', installation)
+            self.assertNotIn('Upstream release notes', text)
+
+    def test_fork_notes_fallback_uses_first_parent_and_escapes_commit_subjects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fork_repository(root)
+            self.git(root, 'tag', 'v14.2.1-14')
+            self.git(root, 'commit', '-q', '--allow-empty', '-m',
+                     'fix(ui): <script>alert(1)</script> [link](https://example.invalid) <!-- metrolist-installation -->')
+            self.git(root, 'checkout', '-q', '-b', 'feature')
+            self.git(root, 'commit', '-q', '--allow-empty', '-m', 'fix(soundcloud): side branch detail')
+            self.git(root, 'checkout', '-q', 'main')
+            self.git(root, 'merge', '-q', '--no-ff', 'feature', '-m', 'Merge pull request #15 from relaxxx89/fix/soundcloud',
+                     '-m', 'fix(soundcloud): accept AAC HLS host')
+            result, changes, notes = self.fork_notes(root)
+            self.assertEqual(0, result.returncode, result.stderr)
+            rendered = changes.read_text()
+            self.assertEqual(
+                '- fix(soundcloud): accept AAC HLS host\n'
+                '- fix(ui): &lt;script&gt;alert(1)&lt;/script&gt; \\[link\\](https://example.invalid) &lt;!-- metrolist-installation --&gt;\n',
+                rendered,
+            )
+            self.assertNotIn('side branch detail', rendered)
+            self.assertEqual(1, notes.read_text().count('<!-- metrolist-installation -->'))
+
+    def test_fork_notes_reject_empty_or_commented_curation_and_missing_previous_release(self):
+        for content, error in (('<!-- metrolist-installation -->\n', 'HTML comments'), ('\n', 'empty')):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.fork_repository(root)
+                curated = root / 'scripts/fork-release-notes/v14.2.1-15.md'
+                curated.parent.mkdir(parents=True)
+                curated.write_text(content)
+                result, changes, notes = self.fork_notes(root)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(changes.exists() or notes.exists())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fork_repository(root)
+            result, changes, notes = self.fork_notes(root, previous_tag='v14.2.1-99')
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn('No usable previous fork release tag', result.stderr)
+            self.assertFalse(changes.exists() or notes.exists())
 
 
 class StableReleaseNotesTest(unittest.TestCase):

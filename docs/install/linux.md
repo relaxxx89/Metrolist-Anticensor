@@ -29,7 +29,7 @@ DESKTOPINTEGRATION=1 ./Metrolist.AppImage
 
 This does not remove launchers already present.
 
-On Arch Linux, install the community-maintained [`metrolist-desktop-bin`](https://aur.archlinux.org/packages/metrolist-desktop-bin) package, which wraps the x86_64 release AppImage, for example with `yay -S metrolist-desktop-bin`. Update it through your AUR helper instead of replacing the AppImage.
+On Arch Linux, install [`metrolist-anticensor-bin`](https://aur.archlinux.org/packages/metrolist-anticensor-bin), which wraps the x86_64 fork AppImage, for example with `yay -S metrolist-anticensor-bin`. Update it through your AUR helper instead of replacing the AppImage. AUR builds show the package revision in the version, such as `14.2.1-31 (AUR)`, and the Updates settings open the AUR package page instead of downloading a GitHub build.
 
 ## Homebrew
 
@@ -71,7 +71,7 @@ Inside the sandbox, the download folder can only be Downloads or Music. Update w
 
 ## Update and uninstall
 
-Release and nightly AppImages carry update information, so [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) and AppImageLauncher can update them in place. Stable AppImages follow stable releases; the nightly follows nightly builds. To update by hand, back up, quit, then replace the AppImage with a verified download of the same architecture. Deleting an AppImage leaves profile data and music outside it. Sign out first to remove saved sessions, and preserve backups before clearing data.
+Fork release AppImages carry update information, so [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) and AppImageLauncher can update them in place. AppImages through `14.2.1-15` report only the base version `14.2.1` and carry no update information; replace such an AppImage once manually with a newer verified download. The fork publishes stable builds, not nightlies; `metrolist-anticensor-bin` updates through the AUR helper. To update by hand, back up, quit, then replace the AppImage with a verified download of the same architecture. Deleting an AppImage leaves profile data and music outside it. Sign out first to remove saved sessions, and preserve backups before clearing data.
 
 ## Common problems
 

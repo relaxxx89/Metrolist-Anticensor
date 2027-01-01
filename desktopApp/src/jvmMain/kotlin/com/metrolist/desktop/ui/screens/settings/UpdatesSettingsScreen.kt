@@ -43,6 +43,9 @@ import com.metrolist.shared.generated.resources.percent_symbol
 import com.metrolist.shared.generated.resources.settings_check_releases_summary
 import com.metrolist.shared.generated.resources.settings_release_overview
 import com.metrolist.shared.generated.resources.update_downloading_manager
+import com.metrolist.shared.generated.resources.updates_aur_managed_desc
+import com.metrolist.shared.generated.resources.updates_aur_managed_title
+import com.metrolist.shared.generated.resources.updates_aur_open_package
 import com.metrolist.shared.generated.resources.updates_auto_check
 import com.metrolist.shared.generated.resources.updates_available_title
 import com.metrolist.shared.generated.resources.updates_changelog_preview
@@ -58,6 +61,7 @@ import com.metrolist.shared.generated.resources.updates_nightly_builds
 import com.metrolist.shared.generated.resources.updates_nightly_builds_desc
 import com.metrolist.shared.generated.resources.updates_no_updates
 import com.metrolist.shared.generated.resources.updates_notifications
+import com.metrolist.shared.generated.resources.updates_open_release_page
 import com.metrolist.shared.generated.resources.updates_release_notes_title
 import com.metrolist.shared.generated.resources.updates_retry
 import com.metrolist.shared.generated.resources.updates_size
@@ -71,7 +75,10 @@ import com.metrolist.shared.ui.update.GitHubMarkdown
 import com.metrolist.shared.ui.update.UpdateInfo
 import com.metrolist.shared.ui.utils.rememberFileSizeFormatter
 import com.metrolist.shared.ui.utils.verticalScrollWithDrag
+import com.metrolist.shared.update.AUR_PACKAGE_NAME
 import com.metrolist.shared.update.followsNightlyUpdates
+import com.metrolist.shared.update.forkReleaseNotes
+import com.metrolist.shared.update.isAurPackageVersion
 import org.jetbrains.compose.resources.stringResource
 import java.text.DateFormat
 import java.util.Date
@@ -84,7 +91,8 @@ fun UpdatesSettingsScreen(colorScheme: ColorScheme) {
     val progress by DesktopUpdateManager.downloadProgress.collectAsState()
     val pending = UiState.availableUpdate
     val busy = UiState.isCheckingForUpdates || UiState.isDownloadingUpdate || UiState.updateManagerStarted
-    val nightlyBuilds = followsNightlyUpdates(Settings.shared.updateChannel, BuildConfig.APP_VERSION)
+    val aurManaged = isAurPackageVersion(BuildConfig.APP_VERSION)
+    val nightlyBuilds = !aurManaged && followsNightlyUpdates(Settings.shared.updateChannel, BuildConfig.APP_VERSION)
 
     LaunchedEffect(Unit) {
         if (!UiState.hasCheckedForUpdates) AppState.checkForUpdates()
@@ -97,60 +105,80 @@ fun UpdatesSettingsScreen(colorScheme: ColorScheme) {
             colorScheme = colorScheme,
             items =
                 buildList {
-                    add(
-                        Material3SettingsItem(
-                            icon = MetrolistIcons.Outlined.Refresh,
-                            title = {
-                                Text(
-                                    stringResource(
-                                        when {
-                                            UiState.isCheckingForUpdates -> Res.string.updates_checking
-                                            UiState.updateCheckFailed -> Res.string.updates_error
-                                            UiState.hasCheckedForUpdates && pending == null -> Res.string.updates_no_updates
-                                            else -> Res.string.updates_check
-                                        },
-                                    ),
-                                )
-                            },
-                            description = { Text(stringResource(Res.string.settings_check_releases_summary)) },
-                            enabled = !busy,
-                            onClick = { AppState.checkForUpdates() },
-                        ),
-                    )
-                    if (pending != null) {
+                    if (aurManaged) {
                         add(
                             Material3SettingsItem(
-                                icon = MetrolistIcons.Outlined.NewReleases,
-                                title = { Text(stringResource(Res.string.updates_available_title, pending.version)) },
-                                description = { Text(stringResource(Res.string.settings_release_overview)) },
-                                onClick = { expandedRelease = pending },
+                                icon = MetrolistIcons.Outlined.Info,
+                                title = { Text(stringResource(Res.string.updates_aur_managed_title, AUR_PACKAGE_NAME)) },
+                                description = { Text(stringResource(Res.string.updates_aur_managed_desc)) },
                             ),
                         )
                         add(
                             Material3SettingsItem(
-                                icon = MetrolistIcons.Outlined.Upgrade,
+                                icon = MetrolistIcons.AutoMirrored.Filled.OpenInNew,
+                                title = { Text(stringResource(Res.string.updates_aur_open_package)) },
+                                onClick = AppState::openAurPackage,
+                            ),
+                        )
+                    } else {
+                        add(
+                            Material3SettingsItem(
+                                icon = MetrolistIcons.Outlined.Refresh,
                                 title = {
                                     Text(
                                         stringResource(
                                             when {
-                                                UiState.updateManagerStarted -> Res.string.updates_installing_title
-                                                UiState.isDownloadingUpdate -> Res.string.update_downloading_manager
-                                                UiState.updateDownloadError != null -> Res.string.updates_retry
-                                                UiState.canInstallUpdate -> Res.string.updates_install
-                                                else -> Res.string.action_download
+                                                UiState.isCheckingForUpdates -> Res.string.updates_checking
+                                                UiState.updateCheckFailed -> Res.string.updates_error
+                                                UiState.hasCheckedForUpdates && pending == null -> Res.string.updates_no_updates
+                                                else -> Res.string.updates_check
                                             },
                                         ),
                                     )
                                 },
-                                description = UiState.updateDownloadError?.let { message -> { Text(message, color = colorScheme.error) } },
+                                description = { Text(stringResource(Res.string.settings_check_releases_summary)) },
                                 enabled = !busy,
-                                onClick = AppState::installUpdate,
+                                onClick = { AppState.checkForUpdates() },
                             ),
                         )
+                        if (pending != null) {
+                            add(
+                                Material3SettingsItem(
+                                    icon = MetrolistIcons.Outlined.NewReleases,
+                                    title = { Text(stringResource(Res.string.updates_available_title, pending.version)) },
+                                    description = { Text(stringResource(Res.string.settings_release_overview)) },
+                                    onClick = { expandedRelease = pending },
+                                ),
+                            )
+                            add(
+                                Material3SettingsItem(
+                                    icon = MetrolistIcons.Outlined.Upgrade,
+                                    title = {
+                                        Text(
+                                            stringResource(
+                                                when {
+                                                    UiState.updateManagerStarted -> Res.string.updates_installing_title
+                                                    UiState.isDownloadingUpdate -> Res.string.update_downloading_manager
+                                                    UiState.updateDownloadError != null -> Res.string.updates_retry
+                                                    UiState.canInstallUpdate -> Res.string.updates_install
+                                                    else -> Res.string.action_download
+                                                },
+                                            ),
+                                        )
+                                    },
+                                    description =
+                                        UiState.updateDownloadError?.let { message ->
+                                            { Text(message, color = colorScheme.error) }
+                                        },
+                                    enabled = !busy,
+                                    onClick = AppState::installUpdate,
+                                ),
+                            )
+                        }
                     }
                 },
         )
-        if (UiState.isCheckingForUpdates || UiState.isDownloadingUpdate) {
+        if (!aurManaged && (UiState.isCheckingForUpdates || UiState.isDownloadingUpdate)) {
             Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val downloadProgress = progress
                 if (UiState.isDownloadingUpdate && downloadProgress != null) {
@@ -171,44 +199,50 @@ fun UpdatesSettingsScreen(colorScheme: ColorScheme) {
             UpdateInfo(
                 version = displayForkVersion(BuildConfig.APP_VERSION),
                 details =
+                    if (aurManaged) {
+                        emptyList()
+                    } else {
+                        listOf(
+                            stringResource(Res.string.updates_last_check) to
+                                Settings.shared.lastUpdateCheckTimestamp
+                                    .takeIf { it > 0 }
+                                    ?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it)) }
+                                    .orEmpty(),
+                        )
+                    },
+            )
+        }
+        if (!aurManaged) {
+            Material3SettingsGroup(
+                title = stringResource(Res.string.general),
+                colorScheme = colorScheme,
+                items =
                     listOf(
-                        stringResource(Res.string.updates_last_check) to
-                            Settings.shared.lastUpdateCheckTimestamp
-                                .takeIf { it > 0 }
-                                ?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it)) }
-                                .orEmpty(),
+                        Material3SettingsItem(
+                            title = { Text(stringResource(Res.string.updates_auto_check)) },
+                            checked = Settings.shared.checkForUpdates,
+                            onClick = {
+                                Settings.shared.checkForUpdates = !Settings.shared.checkForUpdates
+                                if (Settings.shared.checkForUpdates) AppState.checkForUpdates()
+                            },
+                            trailingContent = { SettingsSwitch(checked = Settings.shared.checkForUpdates) },
+                        ),
+                        Material3SettingsItem(
+                            title = { Text(stringResource(Res.string.updates_notifications)) },
+                            checked = Settings.shared.updateNotifications,
+                            onClick = { Settings.shared.updateNotifications = !Settings.shared.updateNotifications },
+                            trailingContent = { SettingsSwitch(checked = Settings.shared.updateNotifications) },
+                        ),
+                        Material3SettingsItem(
+                            title = { Text(stringResource(Res.string.updates_nightly_builds)) },
+                            description = { Text(stringResource(Res.string.updates_nightly_builds_desc)) },
+                            checked = nightlyBuilds,
+                            onClick = { AppState.setFollowNightlyUpdates(!nightlyBuilds) },
+                            trailingContent = { SettingsSwitch(checked = nightlyBuilds) },
+                        ),
                     ),
             )
         }
-        Material3SettingsGroup(
-            title = stringResource(Res.string.general),
-            colorScheme = colorScheme,
-            items =
-                listOf(
-                    Material3SettingsItem(
-                        title = { Text(stringResource(Res.string.updates_auto_check)) },
-                        checked = Settings.shared.checkForUpdates,
-                        onClick = {
-                            Settings.shared.checkForUpdates = !Settings.shared.checkForUpdates
-                            if (Settings.shared.checkForUpdates) AppState.checkForUpdates()
-                        },
-                        trailingContent = { SettingsSwitch(checked = Settings.shared.checkForUpdates) },
-                    ),
-                    Material3SettingsItem(
-                        title = { Text(stringResource(Res.string.updates_notifications)) },
-                        checked = Settings.shared.updateNotifications,
-                        onClick = { Settings.shared.updateNotifications = !Settings.shared.updateNotifications },
-                        trailingContent = { SettingsSwitch(checked = Settings.shared.updateNotifications) },
-                    ),
-                    Material3SettingsItem(
-                        title = { Text(stringResource(Res.string.updates_nightly_builds)) },
-                        description = { Text(stringResource(Res.string.updates_nightly_builds_desc)) },
-                        checked = nightlyBuilds,
-                        onClick = { AppState.setFollowNightlyUpdates(!nightlyBuilds) },
-                        trailingContent = { SettingsSwitch(checked = nightlyBuilds) },
-                    ),
-                ),
-        )
         if (UiState.updateReleases.isNotEmpty()) {
             Material3SettingsGroup(
                 title = stringResource(Res.string.updates_changelogs),
@@ -250,7 +284,7 @@ fun UpdatesSettingsScreen(colorScheme: ColorScheme) {
                                 }
                             },
                     )
-                    GitHubMarkdown(release.body.orEmpty())
+                    GitHubMarkdown(forkReleaseNotes(release.body.orEmpty()))
                 }
             },
             confirmButton = {
@@ -262,7 +296,7 @@ fun UpdatesSettingsScreen(colorScheme: ColorScheme) {
             dismissButton = {
                 TextButton(onClick = {
                     AppState.openUpdateRelease(release)
-                }, shapes = ButtonDefaults.shapes()) { Text(stringResource(Res.string.action_download)) }
+                }, shapes = ButtonDefaults.shapes()) { Text(stringResource(Res.string.updates_open_release_page)) }
             },
         )
     }

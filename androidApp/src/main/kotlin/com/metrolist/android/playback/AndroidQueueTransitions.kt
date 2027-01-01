@@ -70,6 +70,37 @@ internal fun AndroidPlaybackPlayer.isMixingPair(
 /** Whether [song] can be one side of a blend. */
 internal fun AndroidPlaybackPlayer.isMixing(song: SongItem): Boolean = isMixingPair(song, song)
 
+internal data class AndroidUncensorChoiceSnapshot(
+    val songId: String,
+    val replacementEnabled: Boolean,
+    val autoStream: Boolean,
+    val folder: String,
+    val excludedForSession: Boolean,
+    val rulePresent: Boolean,
+    val ruleValue: String?,
+    val replacementSelected: Boolean,
+    val profileId: String?,
+)
+
+internal fun androidUncensorChoiceSnapshot(
+    song: SongItem,
+    resource: PlaybackResource,
+): AndroidUncensorChoiceSnapshot {
+    val rules = AndroidLocalUncensor.rules()
+    val hasRule = rules.containsKey(song.id)
+    return AndroidUncensorChoiceSnapshot(
+        songId = song.id,
+        replacementEnabled = Settings.shared.localUncensorEnabled,
+        autoStream = Settings.shared.localUncensorAutoStream,
+        folder = Settings.shared.localUncensorFolder,
+        excludedForSession = AndroidLocalUncensor.isExcludedForSession(song.id),
+        rulePresent = hasRule,
+        ruleValue = if (hasRule) rules[song.id] else null,
+        replacementSelected = resource.isUncensorReplacement(),
+        profileId = resource.profileId,
+    )
+}
+
 internal class AndroidQueueTransitions(
     private val player: AndroidPlaybackPlayer,
     private val scope: CoroutineScope,
@@ -124,6 +155,7 @@ internal class AndroidQueueTransitions(
     private var nextTrackPreloadExpectedInstanceId = 0L
     private var nextTrackPreloadAudioQuality: String? = null
     private var nextTrackPreloadAttempt: NextTrackPreloadAttempt? = null
+    private var nextTrackPreloadUncensorChoice: AndroidUncensorChoiceSnapshot? = null
 
     /** An attempt whose blend went wrong mid-swap, so preparing it again keeps to the plain preload. */
     private var plainOnlyAttempt: NextTrackPreloadAttempt? = null
@@ -588,11 +620,13 @@ internal class AndroidQueueTransitions(
             onFailure = preloadFailureHandler(prepared, playbackSong, wantNextVideo),
         )
 
+        var preloadedChoice = androidUncensorChoiceSnapshot(playbackSong, resource)
         var token = prepare(resource, playbackPositionMs)
         if (token == null && playbackSong.id != nextSong.id) {
             playbackSong = sourceSong
             playbackPositionMs = 0L
             resource = cachedAudio ?: fetchPlaybackResource(playbackSong, wantNextVideo, false) ?: return false
+            preloadedChoice = androidUncensorChoiceSnapshot(playbackSong, resource)
             token = prepare(resource, playbackPositionMs)
         }
         val preparedToken = token ?: return false
@@ -604,6 +638,7 @@ internal class AndroidQueueTransitions(
         nextTrackPreloadResource = resource
         nextTrackPreloadSong = playbackSong
         nextTrackPreloadSourceSong = sourceSong
+        nextTrackPreloadUncensorChoice = preloadedChoice
         nextTrackPreloadExpectedInstanceId = trigger.currentPlaybackInstanceId
         nextTrackPreloadAudioQuality = preloadAudioQuality.takeIf { it == Settings.shared.audioQuality }
         if (wantNextVideo || playbackPositionMs != 0L || !isMixing(player.currentSong.value, nextSong)) return true
@@ -791,6 +826,7 @@ internal class AndroidQueueTransitions(
         nextTrackPreloadSourceSong = null
         nextTrackPreloadExpectedInstanceId = 0L
         nextTrackPreloadAudioQuality = null
+        nextTrackPreloadUncensorChoice = null
         if (resetAttempt) {
             nextTrackPreloadAttempt = null
             plainOnlyAttempt = null
@@ -871,6 +907,7 @@ internal class AndroidQueueTransitions(
                     nextTrackPreloadSourceSong = null
                     nextTrackPreloadExpectedInstanceId = 0L
                     nextTrackPreloadAttempt = null
+                    nextTrackPreloadUncensorChoice = null
                     isCrossfading = false
                     crossfadeJob = null
                     return@launch
@@ -946,6 +983,7 @@ internal class AndroidQueueTransitions(
                     nextTrackPreloadSourceSong = null
                     nextTrackPreloadExpectedInstanceId = 0L
                     nextTrackPreloadAttempt = null
+                    nextTrackPreloadUncensorChoice = null
                 } else {
                     crossfadeController.cancel()
                     advanceAfterAbort = crossfadeCompletionGuard.takeConsumedCompletion()
@@ -1122,20 +1160,31 @@ internal class AndroidQueueTransitions(
         nextTrackPreloadExpectedInstanceId = 0L
         nextTrackPreloadAudioQuality = null
         nextTrackPreloadAttempt = null
+        nextTrackPreloadUncensorChoice = null
         if (swapped) crossfadeController.cancel() else player.cancelNext()
         return swapped
+    }
+
+    private fun preloadedUncensorChoiceCurrent(): Boolean {
+        val snapshot = nextTrackPreloadUncensorChoice ?: return true
+        val resource = nextTrackPreloadResource ?: return false
+        val song =
+            listOfNotNull(nextTrackPreloadSong, nextTrackPreloadSourceSong)
+                .firstOrNull { it.id == snapshot.songId } ?: return false
+        return androidUncensorChoiceSnapshot(song, resource) == snapshot
     }
 
     private fun isPreloadedPlaybackModeCurrent(): Boolean {
         val sourceSong = nextTrackPreloadSourceSong ?: return false
         if (SoundProof.matches(sourceSong) || nextTrackPreloadSong?.let { SoundProof.matches(it) } == true) return false
         val attempt = nextTrackPreloadAttempt ?: return false
-        return isQueuePlaybackModeCurrent(
-            song = sourceSong,
-            requestedWantVideo = attempt.wantVideo,
-            currentVideoViewerVisible = Settings.shared.videoViewerVisible,
-            videoPlaybackEnabled = Settings.shared.musicVideoPlaybackEnabled,
-        )
+        return preloadedUncensorChoiceCurrent() &&
+            isQueuePlaybackModeCurrent(
+                song = sourceSong,
+                requestedWantVideo = attempt.wantVideo,
+                currentVideoViewerVisible = Settings.shared.videoViewerVisible,
+                videoPlaybackEnabled = Settings.shared.musicVideoPlaybackEnabled,
+            )
     }
 
     private fun preloadedQueueSongForPromotion(): SongItem? {

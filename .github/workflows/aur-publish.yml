@@ -8,6 +8,11 @@ on:
         required: false
         type: boolean
         default: false
+      commit:
+        description: Immutable commit SHA to build and publish (defaults to the dispatched ref)
+        required: false
+        type: string
+        default: ''
   push:
     branches: [main]
     paths:
@@ -60,11 +65,15 @@ jobs:
       aur_pkgrel: ${{ steps.state.outputs.aur_pkgrel }}
       asset_name: ${{ steps.state.outputs.asset_name }}
       release_tag: ${{ steps.state.outputs.release_tag }}
+      commit: ${{ steps.state.outputs.commit }}
+      skip: ${{ steps.state.outputs.skip }}
     steps:
       - name: Enforce publication guard
         shell: bash
         env:
           DRY_RUN: ${{ inputs.dry_run || false }}
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           REF: ${{ github.ref }}
         run: |
@@ -74,10 +83,22 @@ jobs:
             echo "::error::Refusing to publish from ${REPOSITORY}@${REF}: AUR publication requires relaxxx89/Metrolist-Anticensor on refs/heads/main. Run workflow_dispatch with dry_run=true to test another ref or fork." >&2
             exit 1
           fi
+          if [[ -n "$EXPECTED_COMMIT" && ! "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit input must be a full 40-character lowercase commit SHA." >&2
+            exit 1
+          fi
+          if [[ "$DRY_RUN" != "true" && -n "$EXPECTED_COMMIT" ]]; then
+            comparison_status="$(gh api "repos/${REPOSITORY}/compare/${EXPECTED_COMMIT}...main" --jq .status)"
+            if [[ "$comparison_status" != "identical" && "$comparison_status" != "ahead" ]]; then
+              echo "::error::commit ${EXPECTED_COMMIT} is not reachable from main (compare status: ${comparison_status})." >&2
+              exit 1
+            fi
+          fi
 
       - name: Check out version and AUR recipe
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
           sparse-checkout: |
             gradle.properties
@@ -87,9 +108,16 @@ jobs:
         id: state
         shell: bash
         env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          EXPECTED_COMMIT: ${{ inputs.commit }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          source_sha="$(git rev-parse HEAD)"
+          if [[ -n "$EXPECTED_COMMIT" && "$source_sha" != "$EXPECTED_COMMIT" ]]; then
+            echo "::error::Checked out commit ${source_sha} does not match expected commit ${EXPECTED_COMMIT}." >&2
+            exit 1
+          fi
           version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Unexpected appVersion in gradle.properties: ${version:-<empty>}" >&2
@@ -110,6 +138,32 @@ jobs:
           if [[ ! "$aur_pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$aur_pkgrel" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::Could not read pkgver/pkgrel from the AUR PKGBUILD (pkgver='${aur_pkgver}', pkgrel='${aur_pkgrel}')." >&2
             exit 1
+          fi
+          published_source_sha="$(sed -nE 's/^# metrolist-source-commit: ([0-9a-f]{40})$/\1/p' "$pkgbuild" | head -n 1)"
+          if [[ "$DRY_RUN" != "true" && "$published_source_sha" == "$source_sha" ]]; then
+            {
+              echo "version=${version}"
+              echo "commit=${source_sha}"
+              echo "skip=true"
+            } >> "$GITHUB_OUTPUT"
+            echo "Source commit ${source_sha} is already published to AUR; skipping."
+            exit 0
+          fi
+          if [[ "$DRY_RUN" != "true" && -n "$published_source_sha" ]]; then
+            if ! comparison_status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${source_sha}...${published_source_sha}" --jq .status 2>"$tmp/stale-error")"; then
+              cat "$tmp/stale-error" >&2
+              echo "::error::Could not compare source commit ${source_sha} with published AUR source commit ${published_source_sha}; refusing to publish." >&2
+              exit 1
+            fi
+            if [[ "$comparison_status" == "ahead" ]]; then
+              {
+                echo "version=${version}"
+                echo "commit=${source_sha}"
+                echo "skip=true"
+              } >> "$GITHUB_OUTPUT"
+              echo "Published AUR source commit ${published_source_sha} is newer than ${source_sha}; skipping."
+              exit 0
+            fi
           fi
 
           if [[ "$aur_pkgver" == "$version" ]]; then
@@ -160,11 +214,14 @@ jobs:
             echo "aur_pkgrel=${aur_pkgrel}"
             echo "asset_name=${asset_name}"
             echo "release_tag=${AUR_RELEASE_TAG}"
+            echo "commit=${source_sha}"
+            echo "skip=false"
           } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build Linux AppImage
     needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
@@ -184,7 +241,7 @@ jobs:
       - name: Check out the triggering commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.resolve.outputs.commit }}
           submodules: recursive
           persist-credentials: false
 
@@ -206,7 +263,7 @@ jobs:
         shell: bash
         env:
           CARGO_BUILD_JOBS: 2
-        run: ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false
+        run: ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false "-PappVersion=${APP_VERSION}+aur.${PKGREL}"
 
       - name: Collect and checksum AppImage
         id: package
@@ -246,6 +303,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ASSET_PATH: ${{ steps.package.outputs.path }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
@@ -254,7 +312,7 @@ jobs:
             if grep -qE 'HTTP 404|Not Found' "$tmp/release-error"; then
               gh release create "$RELEASE_TAG" \
                 --prerelease --latest=false \
-                --target "$GITHUB_SHA" \
+                --target "$SOURCE_COMMIT" \
                 --title "AUR rolling assets" \
                 --notes "Rolling storage for metrolist-anticensor-bin AppImage assets. Published assets are never overwritten or deleted."
             else
@@ -268,6 +326,7 @@ jobs:
   publish-aur:
     name: Publish metrolist-anticensor-bin to AUR
     needs: [resolve, build]
+    if: needs.resolve.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     timeout-minutes: 15
@@ -288,14 +347,20 @@ jobs:
       - name: Check out the AUR recipe template
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
           sparse-checkout: aur/anticensor
 
       - name: Render and verify the PKGBUILD
         shell: bash
+        env:
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
+          if [[ ! "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Resolved source commit is invalid: ${SOURCE_COMMIT:-<empty>}." >&2
+            exit 1
+          fi
           work="$GITHUB_WORKSPACE/aur-build"
           rm -rf "$work"
           mkdir -p "$work"
@@ -306,6 +371,7 @@ jobs:
             -e "s|@SHA256@|$SHA256|g" \
             -e "s|@RELEASE_TAG@|$RELEASE_TAG|g" \
             aur/anticensor/PKGBUILD.in > "$work/PKGBUILD"
+          printf '\n# metrolist-source-commit: %s\n' "$SOURCE_COMMIT" >> "$work/PKGBUILD"
           if grep -nE '@[A-Z0-9_]+@' "$work/PKGBUILD"; then
             echo "::error::Unresolved placeholder in rendered PKGBUILD." >&2
             exit 1
@@ -328,6 +394,7 @@ jobs:
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           DRY_RUN: ${{ inputs.dry_run || false }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
           work="$GITHUB_WORKSPACE/aur-build"
@@ -386,14 +453,16 @@ jobs:
             fi
 
             if [[ "$current_pkgver" == "$VERSION" && "$current_pkgrel" == "$PKGREL" && "$current_sha" == "$SHA256" ]]; then
-              echo "metrolist-anticensor-bin ${VERSION}-${PKGREL} with this AppImage checksum is already published."
-              exit 0
-            fi
-
-            comparison="$(vercmp "${VERSION}-${PKGREL}" "${current_pkgver}-${current_pkgrel}")"
-            if (( comparison <= 0 )); then
-              echo "::error::Refusing to publish ${VERSION}-${PKGREL} over AUR version ${current_pkgver}-${current_pkgrel}." >&2
-              exit 1
+              if grep -Fxq "# metrolist-source-commit: ${SOURCE_COMMIT}" aur-repo/PKGBUILD; then
+                echo "metrolist-anticensor-bin ${VERSION}-${PKGREL} with this AppImage checksum is already published."
+                exit 0
+              fi
+            else
+              comparison="$(vercmp "${VERSION}-${PKGREL}" "${current_pkgver}-${current_pkgrel}")"
+              if (( comparison <= 0 )); then
+                echo "::error::Refusing to publish ${VERSION}-${PKGREL} over AUR version ${current_pkgver}-${current_pkgrel}." >&2
+                exit 1
+              fi
             fi
 
             install -m644 "$work/PKGBUILD" aur-repo/PKGBUILD

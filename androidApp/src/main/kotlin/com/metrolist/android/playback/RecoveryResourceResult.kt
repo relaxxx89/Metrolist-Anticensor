@@ -9,6 +9,7 @@ import com.metrolist.shared.playback.PlaybackFailureClassifier
 import com.metrolist.shared.playback.PlaybackRecoveryAction
 import com.metrolist.shared.playback.PlaybackRecoveryBudget
 import com.metrolist.shared.playback.PlaybackRecoveryPolicy
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.playbackAudioQuality
 import com.metrolist.shared.youtube.playback.PlaybackNetworkStateStore
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -22,7 +23,31 @@ internal data class RecoveryResourceResult(
     val resource: PlaybackResource?,
     val budget: PlaybackRecoveryBudget,
     val failure: Throwable? = null,
+    val replacementRefreshAttempted: Boolean = false,
+    val replacementFallback: Boolean = false,
 )
+
+internal fun shouldNotifyUncensorOriginalFallback(
+    replacementEnabled: Boolean,
+    excludedForSession: Boolean,
+    explicitlyExcludedByRule: Boolean,
+): Boolean = replacementEnabled && !excludedForSession && !explicitlyExcludedByRule
+
+internal fun usableRefreshedReplacement(
+    failed: PlaybackResource?,
+    candidate: PlaybackResource?,
+    sourceSong: SongItem,
+    allowSameUrl: Boolean = false,
+): PlaybackResource? {
+    if (failed == null || candidate == null) return null
+    if (!failed.isUncensorReplacement() || !candidate.isUncensorReplacement()) return null
+    if (failed.videoId != sourceSong.id || candidate.videoId != sourceSong.id) return null
+    val sameUrl = candidate.url == failed.url && candidate.profileId == failed.profileId
+    val localUrl =
+        failed.url.startsWith("content://") || failed.url.startsWith("file:") || failed.url.startsWith("${LegacyAudioFile.SCHEME}:")
+    if (sameUrl && (!allowSameUrl || localUrl)) return null
+    return candidate
+}
 
 internal suspend fun recoverPlaybackResource(
     streamResolver: StreamResolver,
@@ -38,6 +63,8 @@ internal suspend fun recoverPlaybackResource(
     positionMs: Long = 0L,
     excludedProfiles: Set<String> = emptySet(),
     category: PlaybackFailureCategory = PlaybackFailureClassifier.fromThrowable(failure),
+    replacementRefresh: (suspend () -> PlaybackResource?)? = null,
+    replacementRefreshAllowed: Boolean = true,
 ): RecoveryResourceResult {
     val localSong = sourceSong.isLocal || videoId.startsWith("local_")
     val failedLocalResource =
@@ -67,13 +94,9 @@ internal suspend fun recoverPlaybackResource(
     }
     if (budget.requestsRemaining <= 0) return RecoveryResourceResult(null, budget)
 
-    when (action) {
-        PlaybackRecoveryAction.REFRESH_TOKEN -> streamResolver.invalidateAttestation()
-        PlaybackRecoveryAction.RELOAD_PLAYER_CONFIG -> streamResolver.refreshPlayerConfigAfterStreamRejection()
-        PlaybackRecoveryAction.INVALIDATE_NETWORK -> streamResolver.invalidateNetworkScope(PlaybackNetworkStateStore.current)
-        else -> Unit
+    if (action == PlaybackRecoveryAction.INVALIDATE_NETWORK) {
+        streamResolver.invalidateNetworkScope(PlaybackNetworkStateStore.current)
     }
-
     if (
         !failedLocalResource && action == PlaybackRecoveryAction.INVALIDATE_NETWORK && retryNetworkResource &&
         currentResource?.expiresAt?.let { it > now } == true
@@ -81,7 +104,55 @@ internal suspend fun recoverPlaybackResource(
         return RecoveryResourceResult(currentResource, budget)
     }
 
-    val nextBudget = budget.consumeRequest()
+    var workingBudget = budget
+    var replacementRefreshAttempted = false
+    val failedReplacement = currentResource?.takeIf { it.isUncensorReplacement() }
+    if (
+        failedReplacement != null && replacementRefresh != null && replacementRefreshAllowed &&
+        workingBudget.requestsRemaining > 1
+    ) {
+        workingBudget = workingBudget.consumeRequest()
+        replacementRefreshAttempted = true
+        val refreshed =
+            try {
+                withContext(Dispatchers.IO) { replacementRefresh() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        val usable =
+            usableRefreshedReplacement(
+                failed = failedReplacement,
+                candidate = refreshed,
+                sourceSong = sourceSong,
+                allowSameUrl =
+                    category == PlaybackFailureCategory.NETWORK ||
+                        action == PlaybackRecoveryAction.INVALIDATE_NETWORK,
+            )
+        if (usable != null) {
+            return RecoveryResourceResult(
+                resource = usable,
+                budget = workingBudget,
+                replacementRefreshAttempted = true,
+            )
+        }
+    }
+    val replacementFallback = failedReplacement != null
+    when (action) {
+        PlaybackRecoveryAction.REFRESH_TOKEN -> streamResolver.invalidateAttestation()
+        PlaybackRecoveryAction.RELOAD_PLAYER_CONFIG -> streamResolver.refreshPlayerConfigAfterStreamRejection()
+        else -> Unit
+    }
+    if (workingBudget.requestsRemaining <= 0) {
+        return RecoveryResourceResult(
+            resource = null,
+            budget = workingBudget,
+            replacementRefreshAttempted = replacementRefreshAttempted,
+            replacementFallback = replacementFallback,
+        )
+    }
+    val nextBudget = workingBudget.consumeRequest()
     val excluded =
         excludedProfiles + PlaybackRecoveryPolicy.recoveryExclusions(category, currentResource, positionMs, action)
     val retryHints =
@@ -108,14 +179,25 @@ internal suspend fun recoverPlaybackResource(
                     )
                 }
             }
-        RecoveryResourceResult(resource, nextBudget)
+        RecoveryResourceResult(
+            resource = resource,
+            budget = nextBudget,
+            replacementRefreshAttempted = replacementRefreshAttempted,
+            replacementFallback = replacementFallback,
+        )
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         RecoveryResourceResult(
-            PlaybackRecoveryPolicy.retainCurrentResourceAfterFailedRefresh(action, currentResource.takeUnless { failedLocalResource }),
-            nextBudget,
-            e,
+            resource =
+                PlaybackRecoveryPolicy.retainCurrentResourceAfterFailedRefresh(
+                    action,
+                    currentResource.takeUnless { failedLocalResource },
+                ),
+            budget = nextBudget,
+            failure = e,
+            replacementRefreshAttempted = replacementRefreshAttempted,
+            replacementFallback = replacementFallback,
         )
     }
 }

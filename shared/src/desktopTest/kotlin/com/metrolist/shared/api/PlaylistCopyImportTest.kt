@@ -14,6 +14,7 @@ import com.metrolist.shared.playlistimport.PlaylistImportManager.TrackResolution
 import com.metrolist.shared.playlistimport.UnifiedPlaylistImporter
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.vkimport.VkCollection
+import com.metrolist.shared.vkimport.VkReview
 import com.metrolist.shared.vkimport.VkTransfer
 import com.russhwolf.settings.MapSettings
 import io.ktor.client.HttpClient
@@ -26,6 +27,7 @@ import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -558,6 +560,231 @@ class PlaylistCopyImportTest {
                 assertEquals(2, creates)
                 assertEquals(ids, destinationSongs.getValue("PL2"))
                 assertEquals(ids, database.dao().playlistSongMaps(ordered.id, 0).map { it.songId })
+
+                val cancelledName = "Cancelled"
+                val cancelledReview = transfer.analyze(collections, cancelledName) { _, _ -> }
+                val createsBeforeCancel = creates
+                assertFailsWith<CancellationException> {
+                    transfer.save(cancelledReview, emptyMap()) { done, _ ->
+                        if (done == 1) throw CancellationException("Planned interruption")
+                    }
+                }
+                assertEquals(createsBeforeCancel + 1, creates)
+                val cancelledRemoteId = "PL${createsBeforeCancel + 1}"
+                assertEquals(listOf("vid-one"), destinationSongs.getValue(cancelledRemoteId))
+                val cancelled = requireNotNull(database.dao().findPlaylistByName(cancelledName))
+                assertEquals(listOf("vid-one"), database.dao().playlistSongMaps(cancelled.id, 0).map { it.songId })
+
+                val cancelledRetry = transfer.save(cancelledReview, emptyMap()) { _, _ -> }
+                assertEquals(2, cancelledRetry.saved)
+                assertEquals(1, cancelledRetry.playlists)
+                assertEquals(createsBeforeCancel + 1, creates)
+                assertEquals(ids, destinationSongs.getValue(cancelledRemoteId))
+                assertEquals(cancelled.id, requireNotNull(database.dao().findPlaylistByName(cancelledName)).id)
+                assertEquals(ids, database.dao().playlistSongMaps(cancelled.id, 0).map { it.songId })
+
+                // A review stays bound to its session: after an account change a retry writes nothing.
+                tube.cookie = "SAPISID=other-account"
+                assertFailsWith<CancellationException> { transfer.save(cancelledReview, emptyMap()) { _, _ -> } }
+                assertEquals(createsBeforeCancel + 1, creates)
+                assertEquals(ids, destinationSongs.getValue(cancelledRemoteId))
+                assertEquals(ids, database.dao().playlistSongMaps(cancelled.id, 0).map { it.songId })
+            } finally {
+                Settings.replaceSharedForTest(null)
+                tube.close()
+                client.close()
+                database.close()
+                Files.deleteIfExists(path)
+            }
+        }
+
+    @Test
+    fun vkSaveIsolatesDivergentPlansAndServerEditsAndReconcilesDelayedAdds() =
+        runBlocking {
+            val path = Files.createTempFile("vk-divergence", ".db")
+            Files.deleteIfExists(path)
+            val database = getDatabaseBuilder(path.toFile()).build()
+            val rows =
+                listOf(
+                    CsvTrack("Title one", "Example", "vid-one"),
+                    CsvTrack("Title two", "Example", "vid-two"),
+                    CsvTrack("Title last", "Example", "vid-last"),
+                )
+            val collections = listOf(VkCollection("a", "A", rows))
+            val destinationSongs = linkedMapOf<String, MutableList<String>>()
+            val destinationNames = mutableMapOf<String, String>()
+            val ambiguousTwo = AtomicBoolean(true)
+            val failLast = AtomicBoolean(false)
+            val pendingMisses = AtomicInteger()
+            val vidTwoAdds = AtomicInteger()
+            var creates = 0
+            val client =
+                HttpClient(
+                    MockEngine { request ->
+                        val bodyText = (request.body as? TextContent)?.text.orEmpty()
+                        val bodyJson = runCatching { Json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
+                        val actions = bodyJson?.get("actions")?.jsonArray
+                        val browseId = bodyJson?.get("browseId")?.jsonPrimitive?.content
+                        val title = bodyJson?.get("title")?.jsonPrimitive?.content
+                        val response =
+                            when {
+                                request.url.toString().contains("playlist/create") || title != null -> {
+                                    val id = "PL${++creates}"
+                                    destinationSongs[id] = mutableListOf()
+                                    destinationNames[id] = title.orEmpty()
+                                    """{"playlistId":"VL$id"}"""
+                                }
+
+                                actions == null && rows.any { row -> row.videoId?.let { it in bodyText } == true } -> {
+                                    val id = rows.first { row -> row.videoId?.let { it in bodyText } == true }.videoId
+                                    """{"queueDatas":[{"content":{"playlistPanelVideoRenderer":{
+                                        "videoId":"$id","title":{"runs":[{"text":"Title $id"}]}
+                                    }}}]}"""
+                                }
+
+                                browseId?.removePrefix("VL") in destinationSongs -> {
+                                    val id = browseId!!.removePrefix("VL")
+                                    val songs = destinationSongs.getValue(id)
+                                    val stale = pendingMisses.getAndUpdate { if (it > 0) it - 1 else 0 } > 0
+                                    playlist(if (stale) songs.filterNot { it == "vid-two" } else songs)
+                                }
+
+                                actions != null -> {
+                                    val id =
+                                        bodyJson
+                                            .getValue("playlistId")
+                                            .jsonPrimitive.content
+                                            .removePrefix("VL")
+                                    val songs = destinationSongs.getValue(id)
+                                    var failed = false
+                                    for (element in actions) {
+                                        val action = element.jsonObject
+                                        if (action["action"]?.jsonPrimitive?.content == "ACTION_ADD_VIDEO") {
+                                            val added = requireNotNull(action["addedVideoId"]).jsonPrimitive.content
+                                            if (added == "vid-two") vidTwoAdds.incrementAndGet()
+                                            when {
+                                                added == "vid-two" && ambiguousTwo.getAndSet(false) -> {
+                                                    songs += added
+                                                    pendingMisses.set(1)
+                                                    failed = true
+                                                }
+
+                                                added == "vid-last" && failLast.getAndSet(false) -> {
+                                                    failed = true
+                                                }
+
+                                                else -> {
+                                                    songs += added
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (failed) """{"status":"STATUS_FAILED"}""" else """{"status":"STATUS_SUCCEEDED"}"""
+                                }
+
+                                else -> {
+                                    error("Unexpected request ${request.url}: $bodyText")
+                                }
+                            }
+                        respond(response, headers = headersOf(HttpHeaders.ContentType, "application/json"))
+                    },
+                ) { install(ContentNegotiation) { json() } }
+            val tube = InnerTube(client, retryDelay = {}).apply { cookie = "SAPISID=test" }
+            Settings.replaceSharedForTest(Settings(MapSettings()))
+            try {
+                val manager = PlaylistImportManager(database, YouTubeRepository(tube))
+                val transfer = VkTransfer(manager)
+                val analyzed = transfer.analyze(collections, "Combined") { _, _ -> }
+                val middle = rows[1]
+                val pick1 = analyzed.resolution.matches[1].second
+                val pick2 = pick1.copy(id = "other-two")
+                val pick3 = pick1.copy(id = "third-two")
+                val options = mapOf(middle to listOf(pick1, pick2, pick3))
+
+                fun review(name: String) =
+                    VkReview(2, options, emptyList(), emptyList(), collections, name, analyzed.resolution, null, null)
+
+                fun remoteFor(name: String): List<List<String>> =
+                    destinationSongs.filterKeys { destinationNames[it] == name }.values.map { it.toList() }
+
+                suspend fun localFor(name: String): List<List<String>> =
+                    database.dao().allPlaylists().first().filter { it.name == name }.map { playlist ->
+                        database.dao().playlistSongMaps(playlist.id, 0).map { it.songId }
+                    }
+
+                val combinedReview = review("Combined")
+                val delayed = transfer.save(combinedReview, mapOf(middle to pick1)) { _, _ -> }
+                assertEquals(3, delayed.saved)
+                assertEquals(1, delayed.playlists)
+                assertEquals(1, vidTwoAdds.get())
+                assertEquals(listOf("vid-one", "vid-two", "vid-last"), remoteFor("Combined").single())
+                assertEquals(listOf("vid-one", "vid-two", "vid-last"), localFor("Combined").single())
+
+                // Unchanged retry of the same review, with the first read lagging behind:
+                // neither the destination check nor the write snapshot may re-add vid-two.
+                pendingMisses.set(1)
+                val unchangedRetry = transfer.save(combinedReview, mapOf(middle to pick1)) { _, _ -> }
+                assertEquals(3, unchangedRetry.saved)
+                assertEquals(1, vidTwoAdds.get())
+                assertEquals(listOf("vid-one", "vid-two", "vid-last"), remoteFor("Combined").single())
+                assertEquals(listOf("vid-one", "vid-two", "vid-last"), localFor("Combined").single())
+
+                val remoteCombinedId = destinationNames.entries.single { it.value == "Combined" }.key
+                destinationSongs.getValue(remoteCombinedId).removeAt(0)
+                val diverged = transfer.save(combinedReview, mapOf(middle to pick1)) { _, _ -> }
+                assertEquals(3, diverged.saved)
+                val combinedRemote = remoteFor("Combined")
+                assertEquals(2, combinedRemote.size)
+                assertTrue(listOf("vid-two", "vid-last") in combinedRemote)
+                assertTrue(listOf("vid-one", "vid-two", "vid-last") in combinedRemote)
+                val combinedLocal = localFor("Combined")
+                assertEquals(2, combinedLocal.size)
+                assertTrue(combinedLocal.all { it == listOf("vid-one", "vid-two", "vid-last") })
+
+                // Editing the isolated replacement remotely must isolate again, never overwrite it.
+                val isolatedId =
+                    destinationNames.entries
+                        .single { it.value == "Combined" && destinationSongs.getValue(it.key) == listOf("vid-one", "vid-two", "vid-last") }
+                        .key
+                destinationSongs.getValue(isolatedId).removeAt(0)
+                val divergedAgain = transfer.save(combinedReview, mapOf(middle to pick1)) { _, _ -> }
+                assertEquals(3, divergedAgain.saved)
+                val combinedRemoteAgain = remoteFor("Combined")
+                assertEquals(3, combinedRemoteAgain.size)
+                assertEquals(2, combinedRemoteAgain.count { it == listOf("vid-two", "vid-last") })
+                assertEquals(1, combinedRemoteAgain.count { it == listOf("vid-one", "vid-two", "vid-last") })
+                val combinedLocalAgain = localFor("Combined")
+                assertEquals(3, combinedLocalAgain.size)
+                assertTrue(combinedLocalAgain.all { it == listOf("vid-one", "vid-two", "vid-last") })
+
+                for (
+                (name, retryChoices, expected) in
+                listOf(
+                    Triple("Repick", mapOf(middle to pick2), listOf("vid-one", "other-two", "vid-last")),
+                    Triple("Third", mapOf(middle to pick3), listOf("vid-one", "third-two", "vid-last")),
+                    Triple("Skip", emptyMap<CsvTrack, SongItem>(), listOf("vid-one", "vid-last")),
+                )
+                ) {
+                    val namedReview = review(name)
+                    failLast.set(true)
+                    assertFailsWith<PlaylistImportManager.IncompleteImportException> {
+                        transfer.save(namedReview, mapOf(middle to pick1)) { _, _ -> }
+                    }
+                    assertEquals(listOf(listOf("vid-one", "vid-two")), remoteFor(name))
+                    assertEquals(listOf(listOf("vid-one", "vid-two")), localFor(name))
+                    failLast.set(false)
+                    val retried = transfer.save(namedReview, retryChoices) { _, _ -> }
+                    assertEquals(expected.size, retried.saved)
+                    assertEquals(1, retried.playlists)
+                    val remote = remoteFor(name)
+                    assertEquals(2, remote.size)
+                    assertTrue(listOf("vid-one", "vid-two") in remote)
+                    assertTrue(expected in remote)
+                    val local = localFor(name)
+                    assertEquals(2, local.size)
+                    assertTrue(listOf("vid-one", "vid-two") in local)
+                    assertTrue(expected in local)
+                }
             } finally {
                 Settings.replaceSharedForTest(null)
                 tube.close()

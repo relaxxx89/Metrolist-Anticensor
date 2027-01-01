@@ -20,6 +20,7 @@ import com.metrolist.shared.network.HttpFailureLog
 import com.metrolist.shared.network.sharedHttpEngine
 import com.metrolist.shared.network.sharedHttpTransportHandlesFailures
 import com.metrolist.shared.playback.downloadSabrAudio
+import com.metrolist.shared.playback.hasIntactStoredAudio
 import com.metrolist.shared.playback.playbackAudioQuality
 import com.metrolist.shared.repository.LyricsRepository
 import com.metrolist.shared.settings.Settings
@@ -729,7 +730,7 @@ object DownloadManager {
     private fun getDownloadMetadata(songId: String): DownloadedFile? = _downloadedFiles.value.find { it.songId == songId }
 
     internal fun availableDownloadAudio(metadata: DownloadedFile): File? =
-        safePersistedFile(metadata.audioFilePath)?.takeIf { it.isFile && it.length() >= MIN_AUDIO_BYTES }
+        safePersistedFile(metadata.audioFilePath)?.takeIf { hasIntactStoredAudio(it, null) }
 
     fun getLocalAudioPath(songId: String): String? = getDownloadMetadata(songId)?.let(::availableDownloadAudio)?.absolutePath
 

@@ -17,6 +17,7 @@ import com.metrolist.desktop.update.GitHubDesktopRelease
 import com.metrolist.desktop.update.desktopUpdateCheckIsDue
 import com.metrolist.desktop.utils.AppLogger
 import com.metrolist.desktop.utils.WaylandScale
+import com.metrolist.shared.BuildConfig
 import com.metrolist.shared.api.artwork.AnimatedArtworkService
 import com.metrolist.shared.api.artwork.DirectCanvasProvider
 import com.metrolist.shared.discord.DiscordRpcManager
@@ -24,13 +25,16 @@ import com.metrolist.shared.generated.resources.Res
 import com.metrolist.shared.generated.resources.copied
 import com.metrolist.shared.generated.resources.could_not_download_update_manager
 import com.metrolist.shared.generated.resources.update_failed
+import com.metrolist.shared.generated.resources.updates_aur_open_failed
 import com.metrolist.shared.generated.resources.updates_available_title
 import com.metrolist.shared.generated.resources.updates_title
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTube
 import com.metrolist.shared.ui.settings.SettingsPageId
+import com.metrolist.shared.update.AUR_PACKAGE_URL
 import com.metrolist.shared.update.UPDATE_CHANNEL_NIGHTLY
 import com.metrolist.shared.update.UPDATE_CHANNEL_STABLE
+import com.metrolist.shared.update.isAurPackageVersion
 import com.metrolist.shared.utils.OsUtil
 import com.metrolist.shared.utils.tryOpenUrl
 import dev.nucleusframework.share.ShareException
@@ -60,7 +64,8 @@ object AppState {
     private val updateInitialization: Job =
         scope.launch {
             applyReleases(DesktopUpdateManager.cachedReleases())
-            if (Settings.shared.checkForUpdates &&
+            if (!isAurPackageVersion(BuildConfig.APP_VERSION) &&
+                Settings.shared.checkForUpdates &&
                 desktopUpdateCheckIsDue(Settings.shared.lastUpdateCheckAttemptTimestamp, System.currentTimeMillis())
             ) {
                 checkForUpdates(notify = true)
@@ -72,7 +77,9 @@ object AppState {
         scope.launch {
             while (true) {
                 delay(1.hours)
-                if (Settings.shared.checkForUpdates) checkForUpdates(notify = true)
+                if (!isAurPackageVersion(BuildConfig.APP_VERSION) && Settings.shared.checkForUpdates) {
+                    checkForUpdates(notify = true)
+                }
             }
         }
     }
@@ -233,6 +240,14 @@ object AppState {
                     UiState.updateDownloadError = message
                     snackbarHostState.showSnackbar(message)
                 }
+            }
+        }
+    }
+
+    fun openAurPackage() {
+        tryOpenUrl(AUR_PACKAGE_URL) { opened ->
+            if (!opened) {
+                scope.launch { snackbarHostState.showSnackbar(getString(Res.string.updates_aur_open_failed)) }
             }
         }
     }

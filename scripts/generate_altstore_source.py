@@ -27,6 +27,7 @@ def source(
     app_name: str = "Metrolist",
     developer_name: str = "MetrolistGroup",
     description: str = "A Material Design YouTube Music client.",
+    version_description: str | None = None,
 ) -> dict:
     release_tag = tag or f"v{version}"
     raw = f"https://raw.githubusercontent.com/{repository}/{release_tag}"
@@ -39,6 +40,8 @@ def source(
     }
     if build_version:
         version_entry["buildVersion"] = build_version
+    if version_description:
+        version_entry["localizedDescription"] = version_description
     return {
         "name": source_name,
         "identifier": identifier,
@@ -69,7 +72,13 @@ if __name__ == "__main__":
     parser.add_argument("--app-name", default="Metrolist")
     parser.add_argument("--developer-name", default="MetrolistGroup")
     parser.add_argument("--description", default="A Material Design YouTube Music client.")
+    parser.add_argument("--version-description-file", type=Path, help="release changes shown for this version")
     args = parser.parse_args()
+    version_description = None
+    if args.version_description_file:
+        version_description = args.version_description_file.read_text(encoding="utf-8").strip()
+        if not version_description:
+            parser.error("version description file is empty")
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     args.output.write_text(
         json.dumps(
@@ -85,6 +94,7 @@ if __name__ == "__main__":
                 app_name=args.app_name,
                 developer_name=args.developer_name,
                 description=args.description,
+                version_description=version_description,
             ),
             indent=2,
         )

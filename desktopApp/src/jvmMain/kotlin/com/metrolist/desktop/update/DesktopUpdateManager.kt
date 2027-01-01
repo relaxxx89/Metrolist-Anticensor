@@ -13,7 +13,9 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.update.NIGHTLY_TAG
 import com.metrolist.shared.update.ReleaseVersion
 import com.metrolist.shared.update.checkNightly
+import com.metrolist.shared.update.compareForkReleaseVersions
 import com.metrolist.shared.update.followsNightlyUpdates
+import com.metrolist.shared.update.isAurPackageVersion
 import com.metrolist.shared.utils.OsUtil
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
@@ -62,6 +64,7 @@ object DesktopUpdateManager {
     suspend fun checkForRecovery(): Result<RecoveryRelease?> =
         withContext(Dispatchers.IO) {
             runCatching {
+                if (isAurPackageVersion(BuildConfig.APP_VERSION)) return@runCatching null
                 val releasesJson = getReleaseJson(RELEASES_URL)
                 // A crash offers the nightly even on the stable channel, since it may already carry the fix.
                 (findUpdate(releasesJson, BuildConfig.APP_VERSION) ?: newNightly(parseReleases(releasesJson), confirm = false))
@@ -121,18 +124,27 @@ object DesktopUpdateManager {
         return nightly.takeIf { result.available }
     }
 
-    internal fun availableUpdate(releases: List<GitHubDesktopRelease>): GitHubDesktopRelease? =
-        releases.firstOrNull { isNewerDesktopVersion(it.version, BuildConfig.APP_VERSION) }
-            ?: newNightly(releases, confirm = true)
-                ?.takeIf { followsNightlyUpdates(Settings.shared.updateChannel, BuildConfig.APP_VERSION) }
+    internal fun availableUpdate(releases: List<GitHubDesktopRelease>): GitHubDesktopRelease? {
+        if (isAurPackageVersion(BuildConfig.APP_VERSION)) return null
+        return releases.firstOrNull { release ->
+            release.isPublishedStable &&
+                release.hasPlatformAsset &&
+                isNewerDesktopVersion(release.version, BuildConfig.APP_VERSION)
+        } ?: newNightly(releases, confirm = true)
+            ?.takeIf { followsNightlyUpdates(Settings.shared.updateChannel, BuildConfig.APP_VERSION) }
+    }
 
     internal fun findUpdate(
         releasesJson: String,
         currentVersion: String,
-        includePrereleases: Boolean = true,
+        includePrereleases: Boolean = false,
     ): GitHubDesktopRelease? =
         parseReleases(releasesJson)
-            .firstOrNull { (includePrereleases || !it.prerelease) && isNewerDesktopVersion(it.version, currentVersion) }
+            .firstOrNull { release ->
+                (includePrereleases || release.isPublishedStable) &&
+                    release.hasPlatformAsset &&
+                    isNewerDesktopVersion(release.version, currentVersion)
+            }
 
     suspend fun canInstall(release: GitHubDesktopRelease): Boolean =
         withContext(Dispatchers.IO) { release.canInstall(installationRoot() != null) }
@@ -301,6 +313,12 @@ data class GitHubDesktopRelease(
 ) {
     val version: String get() = tagName.removePrefix("v")
     val isNightly: Boolean get() = tagName == NIGHTLY_TAG
+    val isPublishedStable: Boolean
+        get() = !draft && !prerelease && ReleaseVersion.parse(version)?.prerelease?.isEmpty() == true
+
+    /** A stable release can shadow an older usable one only when it carries an asset for this platform. */
+    val hasPlatformAsset: Boolean
+        get() = nightlyAsset != null || (OsUtil.isWindows && installer?.digest != null)
 
     /** Nightlies share one tag, so their package digest tells them apart. */
     val updateKey: String get() = if (isNightly) "$NIGHTLY_TAG:${nightlyAsset?.digest}" else version
@@ -353,11 +371,10 @@ data class GitHubDesktopRelease(
 
     internal fun canInstall(registeredInstallation: Boolean): Boolean =
         registeredInstallation &&
-            !draft &&
             if (isNightly) {
-                prerelease && installer?.digest != null
+                !draft && prerelease && installer?.digest != null
             } else {
-                !prerelease && isStableDesktopVersion(version) && installer?.digest != null
+                isPublishedStable && installer?.digest != null
             }
 }
 
@@ -383,28 +400,10 @@ internal fun isNewerDesktopVersion(
     current: String,
 ): Boolean = compareDesktopVersions(candidate, current) > 0
 
-/**
- * Compares versions as update candidates without treating a fork build suffix as a newer release on a plain app
- * version. The build number only breaks ties when both sides carry one.
- */
 internal fun compareDesktopVersions(
     candidate: String,
     current: String,
-): Int {
-    val candidateVersion = parseDesktopReleaseVersion(candidate) ?: return 0
-    val currentVersion = parseDesktopReleaseVersion(current) ?: return 0
-    candidateVersion.version
-        .compareTo(currentVersion.version)
-        .takeIf { it != 0 }
-        ?.let { return it }
-    val candidateBuild = candidateVersion.build
-    val currentBuild = currentVersion.build
-    return when {
-        candidateBuild == null -> if (currentBuild == null) 0 else -1
-        currentBuild == null -> 0
-        else -> candidateBuild.compareTo(currentBuild)
-    }
-}
+): Int = compareForkReleaseVersions(candidate, current)
 
 private data class DesktopInstallation(
     val root: Path,
@@ -450,26 +449,6 @@ internal fun desktopUpdateCheckIsDue(
 
 private const val FORK_REPOSITORY = "relaxxx89/Metrolist-Anticensor"
 private const val NIGHTLY_WINDOWS_INSTALLER = "Metrolist-Installer-windows-x64.exe"
-private val BUILD_SUFFIX_PATTERN = Regex("^(v?[0-9]+\\.[0-9]+\\.[0-9]+)-([0-9]+)$")
-
-private data class ParsedDesktopReleaseVersion(
-    val version: ReleaseVersion,
-    val build: Int?,
-)
-
-private fun parseDesktopReleaseVersion(value: String): ParsedDesktopReleaseVersion? {
-    val match = BUILD_SUFFIX_PATTERN.matchEntire(value)
-    val base = match?.groupValues?.get(1) ?: value
-    val build =
-        if (match == null) {
-            null
-        } else {
-            match.groupValues[2].toIntOrNull() ?: return null
-        }
-    return ParsedDesktopReleaseVersion(ReleaseVersion.parse(base) ?: return null, build)
-}
-
-private fun isStableDesktopVersion(value: String): Boolean = parseDesktopReleaseVersion(value)?.version?.prerelease?.isEmpty() == true
 
 // Each manager installs only its own architecture's portable ZIP, so updates keep the installed architecture.
 private fun windowsInstallerName(version: String): String = "metrolist-installer-windows-${desktopArchitecture()}-$version.exe"

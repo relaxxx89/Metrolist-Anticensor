@@ -118,13 +118,21 @@ fun SongMenu(
     val scope = rememberCoroutineScope()
     val uncensorErrorText = stringResource(Res.string.uncensor_menu_error)
     var pendingUncensorSongId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingUncensorSelection by rememberSaveable { mutableStateOf<Long?>(null) }
     val uncensorPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             val targetId = pendingUncensorSongId
+            val selection = pendingUncensorSelection
             pendingUncensorSongId = null
+            pendingUncensorSelection = null
             onDismiss()
-            if (uri == null) return@rememberLauncherForActivityResult
-            if (targetId == null) {
+            if (uri == null) {
+                if (targetId != null && selection != null) {
+                    AndroidLocalUncensor.cancelRuleSelection(targetId, selection)
+                }
+                return@rememberLauncherForActivityResult
+            }
+            if (targetId == null || selection == null) {
                 Toast.makeText(appContext, uncensorErrorText, Toast.LENGTH_SHORT).show()
                 return@rememberLauncherForActivityResult
             }
@@ -141,9 +149,9 @@ fun SongMenu(
                                 targetId,
                                 uri,
                                 expectedRules = expectedRules,
+                                expectedSelection = selection,
                             )
                         }
-                        true
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -153,6 +161,7 @@ fun SongMenu(
                     AndroidLocalUncensor.requestRescan()
                     playerConnection.invalidatePreloadedNextForUncensorChange()
                 } else {
+                    AndroidLocalUncensor.cancelRuleSelection(targetId, selection)
                     Toast.makeText(appContext, uncensorErrorText, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -162,12 +171,21 @@ fun SongMenu(
             emptyList()
         } else {
             rememberUncensorMenuActions(song, onDismiss) {
+                pendingUncensorSongId?.let { previousId ->
+                    pendingUncensorSelection?.let { previousSelection ->
+                        AndroidLocalUncensor.cancelRuleSelection(previousId, previousSelection)
+                    }
+                }
+                val selection = AndroidLocalUncensor.beginRuleSelection(song.id)
                 pendingUncensorSongId = song.id
+                pendingUncensorSelection = selection
                 uncensorPicker.launchSafely(
                     context = context,
                     input = arrayOf("audio/*"),
                     onUnavailable = {
                         pendingUncensorSongId = null
+                        pendingUncensorSelection = null
+                        AndroidLocalUncensor.cancelRuleSelection(song.id, selection)
                         onDismiss()
                     },
                 )

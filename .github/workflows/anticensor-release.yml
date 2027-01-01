@@ -33,6 +33,7 @@ jobs:
       should_build: ${{ steps.state.outputs.should_build }}
       pkgrel: ${{ steps.state.outputs.pkgrel }}
       build_number: ${{ steps.state.outputs.build_number }}
+      previous_tag: ${{ steps.state.outputs.previous_tag }}
 
     steps:
       - name: Check out fork main
@@ -108,6 +109,7 @@ jobs:
               missing=()
               for required in \
                 "Metrolist-Anticensor-linux-x64-${version}-${numbered_previous}.AppImage" \
+                "Metrolist-Anticensor-linux-x64-${version}-${numbered_previous}.AppImage.zsync" \
                 "Metrolist-Anticensor-windows-x64-${version}-${numbered_previous}.zip" \
                 "metrolist-installer-windows-x64-${version}-${numbered_previous}.exe" \
                 "Metrolist-Anticensor-ios-${version}-${numbered_previous}.ipa" \
@@ -167,6 +169,28 @@ jobs:
           tag="v${version}-${build_number}"
           pkgrel="${build_number}"
 
+          # Prefer the latest published numbered fork build, including across an upstream base bump.
+          previous_tag=""
+          while read -r candidate; do
+            if [[ "$candidate" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]] && [[ "$candidate" != "$tag" ]]; then
+              previous_tag="$candidate"
+              break
+            fi
+          done <<< "$tag_names"
+
+          # Fail before the platform builds if neither curated notes nor a usable fallback exist.
+          if [[ "$should_build" == "true" ]]; then
+            python3 scripts/generate_fork_release_notes.py \
+              --repository "$GITHUB_REPOSITORY" \
+              --upstream-repository "$UPSTREAM_REPOSITORY" \
+              --upstream-tag "$upstream_tag" \
+              --version "$version" \
+              --build "$build_number" \
+              --previous-tag "$previous_tag" \
+              --changes-out "$RUNNER_TEMP/fork-changes.md" \
+              --notes-out "$RUNNER_TEMP/release-notes.md"
+          fi
+
           {
             echo "version=${version}"
             echo "upstream_tag=${upstream_tag}"
@@ -175,6 +199,7 @@ jobs:
             echo "should_build=${should_build}"
             echo "build_number=${build_number}"
             echo "pkgrel=${pkgrel}"
+            echo "previous_tag=${previous_tag}"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -216,7 +241,8 @@ jobs:
         shell: bash
         env:
           CARGO_BUILD_JOBS: 2
-        run: ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false
+          METROLIST_APPIMAGE_UPDATE_INFORMATION: gh-releases-zsync|${{ github.repository_owner }}|${{ github.event.repository.name }}|latest|Metrolist-Anticensor-linux-x64-*.AppImage.zsync
+        run: ./scripts/build_appimage.sh -Pmetrolist.verifyPackaging=false "-PappVersion=${APP_VERSION}-${BUILD_NUMBER}"
 
       - name: Collect and checksum AppImage
         id: package
@@ -445,6 +471,7 @@ jobs:
     env:
       APP_VERSION: ${{ needs.sync.outputs.version }}
       BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      FORK_VERSION: ${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}
 
     steps:
       - name: Check out synced fork commit
@@ -505,6 +532,7 @@ jobs:
           if [[ "$SIGNING_AVAILABLE" == "true" ]]; then
             echo "Android signing secrets are configured; building signed standard and FOSS release APKs."
             ./gradlew :androidApp:assembleStandardRelease :androidApp:assembleFossRelease \
+              "-PappVersion=${FORK_VERSION}" \
               "-PforkVersionCode=$VC" \
               --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
               "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
@@ -513,6 +541,7 @@ jobs:
           else
             echo "Android signing secrets are absent; building a debug APK instead."
             ./gradlew :androidApp:assembleStandardDebug \
+              "-PappVersion=${FORK_VERSION}" \
               "-PforkVersionCode=$VC" \
               --no-daemon --no-configuration-cache --max-workers="$(nproc)" \
               "-Dorg.gradle.jvmargs=-Xmx8g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m -XX:+UseParallelGC -Dfile.encoding=UTF-8"
@@ -531,19 +560,19 @@ jobs:
           built=()
           if [[ "$SIGNED" == "true" ]]; then
             python3 scripts/collect_android_apks.py \
-              androidApp/build/outputs/apk/standard/release dist "$APP_VERSION" release
+              androidApp/build/outputs/apk/standard/release dist "$FORK_VERSION" release
             python3 scripts/collect_android_apks.py \
-              androidApp/build/outputs/apk/foss/release dist "$APP_VERSION" foss
-            standard="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}.apk"
-            foss="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}-foss.apk"
+              androidApp/build/outputs/apk/foss/release dist "$FORK_VERSION" foss
+            standard="dist/Metrolist-Anticensor-android-${FORK_VERSION}.apk"
+            foss="dist/Metrolist-Anticensor-android-${FORK_VERSION}-foss.apk"
             mv dist/Metrolist.apk "$standard"
             mv dist/Metrolist-foss.apk "$foss"
             built+=("$standard" "$foss")
           else
             python3 scripts/collect_android_apks.py \
-              androidApp/build/outputs/apk/standard/debug dist "$APP_VERSION" debug
-            debug="dist/Metrolist-Anticensor-android-${APP_VERSION}-${BUILD_NUMBER}-debug.apk"
-            mv "dist/metrolist-android-${APP_VERSION}-debug.apk" "$debug"
+              androidApp/build/outputs/apk/standard/debug dist "$FORK_VERSION" debug
+            debug="dist/Metrolist-Anticensor-android-${FORK_VERSION}-debug.apk"
+            mv "dist/metrolist-android-${FORK_VERSION}-debug.apk" "$debug"
             built+=("$debug")
           fi
           paths=()
@@ -588,7 +617,10 @@ jobs:
     env:
       APP_VERSION: ${{ needs.sync.outputs.version }}
       BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      FORK_VERSION: ${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}
       METROLIST_BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+      # ios_version.sh derives the numeric Apple fields from this full fork version.
+      ORG_GRADLE_PROJECT_appVersion: ${{ needs.sync.outputs.version }}-${{ needs.sync.outputs.build_number }}
       LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       LASTFM_SECRET: ${{ secrets.LASTFM_SECRET }}
 
@@ -624,7 +656,7 @@ jobs:
         env:
           LYPRIO_BASE_URL: ${{ secrets.LYPRIO_BASE_URL }}
           LYPRIO_HMAC_KEY: ${{ secrets.LYPRIO_HMAC_KEY }}
-        run: ./gradlew :shared:linkReleaseFrameworkIosArm64 -Pmetrolist.verifyPackaging=false --no-configuration-cache
+        run: ./gradlew :shared:linkReleaseFrameworkIosArm64 "-PappVersion=${FORK_VERSION}" -Pmetrolist.verifyPackaging=false --no-configuration-cache
 
       - name: Build iOS IPA
         shell: bash
@@ -746,12 +778,17 @@ jobs:
       GH_REPO: ${{ github.repository }}
 
     steps:
-      - name: Check out AltStore source generator
+      - name: Check out release scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.sync.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
           sparse-checkout: |
             scripts/generate_altstore_source.py
+            scripts/generate_fork_release_notes.py
+            scripts/fork-release-notes
           sparse-checkout-cone-mode: false
 
       - name: Download build artifacts
@@ -760,6 +797,25 @@ jobs:
           pattern: anticensor-*
           path: release-assets
           merge-multiple: true
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.sync.outputs.version }}
+          BUILD_NUMBER: ${{ needs.sync.outputs.build_number }}
+          PREVIOUS_TAG: ${{ needs.sync.outputs.previous_tag }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_fork_release_notes.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --upstream-repository "$UPSTREAM_REPOSITORY" \
+            --upstream-tag "$UPSTREAM_TAG" \
+            --version "$APP_VERSION" \
+            --build "$BUILD_NUMBER" \
+            --previous-tag "$PREVIOUS_TAG" \
+            --changes-out "$RUNNER_TEMP/fork-changes.md" \
+            --notes-out "$RUNNER_TEMP/release-notes.md"
 
       - name: Generate AltStore source
         shell: bash
@@ -781,44 +837,42 @@ jobs:
             --identifier "com.relaxxx89.metrolist-anticensor.source" \
             --app-name "Metrolist Anticensor" \
             --developer-name "relaxxx89" \
-            --description "A Material Design YouTube Music client with uncensored playback."
+            --description "A Material Design YouTube Music client with uncensored playback." \
+            --version-description-file "$RUNNER_TEMP/fork-changes.md"
+
+      - name: Generate AppImage zsync metadata
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.sync.outputs.version }}
+          PKGREL: ${{ needs.sync.outputs.pkgrel }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y zsync
+          image="Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage"
+          test -s "release-assets/$image" || { echo "Missing Linux AppImage: $image" >&2; exit 1; }
+          (cd release-assets && zsyncmake -u "$image" -o "$image.zsync" "$image")
 
       - name: Create or update GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           APP_VERSION: ${{ needs.sync.outputs.version }}
-          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
           RELEASE_TAG: ${{ needs.sync.outputs.tag }}
           BUILD_COMMIT: ${{ needs.sync.outputs.commit }}
           PKGREL: ${{ needs.sync.outputs.pkgrel }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
-          {
-            echo "Automated builds of the Metrolist Anticensor fork for Linux, Arch Linux, Windows, Android and iOS."
-            echo
-            echo "- Upstream release: [${UPSTREAM_TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${UPSTREAM_TAG})"
-            echo "- Fork version: ${APP_VERSION}"
-            echo "- Fork commit: \`${BUILD_COMMIT}\`"
-            echo "- Linux: \`Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage\`"
-            echo "- Arch Linux: \`metrolist-anticensor-bin-${APP_VERSION}-${PKGREL}-x86_64.pkg.tar.zst\`"
-            echo "- Windows: \`metrolist-installer-windows-x64-${APP_VERSION}-${PKGREL}.exe\` (per-user install, Start menu shortcut and uninstaller, in-app updates) or portable ZIP \`Metrolist-Anticensor-windows-x64-${APP_VERSION}-${PKGREL}.zip\`"
-            echo "- Android: APK and SHA-256 checksum next to it"
-            echo "- iOS: \`Metrolist-Anticensor-ios-${APP_VERSION}-${PKGREL}.ipa\` (ad-hoc signed with app-group entitlements; sideload or re-sign with AltStore, SideStore or Sideloadly before installation)"
-            echo "- AltStore/SideStore source: https://github.com/relaxxx89/Metrolist-Anticensor/releases/latest/download/metrolist-anticensor-altstore.json"
-            echo
-            echo "The fork adds local uncensored recording matching and SoundCloud fallback playback to the desktop app (Settings -> Storage -> Metrolist Uncensor)."
-          } > "$notes"
-          if upstream_notes="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${UPSTREAM_TAG}" --jq .body 2>/dev/null)" && [[ -n "$upstream_notes" ]]; then
-            printf '\n---\n\n## Upstream release notes\n\n%s\n' "$upstream_notes" >> "$notes"
-          fi
+          test -s "$notes" || { echo "Release notes were not generated" >&2; exit 1; }
+          grep -Fxq '<!-- metrolist-installation -->' "$notes" || { echo "Release notes installation marker is missing" >&2; exit 1; }
 
           shopt -s nullglob
           assets=(release-assets/*)
           test "${#assets[@]}" -gt 0 || { echo "No release assets were downloaded" >&2; exit 1; }
           test -f release-assets/metrolist-anticensor-altstore.json || { echo "AltStore source was not generated" >&2; exit 1; }
           test -f "release-assets/metrolist-installer-windows-x64-${APP_VERSION}-${PKGREL}.exe" || { echo "Windows installer was not produced" >&2; exit 1; }
+          test -f "release-assets/Metrolist-Anticensor-linux-x64-${APP_VERSION}-${PKGREL}.AppImage.zsync" || { echo "AppImage zsync metadata was not generated" >&2; exit 1; }
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
@@ -851,4 +905,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh workflow run aur-publish.yml --ref main
+          SOURCE_COMMIT: ${{ needs.sync.outputs.commit }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          active_commits="$(gh api --paginate "repos/${REPOSITORY}/actions/workflows/aur-publish.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | .head_sha')"
+          while read -r active; do
+            [[ -n "$active" ]] || continue
+            if [[ "$active" == "$SOURCE_COMMIT" ]]; then
+              echo "AUR workflow already queued or running for ${SOURCE_COMMIT}; skipping dispatch."
+              exit 0
+            fi
+            if [[ "$(gh api "repos/${REPOSITORY}/compare/${SOURCE_COMMIT}...${active}" --jq .status)" == "ahead" ]]; then
+              echo "Newer AUR workflow is queued or running for ${active}; skipping stale dispatch for ${SOURCE_COMMIT}."
+              exit 0
+            fi
+          done <<<"$active_commits"
+          gh workflow run aur-publish.yml --ref main -f commit="$SOURCE_COMMIT"

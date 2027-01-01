@@ -11,8 +11,9 @@ import androidx.media3.common.MimeTypes
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.state.GlobalYouTube
+import com.metrolist.shared.uncensor.ManagedUncensorDownloadIndex
 import com.metrolist.shared.uncensor.SoundCloudStreamPolicy
-import com.metrolist.shared.uncensor.managedUncensorDownloadFiles
+import com.metrolist.shared.uncensor.isIntactManagedUncensorDownload
 import com.metrolist.shared.uncensor.managedUncensorDownloadStem
 import com.metrolist.shared.uncensor.publishManagedUncensorDownload
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -166,6 +167,8 @@ internal object SoundCloudUncensor {
     private val sessionLock = Mutex()
     private val locksLock = Any()
     private val downloadLocks = mutableMapOf<String, DownloadLock>()
+    private val managedIndexLock = Any()
+    private var managedIndex: ManagedUncensorDownloadIndex? = null
     private val failures = mutableMapOf<String, Long>()
     private val streamFailures = mutableMapOf<String, Long>()
     private val resolveCache = mutableMapOf<String, CachedResolve>()
@@ -296,6 +299,25 @@ internal object SoundCloudUncensor {
 
     private fun cacheKey(song: SongItem): String = "${song.id}\n${song.duration}"
 
+    /**
+     * Drops the cached stream only when it is the URL that failed, then resolves again through
+     * [streamResource]. Existing failure cooldowns stay in place and the failed URL is never
+     * returned again.
+     */
+    suspend fun refreshStreamResource(
+        song: SongItem,
+        failedUrl: String,
+    ): PlaybackResource? {
+        val key = cacheKey(song)
+        synchronized(locksLock) {
+            if (resolveCache[key]?.resolved?.streamUrl == failedUrl) {
+                resolveCache.remove(key)
+            }
+        }
+        val resource = streamResource(song)
+        return resource?.takeIf { it.url != failedUrl }
+    }
+
     private fun markStreamFailure(key: String) {
         val now = System.currentTimeMillis()
         synchronized(locksLock) {
@@ -380,7 +402,16 @@ internal object SoundCloudUncensor {
     private fun findExisting(
         outputDir: File,
         song: SongItem,
-    ): File? = managedUncensorDownloadFiles(outputDir, song.id).firstOrNull(::isValidExistingAudio)
+    ): File? = managedIndexFor(outputDir).files(song.id).firstOrNull(::isValidExistingAudio)
+
+    private fun managedIndexFor(outputDir: File): ManagedUncensorDownloadIndex {
+        val directory = outputDir.absoluteFile.normalize()
+        synchronized(managedIndexLock) {
+            val current = managedIndex
+            if (current != null && current.directory == directory && !current.isStale()) return current
+            return ManagedUncensorDownloadIndex(directory).also { managedIndex = it }
+        }
+    }
 
     private fun isValidExistingAudio(file: File): Boolean {
         if (!AndroidLocalUncensor.isAudioFile(file)) return false
@@ -397,7 +428,8 @@ internal object SoundCloudUncensor {
             }
         if (read <= 0) return false
         val container = SoundCloudValidation.sniffAudioContainer(header.copyOf(read)) ?: return false
-        return container.extension == file.extension.lowercase(Locale.ROOT)
+        if (container.extension != file.extension.lowercase(Locale.ROOT)) return false
+        return isIntactManagedUncensorDownload(file)
     }
 
     private suspend fun downloadInternal(
@@ -410,14 +442,28 @@ internal object SoundCloudUncensor {
             outputDir.mkdirs()
             val stem = managedUncensorDownloadStem(song)
             val source = File(outputDir, ".$stem.${System.nanoTime()}.part")
-            try {
-                val expectedLength = downloadMedia(resolved, source)
-                val extension = validateDownloadedFile(source, expectedLength)
-                publishManagedUncensorDownload(source, outputDir, song, extension)
-            } finally {
-                source.delete()
-            }
+            val destination =
+                try {
+                    val expectedLength = downloadMedia(resolved, source)
+                    val extension = validateDownloadedFile(source, expectedLength)
+                    publishManagedUncensorDownload(source, outputDir, song, extension)
+                } finally {
+                    source.delete()
+                }
+            noteManagedPublished(outputDir, song.id, destination)
+            destination
         }
+
+    private fun noteManagedPublished(
+        outputDir: File,
+        songId: String,
+        file: File,
+    ) {
+        val directory = outputDir.absoluteFile.normalize()
+        synchronized(managedIndexLock) {
+            managedIndex?.takeIf { it.directory == directory }?.recordPublished(songId, file)
+        }
+    }
 
     private fun validateDownloadedFile(
         file: File,
@@ -442,6 +488,7 @@ internal object SoundCloudUncensor {
         val container =
             SoundCloudValidation.sniffAudioContainer(header.copyOf(read))
                 ?: throw IOException("SoundCloud download is not MP3 or MP4 audio")
+        if (!isIntactManagedUncensorDownload(file)) throw IOException("SoundCloud download is incomplete")
         return container.extension
     }
 

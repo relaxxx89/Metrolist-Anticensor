@@ -1967,6 +1967,18 @@
     <!-- Settings: Updates -->
     <!-- Translators: Heading for updates in the update settings. -->
     <string name="updates_title">App update</string>
+    <!-- Translators: AUR package version; %1$s is the upstream version, %2$s is the Arch package release number. -->
+    <string name="updates_aur_version">%1$s-%2$s (AUR)</string>
+    <!-- Translators: AUR package row in the update settings; %1$s is the AUR package name. -->
+    <string name="updates_aur_managed_title">AUR package %1$s</string>
+    <!-- Translators: Explains that package updates are managed by the AUR helper. -->
+    <string name="updates_aur_managed_desc">Updates are installed by your AUR helper. This build is not updated from GitHub releases.</string>
+    <!-- Translators: Action that opens the Arch User Repository package page. -->
+    <string name="updates_aur_open_package">Open AUR package page</string>
+    <!-- Translators: Error shown when the AUR package page could not be opened. -->
+    <string name="updates_aur_open_failed">Could not open the AUR package page</string>
+    <!-- Translators: Action that opens the GitHub release page for a changelog entry. -->
+    <string name="updates_open_release_page">View release page</string>
     <!-- Translators: Option or section label for check in the update settings. -->
     <string name="updates_check">Check for updates</string>
     <!-- Translators: Progress or status message for checking in the update settings. -->
@@ -6462,6 +6474,8 @@
     <string name="queue_empty_browse">Browse</string>
     <string name="queue_empty_search">Search</string>
     <string name="uncensor_notice_replaced">Playing a local uncensored replacement</string>
+    <!-- Translators: Brief notice shown when playback falls back to the original audio because the replacement could not be used. -->
+    <string name="uncensor_notice_fallback_original">Playing the original audio because the replacement could not be used</string>
     <string name="uncensor_diag_title">Uncensor diagnostics</string>
     <string name="uncensor_diag_updated">Last updated</string>
     <string name="uncensor_diag_sources">Sources</string>

@@ -30,34 +30,43 @@ fun UpdateInfo(
 ) {
     val outer = 24.dp
     val inner = 4.dp
+    val hasDetails = details.isNotEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         InfoTile(
             label = versionLabel,
             value = version,
             containerColor = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            shape = RoundedCornerShape(topStart = outer, topEnd = outer, bottomStart = inner, bottomEnd = inner),
+            shape =
+                RoundedCornerShape(
+                    topStart = outer,
+                    topEnd = outer,
+                    bottomStart = if (hasDetails) inner else outer,
+                    bottomEnd = if (hasDetails) inner else outer,
+                ),
             modifier = Modifier.fillMaxWidth(),
         )
-        Row(
-            modifier = Modifier.height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            details.forEachIndexed { index, (label, value) ->
-                InfoTile(
-                    label = label,
-                    value = value,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    shape =
-                        RoundedCornerShape(
-                            topStart = inner,
-                            topEnd = inner,
-                            bottomStart = if (index == 0) outer else inner,
-                            bottomEnd = if (index == details.lastIndex) outer else inner,
-                        ),
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                )
+        if (hasDetails) {
+            Row(
+                modifier = Modifier.height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                details.forEachIndexed { index, (label, value) ->
+                    InfoTile(
+                        label = label,
+                        value = value,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        shape =
+                            RoundedCornerShape(
+                                topStart = inner,
+                                topEnd = inner,
+                                bottomStart = if (index == 0) outer else inner,
+                                bottomEnd = if (index == details.lastIndex) outer else inner,
+                            ),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                    )
+                }
             }
         }
     }

@@ -160,6 +160,7 @@ import com.metrolist.shared.ui.utils.rememberFileSizeFormatter
 import com.metrolist.shared.update.UPDATE_CHANNEL_NIGHTLY
 import com.metrolist.shared.update.UPDATE_CHANNEL_STABLE
 import com.metrolist.shared.update.followsNightlyUpdates
+import com.metrolist.shared.update.forkReleaseNotes
 import com.metrolist.shared.utils.FileSizeUnits
 import com.metrolist.shared.utils.formatFileSize
 import kotlinx.coroutines.CancellationException
@@ -804,7 +805,7 @@ fun UpdateDetailsScreen(
                         stringResource(if (crashRecovery) Res.string.crash_updates_changelog else Res.string.updates_changelog),
                         style = MaterialTheme.typography.headlineLarge,
                     )
-                    GitHubMarkdown(release.body.orEmpty())
+                    GitHubMarkdown(forkReleaseNotes(release.body.orEmpty()))
                 }
             }
         }
