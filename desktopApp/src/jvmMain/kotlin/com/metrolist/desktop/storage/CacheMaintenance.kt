@@ -7,7 +7,10 @@ internal fun cacheEntriesByLastAccess(entries: List<CachedSongEntry>): List<Cach
 internal fun reconcileCacheDirectory(
     directory: File,
     entries: List<CachedSongEntry>,
+    deleteUnreferenced: Boolean = true,
 ) {
+    // Without a trusted index, unreferenced files may still be playable cached songs.
+    if (!deleteUnreferenced) return
     val referenced = entries.flatMap { listOfNotNull(it.filePath, it.thumbnailPath) }.map { File(it).canonicalPath }.toSet()
     val managedExtensions = setOf("audio", "webm", "mp3", "m4a", "ogg", "flac", "mp4", "jpg", "png", "webp", "avif", "tmp")
     directory.canonicalFile.listFiles()?.forEach { file ->
