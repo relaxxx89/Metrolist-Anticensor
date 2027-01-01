@@ -1,6 +1,7 @@
 package com.metrolist.shared.playback.ffmpeg
 
 import com.metrolist.shared.network.sharedOkHttpClient
+import com.metrolist.shared.playback.PlaybackHttpStatusCarrier
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import okhttp3.Call
 import okhttp3.HttpUrl
@@ -56,8 +57,10 @@ private const val HLS_PROBE_PARALLELISM = 6
 private const val MAX_HLS_TRANSIENT_RETRIES = 3
 private const val HLS_RETRY_BASE_DELAY_MS = 200L
 private const val HLS_RETRY_MAX_DELAY_MS = 1_000L
+private const val HLS_PREFIX_READ_BYTES = 4_096
 private const val MAX_CACHED_HLS_PARTS = 3
 private const val MAX_CACHED_HLS_BYTES = 48L * 1024L * 1024L
+private const val MAX_CACHED_HLS_PREFIX_BYTES = 8L * 1024L * 1024L
 private val hlsContentRangePattern = Regex("""bytes\s+([0-9]+)-([0-9]+)/([0-9]+)""", RegexOption.IGNORE_CASE)
 private val hlsUnsatisfiedRangePattern = Regex("""bytes\s+\*/([0-9]+)""", RegexOption.IGNORE_CASE)
 
@@ -88,6 +91,7 @@ internal class SoundCloudHlsInputStream(
     private val retryLock = Object()
     private val activeCalls = mutableSetOf<Call>()
     private val cache = LinkedHashMap<Int, ByteArray>(MAX_CACHED_HLS_PARTS, 0.75f, true)
+    private val prefixCache = LinkedHashMap<Int, ByteArray>(16, 0.75f, true)
 
     @Volatile
     private var initialized = false
@@ -98,8 +102,12 @@ internal class SoundCloudHlsInputStream(
     @Volatile
     private var failure: Throwable? = null
 
+    @Volatile
+    private var rangeUnsupported = false
+
     private var initializationFailure: IOException? = null
     private var parts: List<Part> = emptyList()
+    private var mediaPartStartIndex = 0
     private var totalSize: Long = 0L
     private var position: Long = 0L
 
@@ -167,19 +175,16 @@ internal class SoundCloudHlsInputStream(
         val part = parts[index]
         val withinPart = (position - part.start).toInt()
         val count = minOf(length.toLong(), part.size - withinPart).toInt()
-        val bytes =
+        val readCount =
             try {
-                loadPart(index)
+                readPartSliceInto(index, part, withinPart, count, buffer, offset)
             } catch (error: IOException) {
                 throw recordFailure(error)
             } catch (error: Exception) {
                 throw recordFailure(IOException("SoundCloud HLS segment read failed", error))
             }
-        if (bytes.size.toLong() != part.size) {
-            throw recordFailure(IOException("SoundCloud HLS segment length changed"))
-        }
-        bytes.copyInto(buffer, offset, withinPart, withinPart + count)
-        return count
+        if (readCount <= 0) throw recordFailure(IOException("SoundCloud HLS segment read returned no data"))
+        return readCount
     }
 
     override fun seekToMediaPosition(position: Long): Long {
@@ -216,6 +221,7 @@ internal class SoundCloudHlsInputStream(
             if (closed) return
             closed = true
             cache.clear()
+            prefixCache.clear()
         }
         synchronized(activeCalls) { activeCalls.toList().forEach(Call::cancel) }
         synchronized(retryLock) { retryLock.notifyAll() }
@@ -247,6 +253,7 @@ internal class SoundCloudHlsInputStream(
                 addAll(segments)
             }
         val sizes = probePartSizes(urls)
+        mediaPartStartIndex = if (initUrl != null) 1 else 0
         var offset = 0L
         parts =
             urls.mapIndexed { index, url ->
@@ -445,10 +452,18 @@ internal class SoundCloudHlsInputStream(
             validatePartSize(size)
         }
 
+    private data class ProbeOutcome(
+        val size: Long?,
+        val status: Int?,
+    )
+
     private fun probePartSizeOnce(url: String): Long {
         var headError: IOException? = null
+        var status: Int? = null
         try {
-            probeHeadSize(url)?.let { return it }
+            val head = probeHeadSize(url)
+            status = head.status
+            head.size?.let { return it }
         } catch (error: IOException) {
             checkOpen()
             headError = error
@@ -457,7 +472,9 @@ internal class SoundCloudHlsInputStream(
             headError = asIOException(error, "SoundCloud HLS segment probe failed")
         }
         try {
-            probeRangeSize(url)?.let { return it }
+            val range = probeRangeSize(url)
+            status = range.status ?: status
+            range.size?.let { return it }
         } catch (error: IOException) {
             checkOpen()
             throw error
@@ -466,10 +483,15 @@ internal class SoundCloudHlsInputStream(
             throw asIOException(error, "SoundCloud HLS segment probe failed")
         }
         if (headError != null && isRetryable(headError)) throw headError
-        throw HlsRequestException("SoundCloud HLS segment size is unavailable", retryable = false, cause = headError)
+        throw HlsRequestException(
+            "SoundCloud HLS segment size is unavailable",
+            retryable = false,
+            playbackHttpStatusCode = status,
+            cause = headError,
+        )
     }
 
-    private fun probeHeadSize(url: String): Long? {
+    private fun probeHeadSize(url: String): ProbeOutcome {
         val request =
             Request
                 .Builder()
@@ -485,14 +507,17 @@ internal class SoundCloudHlsInputStream(
                 if (response.code in 500..599) {
                     throw hlsStatusException("SoundCloud HLS segment probe returned", response.code)
                 }
-                return@execute null
+                return@execute ProbeOutcome(null, response.code)
             }
             validateHlsSegmentContentType(response.header("Content-Type"))
-            response.header("Content-Length")?.toLongOrNull()?.takeIf { length -> length > 0L }
+            ProbeOutcome(
+                response.header("Content-Length")?.toLongOrNull()?.takeIf { length -> length > 0L },
+                response.code,
+            )
         }
     }
 
-    private fun probeRangeSize(url: String): Long? {
+    private fun probeRangeSize(url: String): ProbeOutcome {
         val request =
             Request
                 .Builder()
@@ -520,14 +545,20 @@ internal class SoundCloudHlsInputStream(
                             retryable = false,
                         )
                     }
-                    range.groupValues[3].toLongOrNull()?.takeIf { size -> size > 0L }
-                        ?: throw HlsRequestException("SoundCloud HLS segment has no content length", retryable = false)
+                    ProbeOutcome(
+                        range.groupValues[3].toLongOrNull()?.takeIf { size -> size > 0L }
+                            ?: throw HlsRequestException("SoundCloud HLS segment has no content length", retryable = false),
+                        response.code,
+                    )
                 }
 
                 200 -> {
                     validateHlsSegmentContentType(response.header("Content-Type"))
-                    response.header("Content-Length")?.toLongOrNull()?.takeIf { size -> size > 0L }
-                        ?: throw HlsRequestException("SoundCloud HLS segment has no content length", retryable = false)
+                    ProbeOutcome(
+                        response.header("Content-Length")?.toLongOrNull()?.takeIf { size -> size > 0L }
+                            ?: throw HlsRequestException("SoundCloud HLS segment has no content length", retryable = false),
+                        response.code,
+                    )
                 }
 
                 416 -> {
@@ -538,12 +569,15 @@ internal class SoundCloudHlsInputStream(
                                 "SoundCloud HLS segment response has no valid Content-Range",
                                 retryable = false,
                             )
-                    range.groupValues[1].toLongOrNull()?.takeIf { size -> size > 0L }
-                        ?: throw HlsRequestException("SoundCloud HLS segment has no content length", retryable = false)
+                    ProbeOutcome(
+                        range.groupValues[1].toLongOrNull()?.takeIf { size -> size > 0L }
+                            ?: throw HlsRequestException("SoundCloud HLS segment has no content length", retryable = false),
+                        response.code,
+                    )
                 }
 
                 404, 405, 410 -> {
-                    null
+                    ProbeOutcome(null, response.code)
                 }
 
                 else -> {
@@ -597,6 +631,217 @@ internal class SoundCloudHlsInputStream(
         return bytes
     }
 
+    private fun readPartSliceInto(
+        index: Int,
+        part: Part,
+        withinPart: Int,
+        count: Int,
+        buffer: ByteArray,
+        offset: Int,
+    ): Int {
+        synchronized(partLock) { cache[index] }?.let { full ->
+            if (full.size.toLong() != part.size) throw IOException("SoundCloud HLS segment length changed")
+            full.copyInto(buffer, offset, withinPart, withinPart + count)
+            return count
+        }
+        if (!rangeUnsupported && mediaPartStartIndex > 0 && index >= mediaPartStartIndex && part.size > HLS_PREFIX_READ_BYTES) {
+            val prefixLen = HLS_PREFIX_READ_BYTES
+            if (withinPart < prefixLen) {
+                loadPartPrefix(index, part, prefixLen)
+                synchronized(partLock) { cache[index] }?.let { full ->
+                    if (full.size.toLong() != part.size) throw IOException("SoundCloud HLS segment length changed")
+                    full.copyInto(buffer, offset, withinPart, withinPart + count)
+                    return count
+                }
+                val prefix = synchronized(partLock) { prefixCache[index] }
+                if (prefix != null) {
+                    val end = minOf(withinPart + count, prefix.size)
+                    if (end > withinPart) {
+                        prefix.copyInto(buffer, offset, withinPart, end)
+                        return end - withinPart
+                    }
+                }
+            } else if (withinPart == prefixLen) {
+                val prefix = synchronized(partLock) { prefixCache[index] }
+                if (prefix != null && prefix.size == prefixLen) {
+                    val loaded =
+                        try {
+                            fetchPartRange(index, part, prefixLen, part.size.toInt())
+                        } catch (_: HlsRangeUnsupportedException) {
+                            rangeUnsupported = true
+                            null
+                        }
+                    when (loaded) {
+                        is PartRange.Full -> {
+                            if (loaded.bytes.size.toLong() != part.size) {
+                                throw IOException("SoundCloud HLS segment length changed")
+                            }
+                            putCache(index, loaded.bytes)
+                            loaded.bytes.copyInto(buffer, offset, withinPart, withinPart + count)
+                            return count
+                        }
+
+                        is PartRange.Slice -> {
+                            if (loaded.bytes.size != part.size.toInt() - prefixLen) {
+                                throw IOException("SoundCloud HLS segment length changed")
+                            }
+                            val full = ByteArray(part.size.toInt())
+                            prefix.copyInto(full, 0)
+                            loaded.bytes.copyInto(full, prefixLen)
+                            putCache(index, full)
+                            full.copyInto(buffer, offset, withinPart, withinPart + count)
+                            return count
+                        }
+
+                        null -> {}
+                    }
+                }
+            }
+        }
+        val full = loadPart(index)
+        if (full.size.toLong() != part.size) throw IOException("SoundCloud HLS segment length changed")
+        full.copyInto(buffer, offset, withinPart, withinPart + count)
+        return count
+    }
+
+    private fun loadPartPrefix(
+        index: Int,
+        part: Part,
+        prefixLen: Int,
+    ) {
+        synchronized(partLock) {
+            prefixCache[index]?.let { if (it.size >= prefixLen) return }
+        }
+        val loaded =
+            try {
+                fetchPartRange(index, part, 0, prefixLen)
+            } catch (_: HlsRangeUnsupportedException) {
+                rangeUnsupported = true
+                null
+            }
+        when (loaded) {
+            is PartRange.Full -> {
+                putCache(index, loaded.bytes)
+            }
+
+            is PartRange.Slice -> {
+                putPrefixCache(index, loaded.bytes)
+            }
+
+            null -> {
+                val full = loadPart(index)
+                putPrefixCache(index, full.copyOfRange(0, minOf(prefixLen, full.size)))
+            }
+        }
+    }
+
+    private sealed interface PartRange {
+        class Slice(
+            val bytes: ByteArray,
+        ) : PartRange
+
+        class Full(
+            val bytes: ByteArray,
+        ) : PartRange
+    }
+
+    private fun fetchPartRange(
+        index: Int,
+        part: Part,
+        from: Int,
+        to: Int,
+    ): PartRange {
+        checkOpen()
+        val expected = to - from
+        val request =
+            Request
+                .Builder()
+                .url(part.url)
+                .apply {
+                    headers.forEach { (name, value) -> header(name, value) }
+                    header("Accept", "*/*")
+                    header("Accept-Encoding", "identity")
+                    header("Range", "bytes=$from-${to - 1}")
+                }.build()
+        var unsupported = false
+        val result =
+            withTransientRetries {
+                execute(request) { response ->
+                    when {
+                        response.code == 206 -> {
+                            validateHlsSegmentContentType(response.header("Content-Type"))
+                            checkSegmentEncoding(response)
+                            val range = hlsContentRangePattern.matchEntire(response.header("Content-Range")?.trim().orEmpty())
+                            if (range == null ||
+                                range.groupValues[1].toIntOrNull() != from ||
+                                range.groupValues[2].toIntOrNull() != to - 1 ||
+                                range.groupValues[3].toLongOrNull() != part.size
+                            ) {
+                                unsupported = true
+                                return@execute null
+                            }
+                            val declaredLength = response.header("Content-Length")?.toLongOrNull()
+                            if (declaredLength != null && declaredLength != expected.toLong()) {
+                                throw HlsRequestException("SoundCloud HLS segment length changed", retryable = false)
+                            }
+                            val bytes = response.body.byteStream().readNBytes(expected + 1)
+                            if (bytes.size > expected) {
+                                throw HlsRequestException("SoundCloud HLS segment exceeds its expected range", retryable = false)
+                            }
+                            if (bytes.size < expected) throw IOException("SoundCloud HLS segment is truncated")
+                            PartRange.Slice(bytes)
+                        }
+
+                        response.code == 200 -> {
+                            validateHlsSegmentContentType(response.header("Content-Type"))
+                            checkSegmentEncoding(response)
+                            val declaredLength = response.header("Content-Length")?.toLongOrNull()
+                            if (declaredLength != null && declaredLength > part.size) {
+                                throw HlsRequestException("SoundCloud HLS segment length changed", retryable = false)
+                            }
+                            val bytes = response.body.byteStream().readNBytes(part.size.toInt() + 1)
+                            if (bytes.size > part.size) {
+                                throw HlsRequestException("SoundCloud HLS segment exceeds its expected size", retryable = false)
+                            }
+                            if (bytes.size.toLong() < part.size) {
+                                unsupported = true
+                                return@execute null
+                            }
+                            PartRange.Full(bytes)
+                        }
+
+                        response.code == 400 || response.code == 405 || response.code == 416 -> {
+                            // Accessing a segment with a Range header can be rejected even when the whole segment is available.
+                            unsupported = true
+                            null
+                        }
+
+                        !response.isSuccessful -> {
+                            throw hlsStatusException("SoundCloud HLS segment returned", response.code)
+                        }
+
+                        else -> {
+                            unsupported = true
+                            null
+                        }
+                    }
+                }
+            }
+        if (result != null) return result
+        if (unsupported) throw HlsRangeUnsupportedException()
+        throw IOException("SoundCloud HLS segment range response is unavailable")
+    }
+
+    private fun checkSegmentEncoding(response: Response) {
+        val contentEncoding = response.header("Content-Encoding")
+        if (contentEncoding != null && !contentEncoding.equals("identity", ignoreCase = true)) {
+            throw HlsRequestException(
+                "SoundCloud HLS segment has an unsupported content encoding",
+                retryable = false,
+            )
+        }
+    }
+
     private fun fetchPart(index: Int): ByteArray {
         checkOpen()
         val part =
@@ -618,13 +863,7 @@ internal class SoundCloudHlsInputStream(
                     throw hlsStatusException("SoundCloud HLS segment returned", response.code)
                 }
                 validateHlsSegmentContentType(response.header("Content-Type"))
-                val contentEncoding = response.header("Content-Encoding")
-                if (contentEncoding != null && !contentEncoding.equals("identity", ignoreCase = true)) {
-                    throw HlsRequestException(
-                        "SoundCloud HLS segment has an unsupported content encoding",
-                        retryable = false,
-                    )
-                }
+                checkSegmentEncoding(response)
                 val declaredLength = response.header("Content-Length")?.toLongOrNull()
                 if (declaredLength != null && declaredLength != part.size) {
                     throw HlsRequestException("SoundCloud HLS segment length changed", retryable = false)
@@ -656,6 +895,20 @@ internal class SoundCloudHlsInputStream(
 
     private fun cachedBytes(): Long = cache.values.sumOf { it.size.toLong() }
 
+    private fun putPrefixCache(
+        index: Int,
+        bytes: ByteArray,
+    ) {
+        synchronized(partLock) {
+            if (closed) return
+            prefixCache[index] = bytes
+            while (prefixCache.values.sumOf { it.size.toLong() } > MAX_CACHED_HLS_PREFIX_BYTES && prefixCache.size > 1) {
+                val oldest = prefixCache.entries.firstOrNull()?.key ?: break
+                prefixCache.remove(oldest)
+            }
+        }
+    }
+
     private fun <T> withTransientRetries(block: () -> T): T {
         var lastError: IOException? = null
         for (attempt in 0..MAX_HLS_TRANSIENT_RETRIES) {
@@ -681,7 +934,12 @@ internal class SoundCloudHlsInputStream(
     private fun hlsStatusException(
         prefix: String,
         status: Int,
-    ): HlsRequestException = HlsRequestException("$prefix $status", retryable = status in 500..599)
+    ): HlsRequestException =
+        HlsRequestException(
+            "$prefix $status",
+            retryable = status in 500..599,
+            playbackHttpStatusCode = status,
+        )
 
     private fun awaitRetry(attempt: Int) {
         val delayMs = (HLS_RETRY_BASE_DELAY_MS shl (attempt - 1)).coerceAtMost(HLS_RETRY_MAX_DELAY_MS)
@@ -751,5 +1009,9 @@ internal class SoundCloudHlsInputStream(
 private class HlsRequestException(
     message: String,
     val retryable: Boolean,
+    override val playbackHttpStatusCode: Int? = null,
     cause: Throwable? = null,
-) : IOException(message, cause)
+) : IOException(message, cause),
+    PlaybackHttpStatusCarrier
+
+private class HlsRangeUnsupportedException : Exception()
