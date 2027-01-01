@@ -20,6 +20,7 @@ import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
+import com.metrolist.shared.uncensor.isIntactManagedUncensorDownload
 import com.metrolist.shared.uncensor.isManagedUncensorDownload
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
@@ -441,6 +442,8 @@ internal object AndroidLocalUncensor {
         file.isFile && file.length() >= 1024 && file.canRead() &&
             file.extension.lowercase() in extensionSet
 
+    private fun isUsableDownloadedFile(file: File): Boolean = isAudioFile(file) && isIntactManagedUncensorDownload(file)
+
     @Volatile private var catalog = "" to emptyMap<String, List<UncensorMatcher.Identity>>()
     private val catalogLock = Any()
 
@@ -575,7 +578,7 @@ internal object AndroidLocalUncensor {
     ): Int {
         val candidates = LinkedHashMap<String, String>()
         for ((song, file) in entries) {
-            if (!supports(song) || !isAudioFile(file)) continue
+            if (!supports(song) || !isUsableDownloadedFile(file)) continue
             if (song.id !in candidates) candidates[song.id] = Uri.fromFile(file).toString()
         }
         if (candidates.isEmpty()) return 0
@@ -594,7 +597,7 @@ internal object AndroidLocalUncensor {
             }
         return candidates.count { (songId, uri) ->
             val rule = updated[songId]
-            rule != null && (rule == uri || runCatching { isAudioUri(context, rule.toUri()) }.getOrDefault(false))
+            rule != null && (rule == uri || runCatching { isUsableRule(context, songId, rule) }.getOrDefault(false))
         }
     }
 
@@ -608,15 +611,33 @@ internal object AndroidLocalUncensor {
     )
 
     // A missing automatic download binding behaves like an absent rule; manual overrides and exclusions still block.
-    private fun isManagedDownloadRule(
+    private fun isManagedDownloadUri(
         songId: String,
-        raw: String?,
+        uri: Uri,
     ): Boolean {
-        if (raw == null) return false
-        val uri = raw.toUri()
         if (uri.scheme != "file") return false
         val name = File(uri.path.orEmpty()).name
         return name.isNotBlank() && isManagedUncensorDownload(songId, name)
+    }
+
+    private fun isManagedDownloadRule(
+        songId: String,
+        raw: String?,
+    ): Boolean = raw != null && isManagedDownloadUri(songId, raw.toUri())
+
+    private fun hasIntactManagedAudio(
+        songId: String,
+        uri: Uri,
+    ): Boolean = !isManagedDownloadUri(songId, uri) || isIntactManagedUncensorDownload(File(uri.path.orEmpty()))
+
+    private fun isUsableRule(
+        context: Context,
+        songId: String,
+        raw: String,
+    ): Boolean {
+        val uri = raw.toUri()
+        val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment ?: return false
+        return isAudioUri(context, uri, name) && hasIntactManagedAudio(songId, uri)
     }
 
     internal fun hasBlockingOverride(
@@ -638,7 +659,9 @@ internal object AndroidLocalUncensor {
             val managed = isManagedDownloadRule(song.id, raw)
             val uri = raw.toUri()
             val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment
-            if (name != null && isAudioUri(context, uri, name)) return Match(uri, name, null)
+            if (name != null && isAudioUri(context, uri, name) && hasIntactManagedAudio(song.id, uri)) {
+                return Match(uri, name, null)
+            }
             if (!managed) return null
         }
         val local = _library.value
@@ -646,7 +669,8 @@ internal object AndroidLocalUncensor {
         val target = UncensorMatcher.song(song)
         val best =
             UncensorMatcher.best(target, song.duration, local.byTitle[target.lookup].orEmpty()) { recording ->
-                isAudioUri(context, recording.uri, recording.name)
+                isAudioUri(context, recording.uri, recording.name) &&
+                    hasIntactManagedAudio(song.id, recording.uri)
             }
         return best?.let { Match(it.uri, it.name, it.seconds) }
     }
