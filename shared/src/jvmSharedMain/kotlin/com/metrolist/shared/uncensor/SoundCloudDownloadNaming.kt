@@ -6,6 +6,7 @@
 package com.metrolist.shared.uncensor
 
 import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.playback.hasIntactStoredAudio
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
@@ -21,6 +22,7 @@ private const val COLLISION_MARGIN_BYTES = 8
 private const val MAX_STEM_BYTES = MAX_FILENAME_BYTES - MAX_TEMP_SUFFIX_BYTES - COLLISION_MARGIN_BYTES
 private const val MAX_COLLISION_ATTEMPTS = 1_000
 private const val ID_TOKEN_HEX_DIGITS = 16
+private const val MIN_MANAGED_AUDIO_BYTES = 8L * 1024L
 private val MANAGED_AUDIO_EXTENSIONS = setOf("m4a", "opus", "mp3", "ogg", "flac", "wav", "webm", "aac")
 private const val HEX = "0123456789abcdef"
 
@@ -59,23 +61,28 @@ fun isManagedUncensorDownload(
 private fun matchesManagedUncensorDownload(
     token: String,
     fileName: String,
-): Boolean {
-    if (fileName.isEmpty() || fileName.startsWith('.') || '/' in fileName || '\\' in fileName) return false
+): Boolean = managedUncensorDownloadToken(fileName) == token
+
+private fun managedUncensorDownloadToken(fileName: String): String? {
+    if (fileName.isEmpty() || fileName.startsWith('.') || '/' in fileName || '\\' in fileName) return null
     val dot = fileName.lastIndexOf('.')
-    if (dot <= 0 || dot == fileName.lastIndex) return false
-    if (fileName.substring(dot + 1).lowercase(Locale.ROOT) !in MANAGED_AUDIO_EXTENSIONS) return false
+    if (dot <= 0 || dot == fileName.lastIndex) return null
+    if (fileName.substring(dot + 1).lowercase(Locale.ROOT) !in MANAGED_AUDIO_EXTENSIONS) return null
     val stem = fileName.substring(0, dot)
-    val marker = " [$token"
-    val start = stem.lastIndexOf(marker)
-    if (start <= 0 || !stem.endsWith("]")) return false
-    val readable = stem.substring(0, start)
-    if (readable.isBlank()) return false
+    if (!stem.endsWith("]")) return null
+    val start = stem.lastIndexOf(" [")
+    if (start <= 0) return null
+    if (stem.substring(0, start).isBlank()) return null
     val suffix = stem.substring(start + 2, stem.length - 1)
-    if (suffix == token) return true
-    if (!suffix.startsWith("$token-")) return false
-    val attempt = suffix.substring(token.length + 1)
-    if (attempt.isEmpty() || attempt.length > 3 || !attempt.all(Char::isDigit)) return false
-    return attempt.toIntOrNull()?.let { it in 1 until MAX_COLLISION_ATTEMPTS } == true
+    if (suffix.length < ID_TOKEN_HEX_DIGITS) return null
+    val token = suffix.substring(0, ID_TOKEN_HEX_DIGITS)
+    if (!token.all { it in HEX }) return null
+    if (suffix.length == ID_TOKEN_HEX_DIGITS) return token
+    if (suffix[ID_TOKEN_HEX_DIGITS] != '-') return null
+    val attempt = suffix.substring(ID_TOKEN_HEX_DIGITS + 1)
+    if (attempt.isEmpty() || attempt.length > 3 || !attempt.all(Char::isDigit)) return null
+    if (attempt.toIntOrNull()?.let { it in 1 until MAX_COLLISION_ATTEMPTS } != true) return null
+    return token
 }
 
 fun managedUncensorDownloadFiles(
@@ -89,6 +96,72 @@ fun managedUncensorDownloadFiles(
         ?.sortedBy { it.name }
         .orEmpty()
 }
+
+/**
+ * Directory listing shared by repeated managed download lookups. The directory timestamp is
+ * revalidated on every use and this process's own publishes are added incrementally, so retries
+ * and bulk downloads do not rescan the folder per track.
+ */
+class ManagedUncensorDownloadIndex(
+    val directory: File,
+) {
+    private val lock = Any()
+    private var present = false
+    private var stamp = 0L
+    private val filesByToken = mutableMapOf<String, List<File>>()
+
+    init {
+        synchronized(lock) { rebuildLocked() }
+    }
+
+    fun isStale(): Boolean =
+        synchronized(lock) {
+            val exists = directory.isDirectory
+            if (exists != present) return true
+            if (!exists) return false
+            stamp != directory.lastModified()
+        }
+
+    fun files(songId: String): List<File> = synchronized(lock) { filesByToken[songIdToken(songId)].orEmpty() }
+
+    fun recordPublished(
+        songId: String,
+        file: File,
+    ) {
+        synchronized(lock) {
+            val token = songIdToken(songId)
+            if (managedUncensorDownloadToken(file.name) != token) return
+            val existing = filesByToken[token].orEmpty()
+            if (existing.none { it.name == file.name }) {
+                filesByToken[token] = (existing + file).sortedBy { it.name }
+            }
+            present = directory.isDirectory
+            if (present) stamp = directory.lastModified()
+        }
+    }
+
+    private fun rebuildLocked() {
+        present = directory.isDirectory
+        // Read the timestamp before listing so a concurrent change forces another rebuild instead of
+        // hiding behind a newer timestamp.
+        stamp = if (present) directory.lastModified() else 0L
+        filesByToken.clear()
+        if (!present) return
+        val grouped = mutableMapOf<String, MutableList<File>>()
+        directory.listFiles()?.forEach { file ->
+            val token = managedUncensorDownloadToken(file.name) ?: return@forEach
+            grouped.getOrPut(token) { mutableListOf() } += file
+        }
+        for ((token, files) in grouped) filesByToken[token] = files.sortedBy { it.name }
+    }
+}
+
+/**
+ * Checks that a managed download is a real audio file with an intact container, cached by the shared
+ * stored-audio check. Managed downloads are full tracks, so tiny snippets are rejected as well.
+ */
+fun isIntactManagedUncensorDownload(file: File): Boolean =
+    file.length() >= MIN_MANAGED_AUDIO_BYTES && hasIntactStoredAudio(file, expectedSize = null)
 
 fun publishManagedUncensorDownload(
     source: File,

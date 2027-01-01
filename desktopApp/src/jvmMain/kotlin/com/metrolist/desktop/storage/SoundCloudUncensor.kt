@@ -13,8 +13,9 @@ import com.metrolist.shared.network.desktopOkHttpClient
 import com.metrolist.shared.playback.ffmpeg.isTrustedSoundCloudMediaUrl
 import com.metrolist.shared.playback.ffmpeg.soundCloudMediaClient
 import com.metrolist.shared.state.GlobalYouTube
+import com.metrolist.shared.uncensor.ManagedUncensorDownloadIndex
 import com.metrolist.shared.uncensor.SoundCloudStreamPolicy
-import com.metrolist.shared.uncensor.managedUncensorDownloadFiles
+import com.metrolist.shared.uncensor.isIntactManagedUncensorDownload
 import com.metrolist.shared.uncensor.managedUncensorDownloadStem
 import com.metrolist.shared.uncensor.publishManagedUncensorDownload
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -163,6 +164,8 @@ internal object SoundCloudUncensor {
     private val sessionLock = Mutex()
     private val locksLock = Any()
     private val downloadLocks = mutableMapOf<String, DownloadLock>()
+    private val managedIndexLock = Any()
+    private var managedIndex: ManagedUncensorDownloadIndex? = null
     private val failures = mutableMapOf<String, Long>()
     private val streamFailures = mutableMapOf<String, Long>()
     private val resolveCache = mutableMapOf<String, CachedResolve>()
@@ -292,6 +295,25 @@ internal object SoundCloudUncensor {
 
     private fun cacheKey(song: SongItem): String = "${song.id}\n${song.duration}"
 
+    /**
+     * Drops the cached stream only when it is the URL that failed, then resolves again through
+     * [streamResource]. Existing failure cooldowns stay in place and the failed URL is never
+     * returned again.
+     */
+    suspend fun refreshStreamResource(
+        song: SongItem,
+        failedUrl: String,
+    ): PlaybackResource? {
+        val key = cacheKey(song)
+        synchronized(locksLock) {
+            if (resolveCache[key]?.resolved?.streamUrl == failedUrl) {
+                resolveCache.remove(key)
+            }
+        }
+        val resource = streamResource(song)
+        return resource?.takeIf { it.url != failedUrl }
+    }
+
     private fun markStreamFailure(key: String) {
         val now = System.currentTimeMillis()
         synchronized(locksLock) {
@@ -396,12 +418,21 @@ internal object SoundCloudUncensor {
     private fun findExisting(
         outputDir: File,
         song: SongItem,
-    ): File? = managedUncensorDownloadFiles(outputDir, song.id).firstOrNull(::isValidExistingAudio)
+    ): File? = managedIndexFor(outputDir).files(song.id).firstOrNull(::isValidExistingAudio)
+
+    private fun managedIndexFor(outputDir: File): ManagedUncensorDownloadIndex {
+        val directory = outputDir.absoluteFile.normalize()
+        synchronized(managedIndexLock) {
+            val current = managedIndex
+            if (current != null && current.directory == directory && !current.isStale()) return current
+            return ManagedUncensorDownloadIndex(directory).also { managedIndex = it }
+        }
+    }
 
     private fun isValidExistingAudio(file: File): Boolean {
         val length = file.length()
         if (length < MIN_AUDIO_BYTES || length > MAX_AUDIO_BYTES) return false
-        return LocalUncensor.isAudio(file) && looksLikeAudio(file)
+        return LocalUncensor.isAudio(file) && looksLikeAudio(file) && isIntactManagedUncensorDownload(file)
     }
 
     private suspend fun downloadInternal(
@@ -415,40 +446,53 @@ internal object SoundCloudUncensor {
             val token = System.nanoTime()
             val source = File(outputDir, ".$stem.$token.source")
             var rendered: File? = null
-            try {
-                downloadMedia(resolved, source)
-                val taggedSong =
-                    song.copy(
-                        title = song.canonicalTitle ?: song.title,
-                        artists = song.canonicalArtists ?: song.artists,
-                    )
-                rendered =
-                    try {
-                        AudioDownloadTranscoder
-                            .streamCopy(source, taggedSong, { extension ->
-                                File(outputDir, ".$stem.$token.validate.$extension")
-                            })
-                            ?.file
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        AppLogger.warning("SoundCloudUncensor", "Stream copy failed; transcoding instead", error)
-                        null
-                    }
-                val candidate =
-                    rendered ?: File(outputDir, ".$stem.$token.validate.m4a").also { destination ->
-                        rendered = destination
-                        AudioDownloadTranscoder.transcodeToM4a(source, destination, taggedSong)
-                    }
-                validateRenderedAudio(candidate)
-                val destination = publishManagedUncensorDownload(candidate, outputDir, song, candidate.extension.lowercase())
-                rendered = null
-                destination
-            } finally {
-                source.delete()
-                rendered?.delete()
-            }
+            val destination =
+                try {
+                    downloadMedia(resolved, source)
+                    val taggedSong =
+                        song.copy(
+                            title = song.canonicalTitle ?: song.title,
+                            artists = song.canonicalArtists ?: song.artists,
+                        )
+                    rendered =
+                        try {
+                            AudioDownloadTranscoder
+                                .streamCopy(source, taggedSong, { extension ->
+                                    File(outputDir, ".$stem.$token.validate.$extension")
+                                })
+                                ?.file
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            AppLogger.warning("SoundCloudUncensor", "Stream copy failed; transcoding instead", error)
+                            null
+                        }
+                    val candidate =
+                        rendered ?: File(outputDir, ".$stem.$token.validate.m4a").also { destination ->
+                            rendered = destination
+                            AudioDownloadTranscoder.transcodeToM4a(source, destination, taggedSong)
+                        }
+                    validateRenderedAudio(candidate)
+                    if (!isIntactManagedUncensorDownload(candidate)) throw IOException("SoundCloud audio file is incomplete")
+                    publishManagedUncensorDownload(candidate, outputDir, song, candidate.extension.lowercase()).also { rendered = null }
+                } finally {
+                    source.delete()
+                    rendered?.delete()
+                }
+            noteManagedPublished(outputDir, song.id, destination)
+            destination
         }
+
+    private fun noteManagedPublished(
+        outputDir: File,
+        songId: String,
+        file: File,
+    ) {
+        val directory = outputDir.absoluteFile.normalize()
+        synchronized(managedIndexLock) {
+            managedIndex?.takeIf { it.directory == directory }?.recordPublished(songId, file)
+        }
+    }
 
     private suspend fun resolve(song: SongItem): ResolvedTrack? {
         val artist = (song.canonicalArtists ?: song.artists).joinToString(", ") { it.name.trim() }.trim()

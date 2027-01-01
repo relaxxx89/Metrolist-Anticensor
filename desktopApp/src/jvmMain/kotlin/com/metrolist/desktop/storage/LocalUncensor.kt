@@ -19,6 +19,7 @@ import com.metrolist.shared.playback.ffmpeg.measureLocalLoudnessDb
 import com.metrolist.shared.playback.ffmpeg.readLocalAudioTags
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
+import com.metrolist.shared.uncensor.isIntactManagedUncensorDownload
 import com.metrolist.shared.uncensor.isManagedUncensorDownload
 import com.metrolist.shared.utils.XdgUtils
 import com.metrolist.shared.utils.replaceText
@@ -570,7 +571,7 @@ internal object LocalUncensor {
     fun bindDownloadedRecordings(entries: List<Pair<SongItem, File>>): Int {
         val candidates = LinkedHashMap<String, String>()
         for ((song, file) in entries) {
-            if (!supports(song) || !isAudio(file)) continue
+            if (!supports(song) || !isUsableDownloadedFile(file)) continue
             if (song.id !in candidates) candidates[song.id] = file.absolutePath
         }
         if (candidates.isEmpty()) return 0
@@ -589,7 +590,7 @@ internal object LocalUncensor {
             }
         return candidates.count { (songId, path) ->
             val rule = updated[songId]
-            rule != null && (rule == path || isAudio(File(rule)))
+            rule != null && (rule == path || isUsableRule(songId, rule))
         }
     }
 
@@ -626,6 +627,17 @@ internal object LocalUncensor {
         return attrs.isRegularFile && attrs.size() >= 1024 && Files.isReadable(file.toPath())
     }
 
+    private fun isUsableDownloadedFile(file: File): Boolean = isAudio(file) && isIntactManagedUncensorDownload(file)
+
+    private fun isUsableRule(
+        songId: String,
+        path: String,
+    ): Boolean {
+        val file = File(path)
+        if (!isAudio(file)) return false
+        return !isManagedDownloadRule(songId, path) || isIntactManagedUncensorDownload(file)
+    }
+
     // A missing automatic download binding behaves like an absent rule; manual overrides and exclusions still block.
     private fun isManagedDownloadRule(
         songId: String,
@@ -652,13 +664,18 @@ internal object LocalUncensor {
         if (song.id in overrides) {
             val raw = overrides[song.id] ?: return null
             val file = File(raw)
-            if (isAudio(file)) return file
+            if (isUsableRule(song.id, raw)) return file
             if (!isManagedDownloadRule(song.id, raw)) return null
         }
         val local = index.value
         if (local.folder != folder || !listed(song)) return null
         val target = UncensorMatcher.song(song)
-        return UncensorMatcher.best(target, song.duration, local.byTitle[target.lookup].orEmpty())
+        val candidates =
+            local.byTitle[target.lookup].orEmpty().filter { recording ->
+                !isManagedUncensorDownload(song.id, recording.file.name) ||
+                    isIntactManagedUncensorDownload(recording.file)
+            }
+        return UncensorMatcher.best(target, song.duration, candidates)
     }
 
     fun fileFor(song: SongItem): File? {
