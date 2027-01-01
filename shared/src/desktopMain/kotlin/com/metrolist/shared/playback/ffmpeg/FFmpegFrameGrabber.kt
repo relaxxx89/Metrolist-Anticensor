@@ -28,6 +28,9 @@ import kotlin.math.roundToLong
 
 private const val MAX_SOFTWARE_VIDEO_DECODER_THREADS = 4
 
+// AVERROR(EIO); -1 is AVERROR(EPERM) and misreports a failed source read.
+private const val AVERROR_EIO = -5
+
 private fun ffmpegErrorDescription(code: Int): String =
     ByteArray(128).also { av_strerror(code, it, it.size.toLong()) }.decodeToString().substringBefore('\u0000')
 
@@ -123,7 +126,7 @@ class FFmpegFrameGrabber : FrameGrabber {
                         ) {
                             Logger.w("FFmpegGrabber", "Error on InputStream.read()", t)
                         }
-                        -1
+                        AVERROR_EIO
                     }
                 }
             }.retainReference<Read_packet_Pointer_BytePointer_int>()
@@ -755,11 +758,14 @@ class FFmpegFrameGrabber : FrameGrabber {
                 av_dict_free(options)
             }
 
+            throwSourceFailure("avformat_open_input")
+
             oc!!.max_delay(maxDelay)
 
             if (findStreamInfo) {
                 ret = avformat_find_stream_info(oc, null as PointerPointer<*>?)
                 if (ret < 0) throw Exception("avformat_find_stream_info() error $ret: ${ffmpegErrorDescription(ret)}.")
+                throwSourceFailure("avformat_find_stream_info")
             }
 
             if (av_log_get_level() >= AV_LOG_INFO) av_dump_format(oc, 0, diagnosticFilename, 0)
@@ -977,6 +983,11 @@ class FFmpegFrameGrabber : FrameGrabber {
             }
             started = true
         }
+    }
+
+    private fun throwSourceFailure(stage: String) {
+        val failure = (sourceInputStream as? PlaybackPositionInput)?.streamFailure ?: return
+        throw Exception("Media source failed during $stage: ${failure.message}", failure)
     }
 
     private fun initPictureRGB() {
@@ -1678,10 +1689,10 @@ class FFmpegFrameGrabber : FrameGrabber {
                         if (!keyFrames || picture!!.pict_type() == AV_PICTURE_TYPE_I) {
                             val pts = picture!!.best_effort_timestamp()
                             val tb = video_st!!.time_base()
-                            _timestamp = 1000000L * pts * tb.num() / tb.den()
-                            val ts0 = if (oc!!.start_time() != AV_NOPTS_VALUE) oc!!.start_time() else 0L
+                            val startOffsetUs = sourceStartOffsetUs()
+                            _timestamp = 1000000L * pts * tb.num() / tb.den() - startOffsetUs
                             _frameNumber =
-                                ((_timestamp - ts0) * frameRate / 1000000L)
+                                (_timestamp * frameRate / 1000000L)
                                     .roundToLong()
                                     .toInt()
                             frame!!.image = image_buf
@@ -1716,7 +1727,7 @@ class FFmpegFrameGrabber : FrameGrabber {
 
                         val pts = samples_frame!!.best_effort_timestamp()
                         val tb = audio_st!!.time_base()
-                        _timestamp = 1000000L * pts * tb.num() / tb.den()
+                        _timestamp = 1000000L * pts * tb.num() / tb.den() - sourceStartOffsetUs()
                         frame!!.samples = samples_buf
                         if (doProcessing) processSamples()
                         done = true
@@ -1766,6 +1777,11 @@ class FFmpegFrameGrabber : FrameGrabber {
             setTimestamp(value, false)
         }
 
+    private fun sourceStartOffsetUs(): Long =
+        oc?.takeUnless { it.isNull }?.let { ctx ->
+            if (ctx.start_time() != AV_NOPTS_VALUE) ctx.start_time() else 0L
+        } ?: 0L
+
     @Synchronized
     fun setTimestamp(
         timestamp: Long,
@@ -1778,11 +1794,10 @@ class FFmpegFrameGrabber : FrameGrabber {
             _timestamp = ts
         } else {
             ts = ts * AV_TIME_BASE / 1000000L
-            var ts0 = if (oc!!.start_time() != AV_NOPTS_VALUE) oc!!.start_time() else 0L
+            val ts0 = sourceStartOffsetUs()
 
             if (checkFrame && (hasVideo() || hasAudio())) {
                 var early_ts = ts + ts0
-                ts += ts0
 
                 var initialSeekPosition: Long
                 var maxSeekSteps = 0L
@@ -1848,7 +1863,7 @@ class FFmpegFrameGrabber : FrameGrabber {
 
                     var delta = 0.0
                     if (frameDuration > 0.0) {
-                        delta = (currentTs - ts0) / frameDuration - ((currentTs - ts0) / frameDuration).roundToLong()
+                        delta = currentTs / frameDuration - (currentTs / frameDuration).roundToLong()
                         if (abs(delta) > 0.2) delta = 0.0
                     }
                     currentTs -= delta * frameDuration
