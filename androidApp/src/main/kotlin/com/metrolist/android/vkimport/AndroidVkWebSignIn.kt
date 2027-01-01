@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,8 +41,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -62,6 +66,7 @@ import com.metrolist.shared.generated.resources.vk_web_blocked_navigation
 import com.metrolist.shared.generated.resources.vk_web_debug_status
 import com.metrolist.shared.generated.resources.vk_web_error_browser
 import com.metrolist.shared.generated.resources.vk_web_open_desktop
+import com.metrolist.shared.generated.resources.vk_web_reset_view
 import com.metrolist.shared.generated.resources.vk_web_slow_load
 import com.metrolist.shared.ui.navigation.NavigationBackHandler
 import com.metrolist.shared.utils.BlockScreenshots
@@ -112,8 +117,8 @@ private enum class VkDebugHost(
     Www("WWW"),
     Mobile("M"),
     Id("ID"),
-    Login("LOGIN"),
-    Oauth("OAUTH"),
+    Login("LG"),
+    Oauth("OA"),
 }
 
 private enum class VkPageEvent(
@@ -147,6 +152,9 @@ private data class VkDebugStatus(
     val event: VkPageEvent? = null,
     val blocked: VkBlockReason? = null,
     val failure: VkFailureKind? = null,
+    val viewportHeight: Int = 0,
+    val scrollY: Int = 0,
+    val contentHeight: Int = 0,
 )
 
 private class VkWebSessionState {
@@ -157,6 +165,8 @@ private class VkWebSessionState {
     var rendererGone by mutableStateOf(false)
     var blockedReason by mutableStateOf<VkBlockReason?>(null)
     var debugStatus by mutableStateOf(VkDebugStatus())
+    var idAuth by mutableStateOf(false)
+    var viewportPulse by mutableStateOf(false)
     var generation by mutableIntStateOf(0)
     var loadAttempt by mutableIntStateOf(0)
     var nativeUserAgent: String? = null
@@ -197,6 +207,8 @@ private class VkWebViewController(
     var rendererGone: Boolean = false
         private set
     private var disposed: Boolean = false
+    private var authScrollResetDone: Boolean = false
+    private var authImeCloseChecked: Boolean = false
 
     init {
         view.configureVkWebView()
@@ -239,6 +251,46 @@ private class VkWebViewController(
         state.debugStatus = state.debugStatus.copy(blocked = reason)
     }
 
+    fun refreshDebugMetrics() {
+        state.debugStatus =
+            state.debugStatus.copy(
+                viewportHeight = view.height.coerceAtLeast(0),
+                scrollY = view.scrollY.coerceAtLeast(0),
+                contentHeight = view.contentHeight.coerceAtLeast(0),
+            )
+    }
+
+    private fun maybeResetAuthScroll() {
+        if (!isActive() || !state.idAuth || authScrollResetDone) return
+        if (view.scrollY != 0) {
+            view.scrollTo(0, 0)
+            authScrollResetDone = true
+        }
+        refreshDebugMetrics()
+    }
+
+    fun recheckAuthScrollAfterImeClose() {
+        if (!isActive() || !state.idAuth || authImeCloseChecked) return
+        authImeCloseChecked = true
+        view.requestLayout()
+        maybeResetAuthScroll()
+    }
+
+    fun resetAuthViewport() {
+        if (!isActive()) return
+        authScrollResetDone = true
+        view.scrollTo(0, 0)
+        view.requestLayout()
+        view.invalidate()
+        refreshDebugMetrics()
+        view.post {
+            if (!isActive()) return@post
+            view.scrollTo(0, 0)
+            view.requestLayout()
+            refreshDebugMetrics()
+        }
+    }
+
     fun onPageStarted(url: String?) {
         if (!isActive()) return
         if (url == null || !VkWebReader.allowNavigation(url)) {
@@ -256,26 +308,42 @@ private class VkWebViewController(
         state.failed = false
         state.blockedReason = null
         val category = vkHostCategory(url)
+        val wasIdAuth = state.idAuth
+        state.idAuth = category == VkDebugHost.Id
+        if (state.idAuth && !wasIdAuth) {
+            authScrollResetDone = false
+            authImeCloseChecked = false
+        }
         state.debugStatus =
             state.debugStatus.copy(
                 host = category ?: state.debugStatus.host,
                 event = VkPageEvent.Started,
             )
+        refreshDebugMetrics()
     }
 
     fun onPageCommitVisible(url: String?) {
-        if (!isActive() || isStaleUrl(url)) return
+        if (!isActive() || state.awaitingNewPage || isStaleUrl(url)) return
         val category = vkHostCategory(url ?: view.url)
+        if (category != null) state.idAuth = category == VkDebugHost.Id
         state.debugStatus =
             state.debugStatus.copy(
                 host = category ?: state.debugStatus.host,
                 event = VkPageEvent.Committed,
             )
+        refreshDebugMetrics()
+        if (state.idAuth) {
+            view.post {
+                if (!isActive()) return@post
+                maybeResetAuthScroll()
+            }
+        }
     }
 
     fun onPageFinished(url: String?) {
         if (!isActive() || state.awaitingNewPage || isStaleUrl(url)) return
         val category = vkHostCategory(url ?: view.url)
+        if (category != null) state.idAuth = category == VkDebugHost.Id
         state.debugStatus =
             state.debugStatus.copy(
                 host = category ?: state.debugStatus.host,
@@ -283,6 +351,13 @@ private class VkWebViewController(
             )
         state.loading = false
         state.slowLoad = false
+        refreshDebugMetrics()
+        if (state.idAuth) {
+            view.post {
+                if (!isActive()) return@post
+                maybeResetAuthScroll()
+            }
+        }
     }
 
     fun onBlockedNavigation(url: String?) {
@@ -400,7 +475,10 @@ internal fun AndroidVkWebSignIn(
     val state = remember { VkWebSessionState() }
     val controllers = remember { mutableMapOf<WebView, VkWebViewController>() }
     var webViewUnavailable by remember { mutableStateOf(false) }
+    var imeWasVisible by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
 
     if (webViewUnavailable) {
         VkWebUnavailableContent(onBack = onBack)
@@ -414,6 +492,7 @@ internal fun AndroidVkWebSignIn(
         state.loading = true
         state.blockedReason = null
         state.debugStatus = VkDebugStatus()
+        state.idAuth = false
         state.loadAttempt++
         state.navigationGeneration++
         val controller = state.activeController
@@ -480,12 +559,32 @@ internal fun AndroidVkWebSignIn(
         }
     }
 
+    LaunchedEffect(imeVisible, state.idAuth) {
+        withFrameNanos { }
+        val controller = state.activeController
+        controller?.refreshDebugMetrics()
+        if (!imeVisible && state.idAuth && imeWasVisible) {
+            controller?.recheckAuthScrollAfterImeClose()
+        }
+        imeWasVisible = imeVisible
+    }
+
+    LaunchedEffect(state.viewportPulse) {
+        if (state.viewportPulse) {
+            withFrameNanos { }
+            state.viewportPulse = false
+            withFrameNanos { }
+            state.activeController?.resetAuthViewport()
+        }
+    }
+
     VkWebPane(
         onLoaded = onLoaded,
         onBack = onBack,
         evaluate = evaluate,
         openMusic = openMusic,
         onReloadSignIn = reloadSignIn,
+        hideBottomControls = state.idAuth,
         browser = { modifier ->
             Column(modifier) {
                 if (BuildConfig.DEBUG) {
@@ -493,6 +592,10 @@ internal fun AndroidVkWebSignIn(
                     Text(
                         stringResource(
                             Res.string.vk_web_debug_status,
+                            debug.viewportHeight,
+                            debug.scrollY,
+                            debug.contentHeight,
+                            if (state.idAuth) 1 else 0,
                             debug.host?.code ?: VK_DEBUG_NONE,
                             debug.event?.code ?: VK_DEBUG_NONE,
                             debug.blocked?.code ?: VK_DEBUG_NONE,
@@ -520,6 +623,14 @@ internal fun AndroidVkWebSignIn(
                     } else {
                         Spacer(Modifier.weight(1f))
                     }
+                    if (state.idAuth) {
+                        TextButton(
+                            onClick = { state.viewportPulse = true },
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Text(stringResource(Res.string.vk_web_reset_view))
+                        }
+                    }
                     TextButton(
                         onClick = openDesktopVk,
                         shapes = ButtonDefaults.shapes(),
@@ -529,7 +640,7 @@ internal fun AndroidVkWebSignIn(
                 }
                 if (!state.failed && !state.rendererGone) {
                     VkAndroidLoadStatus(
-                        loading = state.loading,
+                        loading = state.loading && !state.idAuth,
                         slowLoad = state.slowLoad,
                         onRetry = retry,
                     )
@@ -538,7 +649,7 @@ internal fun AndroidVkWebSignIn(
                     if (!state.rendererGone) {
                         key(state.generation) {
                             AndroidView(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().padding(bottom = if (state.viewportPulse) 1.dp else 0.dp),
                                 factory = { viewContext ->
                                     val view = runCatching { WebView(viewContext) }.getOrNull()
                                     if (view == null) {
