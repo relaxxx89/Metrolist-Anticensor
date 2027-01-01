@@ -26,6 +26,7 @@ import com.metrolist.shared.model.toEntity
 import com.metrolist.shared.playlist.PlaylistChanges
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.SongLikeState
+import com.metrolist.shared.utils.md5Hex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -345,43 +346,205 @@ class PlaylistImportManager(
         songs: List<SongItem>,
         session: PlaybackTrackingSession,
         importSourceId: String,
+        isolatedSourceId: String? = null,
         coverUrl: String? = null,
     ): PlaylistEntity =
         importDestinationMutex.withLock {
-            findImportedRemotePlaylist(importSourceId)?.let { return@withLock it }
+            val plannedIds = songs.map(SongItem::id)
+            var sourceId = importSourceId
+            // A diverging destination is never reused or edited: fall through to a playlist keyed by the
+            // divergent snapshot, and repeat if that one was edited too. The bound keeps a playlist that
+            // stays divergent (or a constantly changing remote) from looping forever.
+            repeat(REMOTE_DESTINATION_ATTEMPTS) { attempt ->
+                val existing = database.dao().findImportedPlaylistCopy(sourceId, legacyName = null, browseId = null)
+                if (existing == null) {
+                    requireSignedIn()
+                    repository.checkPlaylistSession(session)
+                    val title = destinationTitle(name)
+                    requireDestinationSongs(songs)
+                    currentCoroutineContext().ensureActive()
+                    return@withLock createRemotePlaylistDestination(title, songs, session, sourceId, coverUrl)
+                }
+                val checked =
+                    checkExistingRemoteDestination(
+                        existing = existing,
+                        name = name,
+                        songs = songs,
+                        plannedIds = plannedIds,
+                        session = session,
+                        coverUrl = coverUrl,
+                    )
+                checked.playlist?.let { return@withLock it }
+                requireSignedIn()
+                repository.checkPlaylistSession(session)
+                destinationTitle(name)
+                requireDestinationSongs(songs)
+                val nextSourceId =
+                    isolatedSourceIdFor(
+                        baseSourceId = isolatedSourceId ?: importSourceId,
+                        sourceId = sourceId,
+                        localIds = checked.localIds,
+                        remoteIds = checked.remoteIds.orEmpty(),
+                        plannedIds = plannedIds,
+                    )
+                if (nextSourceId == sourceId || attempt == REMOTE_DESTINATION_ATTEMPTS - 1) {
+                    throw ImportException(
+                        ImportErrorKey.Generic,
+                        IllegalStateException("Imported playlist diverged from this plan"),
+                    )
+                }
+                sourceId = nextSourceId
+            }
+            throw ImportException(
+                ImportErrorKey.Generic,
+                IllegalStateException("Imported playlist diverged from this plan"),
+            )
+        }
+
+    private data class CheckedRemoteDestination(
+        val playlist: PlaylistEntity?,
+        val localIds: List<String>,
+        val remoteIds: List<String>?,
+    )
+
+    /** A null playlist means the remote diverged from the plan; local and last-read remote ids say how. */
+    private suspend fun checkExistingRemoteDestination(
+        existing: PlaylistEntity,
+        name: String,
+        songs: List<SongItem>,
+        plannedIds: List<String>,
+        session: PlaybackTrackingSession,
+        coverUrl: String?,
+    ): CheckedRemoteDestination {
+        if (existing.isLocal || !existing.isEditable) {
+            throw ImportException(ImportErrorKey.Generic, IllegalStateException("Imported playlist cannot be edited"))
+        }
+        val remoteId = existing.browseId?.removePrefix("VL")?.takeIf(String::isNotBlank)
+        val localIds = database.dao().playlistSongMaps(existing.id, 0).map { it.songId }
+        if (remoteId == null) {
             requireSignedIn()
             repository.checkPlaylistSession(session)
-            val title = name.trim()
-            if (title.isBlank()) throw ImportException(ImportErrorKey.EmptyInput)
-            if (songs.isEmpty()) throw ImportException(ImportErrorKey.NoTracksToImport)
-            val now = Clock.System.now().toLocalDateTime(TimeZone.UTC)
+            val title = destinationTitle(name)
+            requireDestinationSongs(songs)
             currentCoroutineContext().ensureActive()
-            // Keep creation and its local mapping together so cancellation cannot orphan the remote playlist.
-            val playlist =
+            // A pending row has no remote counterpart yet, so its local rows cannot have been confirmed
+            // remotely; starting the import into the freshly bound playlist would skip re-adding them
+            // while the plan still expects them. Only an empty pending row may be bound.
+            if (localIds.isNotEmpty()) {
+                return CheckedRemoteDestination(playlist = null, localIds = localIds, remoteIds = emptyList())
+            }
+            return CheckedRemoteDestination(
+                playlist = bindPendingRemotePlaylist(existing, title, songs, session, coverUrl),
+                localIds = localIds,
+                remoteIds = emptyList(),
+            )
+        }
+        requireSignedIn()
+        repository.checkPlaylistSession(session)
+        return when (val confirmation = confirmRemoteSongIds(remoteId, localIds, plannedIds, session)) {
+            is RemoteConfirmation.Confirmed -> {
+                CheckedRemoteDestination(playlist = existing, localIds = localIds, remoteIds = confirmation.ids)
+            }
+
+            is RemoteConfirmation.Diverged -> {
+                CheckedRemoteDestination(playlist = null, localIds = localIds, remoteIds = confirmation.ids)
+            }
+        }
+    }
+
+    private fun isolatedSourceIdFor(
+        baseSourceId: String,
+        sourceId: String,
+        localIds: List<String>,
+        remoteIds: List<String>,
+        plannedIds: List<String>,
+    ): String {
+        val builder = StringBuilder()
+        builder.append("isolated\u0000")
+        builder.append(baseSourceId).append('\u0000')
+        builder.append(sourceId).append('\u0000')
+        builder.append(localIds.size).append('\u0000')
+        localIds.forEach { builder.append(it).append('\u0000') }
+        builder.append(remoteIds.size).append('\u0000')
+        remoteIds.forEach { builder.append(it).append('\u0000') }
+        builder.append(plannedIds.size).append('\u0000')
+        plannedIds.forEach { builder.append(it).append('\u0000') }
+        return "vk-transfer-v1:" + md5Hex(builder.toString())
+    }
+
+    private fun destinationTitle(name: String): String =
+        name.trim().also { if (it.isEmpty()) throw ImportException(ImportErrorKey.EmptyInput) }
+
+    private fun requireDestinationSongs(songs: List<SongItem>) {
+        if (songs.isEmpty()) throw ImportException(ImportErrorKey.NoTracksToImport)
+    }
+
+    private suspend fun createRemotePlaylistDestination(
+        title: String,
+        songs: List<SongItem>,
+        session: PlaybackTrackingSession,
+        importSourceId: String,
+        coverUrl: String?,
+    ): PlaylistEntity {
+        val now = Clock.System.now().toLocalDateTime(TimeZone.UTC)
+        val firstThumbnail = songs.firstOrNull { !it.thumbnail.isNullOrBlank() }?.thumbnail
+        val pending =
+            PlaylistEntity(
+                name = title,
+                bookmarkedAt = now,
+                createdAt = now,
+                lastUpdateTime = now,
+                isEditable = true,
+                isAutoSync = true,
+                isLocal = false,
+                thumbnailUrl = coverUrl?.takeIf(String::isNotBlank) ?: firstThumbnail,
+                customThumbnailUrl = coverUrl?.takeIf(String::isNotBlank),
+                remoteSongCount = songs.size,
+                importSourceId = importSourceId,
+            )
+        // Reserve the local mapping first so a local write failure cannot leave an unreferenced remote playlist.
+        database.dao().upsert(pending)
+        val playlist =
+            try {
                 withContext(NonCancellable) {
                     val remoteId = repository.createPlaylist(title, session).getOrThrow().removePrefix("VL")
-                    val firstThumbnail = songs.firstOrNull { !it.thumbnail.isNullOrBlank() }?.thumbnail
-                    val created =
-                        PlaylistEntity(
-                            name = title,
-                            browseId = remoteId,
-                            bookmarkedAt = now,
-                            createdAt = now,
-                            lastUpdateTime = now,
-                            isEditable = true,
-                            isAutoSync = true,
-                            isLocal = false,
-                            thumbnailUrl = coverUrl?.takeIf(String::isNotBlank) ?: firstThumbnail,
-                            customThumbnailUrl = coverUrl?.takeIf(String::isNotBlank),
-                            remoteSongCount = songs.size,
-                            importSourceId = importSourceId,
-                        )
+                    val created = pending.copy(browseId = remoteId)
                     database.dao().upsert(created)
                     created
                 }
-            repository.checkPlaylistSession(session)
-            playlist
-        }
+            } catch (error: Throwable) {
+                withContext(NonCancellable) { runCatching { database.dao().deletePlaylistById(pending.id) } }
+                throw error
+            }
+        repository.checkPlaylistSession(session)
+        return playlist
+    }
+
+    private suspend fun bindPendingRemotePlaylist(
+        existing: PlaylistEntity,
+        title: String,
+        songs: List<SongItem>,
+        session: PlaybackTrackingSession,
+        coverUrl: String?,
+    ): PlaylistEntity {
+        val firstThumbnail = songs.firstOrNull { !it.thumbnail.isNullOrBlank() }?.thumbnail
+        val playlist =
+            withContext(NonCancellable) {
+                val remoteId = repository.createPlaylist(title, session).getOrThrow().removePrefix("VL")
+                val updated =
+                    existing.copy(
+                        name = title,
+                        browseId = remoteId,
+                        thumbnailUrl = existing.thumbnailUrl ?: coverUrl?.takeIf(String::isNotBlank) ?: firstThumbnail,
+                        customThumbnailUrl = existing.customThumbnailUrl ?: coverUrl?.takeIf(String::isNotBlank),
+                        remoteSongCount = songs.size,
+                    )
+                database.dao().upsert(updated)
+                updated
+            }
+        repository.checkPlaylistSession(session)
+        return playlist
+    }
 
     internal suspend fun findImportedRemotePlaylist(importSourceId: String): PlaylistEntity? {
         val existing = database.dao().findImportedPlaylistCopy(importSourceId, legacyName = null, browseId = null) ?: return null
@@ -586,12 +749,31 @@ class PlaylistImportManager(
 
             val remoteId = playlist.browseId?.removePrefix("VL")?.takeUnless { playlist.isLocal }
             resumablePlaylist = playlist.takeIf { remoteId != null || destination is Destination.EXISTING }
-            val remoteCounts =
+            val remoteIds =
                 if (shouldLoadRemotePlaylistSongs(remoteId, createdRemotePlaylistId)) {
-                    remoteSongCounts(requireNotNull(remoteId)).toMutableMap()
+                    val remote = requireNotNull(remoteId)
+                    if (stopOnFirstRemoteAddFailure) {
+                        val localIds = database.dao().playlistSongMaps(playlist.id, 0).map { it.songId }
+                        // The confirmed snapshot is the one used for writing, never a second independent read.
+                        when (val confirmation = confirmRemoteSongIds(remote, localIds, importSongs.map(SongItem::id), session)) {
+                            is RemoteConfirmation.Confirmed -> {
+                                confirmation.ids
+                            }
+
+                            is RemoteConfirmation.Diverged -> {
+                                throw ImportException(
+                                    ImportErrorKey.Generic,
+                                    IllegalStateException("Imported playlist diverged from this plan"),
+                                )
+                            }
+                        }
+                    } else {
+                        remotePlaylistSongIds(remote)
+                    }
                 } else {
-                    mutableMapOf()
+                    emptyList()
                 }
+            val remoteCounts = remoteIds.groupingBy { it }.eachCount().toMutableMap()
             val requestedCounts = mutableMapOf<String, Int>()
 
             fun nextOccurrence(song: SongItem): Int = (requestedCounts.getOrElse(song.id) { 0 } + 1).also { requestedCounts[song.id] = it }
@@ -655,7 +837,14 @@ class PlaylistImportManager(
                     val occurrence = nextOccurrence(song)
                     val addedRemotely = remoteCounts.getOrElse(song.id) { 0 } < occurrence
                     if (addedRemotely) {
-                        val addResult = addRemoteSong(remoteId, song.id, occurrence, session)
+                        val addResult =
+                            addRemoteSong(
+                                remoteId,
+                                song.id,
+                                occurrence,
+                                session,
+                                reconcileAmbiguousAdds = stopOnFirstRemoteAddFailure,
+                            )
                         if (addResult.isFailure) {
                             failedSongCount++
                             if (firstFailure == null) firstFailure = addResult.exceptionOrNull()
@@ -799,22 +988,80 @@ class PlaylistImportManager(
             onCandidates = onCandidates,
         )
 
-    private suspend fun remoteSongCounts(playlistId: String): Map<String, Int> {
-        val counts = mutableMapOf<String, Int>()
+    private sealed interface RemoteConfirmation {
+        data class Confirmed(
+            val ids: List<String>,
+        ) : RemoteConfirmation
+
+        data class Diverged(
+            val ids: List<String>,
+        ) : RemoteConfirmation
+    }
+
+    private suspend fun confirmRemoteSongIds(
+        remotePlaylistId: String,
+        localIds: List<String>,
+        plannedIds: List<String>,
+        session: PlaybackTrackingSession,
+    ): RemoteConfirmation {
+        var lastError: Exception? = null
+        var lastRead: List<String>? = null
+        repeat(REMOTE_CONFIRMATION_READS) { attempt ->
+            try {
+                val remoteIds = remotePlaylistSongIds(remotePlaylistId)
+                lastRead = remoteIds
+                if (isResumableImportState(localIds, remoteIds, plannedIds)) return RemoteConfirmation.Confirmed(remoteIds)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastError = error
+            }
+            if (attempt < REMOTE_CONFIRMATION_READS - 1) {
+                delay(REMOTE_ADD_RETRY_DELAY_MILLIS.milliseconds)
+                repository.checkPlaylistSession(session)
+            }
+        }
+        // A stale read can only explain a shorter remote list once; repeated divergence means the playlist was edited.
+        return RemoteConfirmation.Diverged(lastRead ?: throw lastError ?: ImportException(ImportErrorKey.Generic))
+    }
+
+    private suspend fun remotePlaylistSongIds(playlistId: String): List<String> {
+        val ids = mutableListOf<String>()
         repository.getPlaylistPages(playlistId, applyContentFilters = false).collect { page ->
             check(!page.isOffline) { "Playlist is only available offline" }
-            page.sections.playlistSongOccurrences().forEach { song -> counts[song.id] = counts.getOrElse(song.id) { 0 } + 1 }
+            page.sections.playlistSongOccurrences().forEach { song -> ids += song.id }
         }
-        return counts
+        return ids
     }
+
+    private suspend fun remoteSongCounts(playlistId: String): Map<String, Int> =
+        remotePlaylistSongIds(playlistId).groupingBy { it }.eachCount()
 
     private suspend fun addRemoteSong(
         playlistId: String,
         songId: String,
         occurrence: Int,
         session: PlaybackTrackingSession,
+        reconcileAmbiguousAdds: Boolean = false,
     ): Result<Unit> {
         var failure: Result<Unit> = repository.addToPlaylist(playlistId, songId, session = session)
+        if (reconcileAmbiguousAdds) {
+            if (failure.isSuccess) return failure
+            // A failed acknowledgement may still have been applied, and a later read can lag. Re-read before ever repeating.
+            repeat(REMOTE_CONFIRMATION_READS) { attempt ->
+                val remoteCounts =
+                    try {
+                        Result.success(remoteSongCounts(playlistId))
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        Result.failure(error)
+                    }
+                if ((remoteCounts.getOrNull()?.get(songId) ?: 0) >= occurrence) return Result.success(Unit)
+                if (attempt < REMOTE_CONFIRMATION_READS - 1) delay(REMOTE_ADD_RETRY_DELAY_MILLIS.milliseconds)
+            }
+            return failure
+        }
         repeat(REMOTE_ADD_RETRIES) { attempt ->
             if (failure.isSuccess) return failure
             val remoteCounts =
@@ -980,6 +1227,8 @@ class PlaylistImportManager(
         const val MAX_PLAYLIST_TRACKS = 100_000
         private const val RESOLVE_CONCURRENCY = 4
         private const val REMOTE_ADD_RETRIES = 2
+        private const val REMOTE_CONFIRMATION_READS = 3
+        private const val REMOTE_DESTINATION_ATTEMPTS = 3
         private const val REMOTE_ADD_RETRY_DELAY_MILLIS = 500L
 
         internal fun shouldRetryRemoteAdd(
@@ -1017,6 +1266,17 @@ class PlaylistImportManager(
         }
     }
 }
+
+internal fun isResumableImportState(
+    localSongIds: List<String>,
+    remoteSongIds: List<String>,
+    plannedSongIds: List<String>,
+): Boolean {
+    if (!remoteSongIds.isPrefixOf(plannedSongIds)) return false
+    return localSongIds.isPrefixOf(remoteSongIds)
+}
+
+private fun List<String>.isPrefixOf(other: List<String>): Boolean = size <= other.size && other.subList(0, size) == this
 
 private fun PlaylistImportManager.CsvTrack.withCustomTitle(song: SongItem): SongItem {
     val titleOverride = customTitle?.takeIf(String::isNotBlank) ?: return song

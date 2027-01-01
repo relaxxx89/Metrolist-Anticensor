@@ -1,7 +1,6 @@
 package com.metrolist.shared.vkimport
 
 import com.metrolist.shared.api.YouTubeRepository.PlaybackTrackingSession
-import com.metrolist.shared.db.entities.PlaylistEntity
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.playlistimport.ImportErrorKey
 import com.metrolist.shared.playlistimport.ImportException
@@ -38,7 +37,6 @@ class VkReview internal constructor(
     internal val checkpointMemoryKey: String?,
 ) {
     internal val accountScope: String = reviewAccountScope(resolution.session)
-    internal val destinations: MutableMap<String, PlaylistEntity> = mutableMapOf()
 }
 
 data class VkResult(
@@ -167,14 +165,16 @@ class VkTransfer(
                 val confirmedSongIds = linkedSetOf<String>()
                 for (target in targets) {
                     manager.checkImportSession(session)
+                    // Revalidate on every save, including a retry of this same review: the remote may
+                    // have been edited between attempts, and a different choice may now be selected.
                     val destination =
-                        review.destinations[target.sourceKey] ?: manager
-                            .prepareRemotePlaylistDestination(
-                                name = target.name,
-                                songs = target.matches.map { it.second },
-                                session = session,
-                                importSourceId = target.sourceKey,
-                            ).also { review.destinations[target.sourceKey] = it }
+                        manager.prepareRemotePlaylistDestination(
+                            name = target.name,
+                            songs = target.matches.map { it.second },
+                            session = session,
+                            importSourceId = target.sourceKey,
+                            isolatedSourceId = target.isolatedSourceKey,
+                        )
                     manager.checkImportSession(session)
                     val base = completedProgress
                     var processed = 0
@@ -228,15 +228,17 @@ class VkTransfer(
             if (name.isEmpty()) throw ImportException(ImportErrorKey.EmptyInput)
             val matches = select(orderedUniqueTracks(review.collections)).distinctBy { it.second.id }
             if (matches.isEmpty()) throw ImportException(ImportErrorKey.NoTracksToImport)
+            val sourceKey =
+                transferSourceKey(
+                    accountScope = review.accountScope,
+                    mode = "combined",
+                    name = name,
+                    collections = review.collections,
+                )
             return listOf(
                 TransferTarget(
-                    sourceKey =
-                        transferSourceKey(
-                            accountScope = review.accountScope,
-                            mode = "combined",
-                            name = name,
-                            collections = review.collections,
-                        ),
+                    sourceKey = sourceKey,
+                    isolatedSourceKey = isolatedTransferSourceKey(sourceKey, matches.map { it.second.id }),
                     name = name,
                     matches = matches,
                 ),
@@ -250,15 +252,17 @@ class VkTransfer(
                     if (matches.isEmpty()) return@forEach
                     val name = collection.title.trim().ifEmpty { collection.id.trim() }
                     if (name.isEmpty()) throw ImportException(ImportErrorKey.EmptyInput)
+                    val sourceKey =
+                        transferSourceKey(
+                            accountScope = review.accountScope,
+                            mode = "collection",
+                            name = name,
+                            collections = listOf(collection),
+                        )
                     add(
                         TransferTarget(
-                            sourceKey =
-                                transferSourceKey(
-                                    accountScope = review.accountScope,
-                                    mode = "collection",
-                                    name = name,
-                                    collections = listOf(collection),
-                                ),
+                            sourceKey = sourceKey,
+                            isolatedSourceKey = isolatedTransferSourceKey(sourceKey, matches.map { it.second.id }),
                             name = name,
                             matches = matches,
                         ),
@@ -272,6 +276,7 @@ class VkTransfer(
 
 private data class TransferTarget(
     val sourceKey: String,
+    val isolatedSourceKey: String,
     val name: String,
     val matches: List<Pair<CsvTrack, SongItem>>,
 )
@@ -367,6 +372,18 @@ private fun transferSourceKey(
             builder.appendCsvTrackFingerprint(track)
         }
     }
+    return TRANSFER_SOURCE_PREFIX + builder.toString().sha256Hex()
+}
+
+private fun isolatedTransferSourceKey(
+    sourceKey: String,
+    selectedSongIds: List<String>,
+): String {
+    val builder = StringBuilder()
+    builder.appendField("isolated")
+    builder.appendField(sourceKey)
+    builder.append(selectedSongIds.size).append(':')
+    selectedSongIds.forEach { songId -> builder.appendField(songId) }
     return TRANSFER_SOURCE_PREFIX + builder.toString().sha256Hex()
 }
 
