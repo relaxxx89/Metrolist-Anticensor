@@ -28,10 +28,13 @@ data class UncensorRecording(
 object UncensorMatcher {
     private val punctuation = Regex("""[^\p{L}\p{N}]+""")
     private val artistSeparator = Regex("""(?i)\s+(?:feat(?:uring)?|ft)\.?\s+|\s+[xх]\s+|[,;&/]""")
-    private val featured =
+    private val featuredBracketed =
         Regex(
-            """(?i)(?:\s*[(\[]\s*(?:feat(?:uring)?|ft)\.?\s+[^()\[\]]*[)\]])|(?:\s+(?:feat(?:uring)?|ft)\.?\s+[^()\[\]]*)""",
+            """(?i)\s*[(\[]\s*(?:feat(?:uring)?|ft)\.?\s+[^()\[\]]*[)\]]""",
         )
+    private val featuredIntroducer = Regex("""(?i)\s+(?:feat(?:uring)?|ft)\.?\s+""")
+    private val guestBoundary = Regex("""\s*[(\[]|\s+[-–—]\s+|\s*\|\s*""")
+    private val words = Regex("""[\p{L}\p{N}]+""")
     private val edition = Regex("""(?:^| )(?:без цензуры|нецензурная версия|оригинал|uncensored|explicit|no censor|original version)$""")
     private val clean = Regex("""(?:^| )(?:clean(?: version)?|censored|radio edit|цензурная версия|с цензурой)$""")
     private val separator = Regex("""\s+[-–—]\s+""")
@@ -98,6 +101,35 @@ object UncensorMatcher {
             "8d",
             "live",
         )
+    private val qualifierMarkers =
+        listOf(
+            "clean version",
+            "radio edit",
+            "radio version",
+            "radio mix",
+            "radio",
+            "цензурная версия",
+            "зацензуренная версия",
+            "с цензурой",
+            "бип",
+            "радиоверсия",
+            "без мата",
+            "клип",
+            "версия для радио",
+            "demo",
+            "демо",
+            "edit",
+            "acoustic",
+            "ускоренная версия",
+            "замедленная версия",
+            "ost",
+            "official audio",
+        )
+    private val versionPhrases: List<List<String>> =
+        (unwantedMarkers + uncensoredMarkers + qualifierMarkers)
+            .distinct()
+            .map { marker -> words.findAll(marker).map { normalize(it.value) }.toList() }
+            .filter { it.isNotEmpty() }
     private val transliteration =
         "абвгдежзийклмнопрстуфхцчшщъыьэюя"
             .toList()
@@ -161,7 +193,63 @@ object UncensorMatcher {
             .filter(String::isNotBlank)
             .toSet()
 
-    private fun baseTitle(title: String): String = normalize(title.replace(featured, " "))
+    private fun versionSuffixIndex(
+        raw: String,
+        tailStart: Int,
+        limit: Int,
+    ): Int? {
+        if (limit <= tailStart) return null
+        val tokens =
+            words
+                .findAll(raw.substring(tailStart, limit))
+                .map { it.range.first + tailStart to normalize(it.value) }
+                .toList()
+        if (tokens.size < 2) return null
+        val reachable = BooleanArray(tokens.size + 1)
+        reachable[tokens.size] = true
+        for (index in tokens.size - 1 downTo 0) {
+            for (phrase in versionPhrases) {
+                val end = index + phrase.size
+                if (end <= tokens.size && reachable[end] && phrase.indices.all { tokens[index + it].second == phrase[it] }) {
+                    reachable[index] = true
+                    break
+                }
+            }
+        }
+        for (index in 1 until tokens.size) {
+            if (reachable[index]) return tokens[index].first
+        }
+        return null
+    }
+
+    private fun guestBoundaryIndex(
+        raw: String,
+        tailStart: Int,
+    ): Int {
+        val separator = guestBoundary.find(raw.substring(tailStart))
+        val delimiter = separator?.let { tailStart + it.range.first } ?: raw.length
+        val versionSuffix = versionSuffixIndex(raw, tailStart, delimiter)
+        return versionSuffix?.coerceAtMost(delimiter) ?: delimiter
+    }
+
+    private fun stripGuests(value: String): String {
+        var result = featuredBracketed.replace(value, " ")
+        var searchFrom = 0
+        while (searchFrom < result.length) {
+            val match = featuredIntroducer.find(result, searchFrom) ?: break
+            val boundary = guestBoundaryIndex(result, match.range.last + 1)
+            result = result.substring(0, match.range.first) + " " + result.substring(boundary)
+            searchFrom = match.range.first + 1
+        }
+        return result
+    }
+
+    private fun baseTitle(title: String): String = normalize(stripGuests(title))
+
+    private fun exactTitle(value: String): String {
+        val base = baseTitle(value)
+        return base.replace(edition, "").trim().ifEmpty { base }
+    }
 
     private fun artistNameMatches(
         left: String,
@@ -267,7 +355,7 @@ object UncensorMatcher {
         fun titleMatches(candidate: String): Boolean =
             phoneticEquivalent(candidate, rawTitle) ||
                 phoneticEquivalent(candidate, target.title) ||
-                phoneticEquivalent(baseTitle(candidate), target.title)
+                phoneticEquivalent(exactTitle(candidate), target.title)
 
         if (titleMatches(candidateTitle) && hints.any(target::artistMatches)) return true
         val parts = separator.split(candidateTitle, limit = 2)
@@ -283,13 +371,21 @@ object UncensorMatcher {
         candidateTitle: String,
         hints: List<String>,
     ): Boolean {
+        val target = song(item)
         val stripped = stripUncensoredMarkers(candidateTitle)
         if (stripped.isBlank()) return false
         val targetTitle = normalize(item.canonicalTitle ?: item.title)
-        if (unwantedMarkers.any { containsPhrase(stripped, it) && !containsPhrase(targetTitle, it) }) return false
+        val parts = separator.split(candidateTitle, limit = 2)
+        val titlePart =
+            when {
+                parts.size == 2 && target.artistMatches(parts[0]) -> parts[1]
+                parts.size == 2 && target.artistMatches(parts[1]) -> parts[0]
+                else -> candidateTitle
+            }
+        val markerText = if (titlePart == candidateTitle) stripped else stripUncensoredMarkers(titlePart)
+        if (unwantedMarkers.any { containsPhrase(markerText, it) && !containsPhrase(targetTitle, it) }) return false
         if (soundCloudExact(item, stripped, hints)) return true
 
-        val target = song(item)
         val artistNames = (item.canonicalArtists ?: item.artists).map { it.name }
         val artistForms =
             listOf(normalize(artistNames.joinToString(" ")), target.primaryArtist)

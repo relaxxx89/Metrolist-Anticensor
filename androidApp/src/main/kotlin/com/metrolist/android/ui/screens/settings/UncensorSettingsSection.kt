@@ -183,24 +183,42 @@ internal fun UncensorSettingsSection() {
     }
 
     var pendingRuleSong by remember { mutableStateOf<SongItem?>(null) }
+    var pendingRuleSelection by remember { mutableStateOf<Long?>(null) }
     val singleFilePicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             val target = pendingRuleSong
+            val selection = pendingRuleSelection
             pendingRuleSong = null
-            if (uri != null && target != null) {
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                scope.launch {
-                    val ok =
-                        runCatching {
-                            withContext(Dispatchers.IO) { AndroidLocalUncensor.setRule(context, target.id, uri) }
-                        }.isSuccess
-                    if (ok) {
-                        AndroidLocalUncensor.requestRescan()
-                    } else {
-                        showError()
-                    }
+            pendingRuleSelection = null
+            if (target == null || selection == null) {
+                if (uri != null) showError()
+                return@rememberLauncherForActivityResult
+            }
+            if (uri == null) {
+                AndroidLocalUncensor.cancelRuleSelection(target.id, selection)
+                return@rememberLauncherForActivityResult
+            }
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            scope.launch {
+                val ok =
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            AndroidLocalUncensor.setRule(
+                                context,
+                                target.id,
+                                uri,
+                                expectedSelection = selection,
+                            )
+                        }
+                    }.getOrDefault(false)
+                if (ok) {
+                    AndroidLocalUncensor.requestRescan()
+                    playerConnection.invalidatePreloadedNextForUncensorChange()
+                } else {
+                    AndroidLocalUncensor.cancelRuleSelection(target.id, selection)
+                    showError()
                 }
             }
         }
@@ -212,6 +230,7 @@ internal fun UncensorSettingsSection() {
                 }.onSuccess {
                     settings.localUncensorFolder = uri.toString()
                     AndroidLocalUncensor.requestRescan()
+                    playerConnection.invalidatePreloadedNextForUncensorChange()
                 }.onFailure { showError() }
             }
         }
@@ -253,6 +272,7 @@ internal fun UncensorSettingsSection() {
                     result
                         .onSuccess { imported ->
                             AndroidLocalUncensor.requestRescan()
+                            playerConnection.invalidatePreloadedNextForUncensorChange()
                             Toast
                                 .makeText(
                                     context,
@@ -277,7 +297,10 @@ internal fun UncensorSettingsSection() {
                     title = stringResource(Res.string.local_uncensor_enable),
                     description = stringResource(Res.string.local_uncensor_description),
                     checked = enabled,
-                    onCheckedChange = { settings.localUncensorEnabled = it },
+                    onCheckedChange = {
+                        settings.localUncensorEnabled = it
+                        playerConnection.invalidatePreloadedNextForUncensorChange()
+                    },
                 )
             SettingsSubScreenItemRow(item = enableItem, isFirst = true, isLast = !enabled)
             if (enabled) {
@@ -313,7 +336,10 @@ internal fun UncensorSettingsSection() {
                         title = stringResource(Res.string.local_uncensor_auto_stream),
                         description = stringResource(Res.string.local_uncensor_auto_stream_desc),
                         checked = autoStream,
-                        onCheckedChange = { settings.localUncensorAutoStream = it },
+                        onCheckedChange = {
+                            settings.localUncensorAutoStream = it
+                            playerConnection.invalidatePreloadedNextForUncensorChange()
+                        },
                     ),
                 isFirst = true,
                 isLast = false,
@@ -341,6 +367,7 @@ internal fun UncensorSettingsSection() {
                             onClick = {
                                 settings.localUncensorFolder = ""
                                 AndroidLocalUncensor.requestRescan()
+                                playerConnection.invalidatePreloadedNextForUncensorChange()
                             },
                         ),
                     isFirst = false,
@@ -383,7 +410,10 @@ internal fun UncensorSettingsSection() {
                         title = stringResource(Res.string.local_uncensor_extended),
                         description = stringResource(Res.string.local_uncensor_extended_desc),
                         checked = settings.localUncensorExtended,
-                        onCheckedChange = { settings.localUncensorExtended = it },
+                        onCheckedChange = {
+                            settings.localUncensorExtended = it
+                            playerConnection.invalidatePreloadedNextForUncensorChange()
+                        },
                     ),
                 isFirst = false,
                 isLast = true,
@@ -445,8 +475,20 @@ internal fun UncensorSettingsSection() {
                                 },
                             enabled = !boundBusy,
                             onClick = {
+                                pendingRuleSong?.let { previous ->
+                                    pendingRuleSelection?.let { previousSelection ->
+                                        AndroidLocalUncensor.cancelRuleSelection(previous.id, previousSelection)
+                                    }
+                                }
+                                val selection = AndroidLocalUncensor.beginRuleSelection(song.id)
                                 pendingRuleSong = song
-                                singleFilePicker.launch(arrayOf("audio/*"))
+                                pendingRuleSelection = selection
+                                runCatching { singleFilePicker.launch(arrayOf("audio/*")) }.onFailure {
+                                    pendingRuleSong = null
+                                    pendingRuleSelection = null
+                                    AndroidLocalUncensor.cancelRuleSelection(song.id, selection)
+                                    showError()
+                                }
                             },
                         ),
                     isFirst = true,
@@ -470,7 +512,12 @@ internal fun UncensorSettingsSection() {
                                                             ?: return@withContext false
                                                     AndroidLocalUncensor.bindDownloadedRecording(context, song, file)
                                                 }
-                                            if (bound) AndroidLocalUncensor.requestRescan() else showError()
+                                            if (bound) {
+                                                AndroidLocalUncensor.requestRescan()
+                                                playerConnection.invalidatePreloadedNextForUncensorChange()
+                                            } else {
+                                                showError()
+                                            }
                                         } catch (error: CancellationException) {
                                             throw error
                                         } catch (_: Exception) {
@@ -491,7 +538,17 @@ internal fun UncensorSettingsSection() {
                                 enabled = !boundBusy,
                                 onClick = {
                                     scope.launch {
-                                        withContext(Dispatchers.IO) { AndroidLocalUncensor.setRule(context, song.id, null) }
+                                        val excluded =
+                                            runCatching {
+                                                withContext(Dispatchers.IO) {
+                                                    AndroidLocalUncensor.setRule(context, song.id, null)
+                                                }
+                                            }.getOrDefault(false)
+                                        if (excluded) {
+                                            playerConnection.invalidatePreloadedNextForUncensorChange()
+                                        } else {
+                                            showError()
+                                        }
                                     }
                                 },
                             ),
@@ -507,7 +564,15 @@ internal fun UncensorSettingsSection() {
                                 description = if (excluded) stringResource(Res.string.local_uncensor_exclude) else null,
                                 onClick = {
                                     scope.launch {
-                                        withContext(Dispatchers.IO) { AndroidLocalUncensor.reset(song.id) }
+                                        val reset =
+                                            runCatching {
+                                                withContext(Dispatchers.IO) { AndroidLocalUncensor.reset(song.id) }
+                                            }.isSuccess
+                                        if (reset) {
+                                            playerConnection.invalidatePreloadedNextForUncensorChange()
+                                        } else {
+                                            showError()
+                                        }
                                     }
                                 },
                             ),
@@ -517,7 +582,10 @@ internal fun UncensorSettingsSection() {
                 }
             }
         }
-        CloseMatchesSection(song, library, rules, boundBusy)
+        CloseMatchesSection(song, library, rules, boundBusy) {
+            AndroidLocalUncensor.requestRescan()
+            playerConnection.invalidatePreloadedNextForUncensorChange()
+        }
     }
 
     SettingsSubScreenGroup {
@@ -595,7 +663,15 @@ internal fun UncensorSettingsSection() {
     }
 
     val coverageState by
-        produceState<CoverageUiState>(CoverageUiState(), catalog, folder, library.snapshotHash, rules) {
+        produceState<CoverageUiState>(
+            CoverageUiState(),
+            catalog,
+            folder,
+            library.snapshotHash,
+            rules,
+            downloading,
+        ) {
+            if (downloading) return@produceState
             value =
                 withContext(Dispatchers.IO) {
                     runCatching {
@@ -631,14 +707,28 @@ internal fun UncensorSettingsSection() {
         currentSongTitle = currentSong?.title,
         onReset = { id ->
             scope.launch {
-                withContext(Dispatchers.IO) { AndroidLocalUncensor.reset(id) }
-                AndroidLocalUncensor.requestRescan()
+                val reset =
+                    runCatching {
+                        withContext(Dispatchers.IO) { AndroidLocalUncensor.reset(id) }
+                    }.isSuccess
+                if (reset) {
+                    AndroidLocalUncensor.requestRescan()
+                    playerConnection.invalidatePreloadedNextForUncensorChange()
+                } else {
+                    showError()
+                }
             }
         },
         onExport = { exportRulesLauncher.launch(rulesFilename) },
         onImport = { importRulesLauncher.launch(arrayOf("application/json", "text/plain")) },
     )
-    coverageState.coverage?.let { coverage -> VirtualCensoredSection(coverage) { downloading = it } }
+    coverageState.coverage?.let { coverage ->
+        VirtualCensoredSection(
+            coverage = coverage,
+            onDownloading = { downloading = it },
+            onRulesChanged = { playerConnection.invalidatePreloadedNextForUncensorChange() },
+        )
+    }
     ReplacementHistorySection(history)
 }
 
@@ -727,6 +817,7 @@ private fun DiagnosticsSection(
 private fun VirtualCensoredSection(
     coverage: AndroidLocalUncensor.LibraryCoverage,
     onDownloading: (Boolean) -> Unit,
+    onRulesChanged: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -831,6 +922,7 @@ private fun VirtualCensoredSection(
                                                 onDownloading(false)
                                             }
                                             AndroidLocalUncensor.requestRescan()
+                                            onRulesChanged()
                                             Toast
                                                 .makeText(
                                                     context,
@@ -930,6 +1022,7 @@ private fun CloseMatchesSection(
     library: AndroidLocalUncensor.Library,
     rules: Map<String, String?>,
     busy: Boolean,
+    onRuleApplied: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -979,13 +1072,23 @@ private fun CloseMatchesSection(
                             trailingContent = {
                                 TextButton(
                                     onClick = {
+                                        val selection = AndroidLocalUncensor.beginRuleSelection(song.id)
                                         scope.launch {
-                                            runCatching {
-                                                withContext(Dispatchers.IO) {
-                                                    AndroidLocalUncensor.setRule(context, song.id, match.uri)
-                                                }
-                                            }.onSuccess {
-                                                AndroidLocalUncensor.requestRescan()
+                                            val applied =
+                                                runCatching {
+                                                    withContext(Dispatchers.IO) {
+                                                        AndroidLocalUncensor.setRule(
+                                                            context,
+                                                            song.id,
+                                                            match.uri,
+                                                            expectedSelection = selection,
+                                                        )
+                                                    }
+                                                }.getOrDefault(false)
+                                            if (applied) {
+                                                onRuleApplied()
+                                            } else {
+                                                AndroidLocalUncensor.cancelRuleSelection(song.id, selection)
                                             }
                                         }
                                     },
