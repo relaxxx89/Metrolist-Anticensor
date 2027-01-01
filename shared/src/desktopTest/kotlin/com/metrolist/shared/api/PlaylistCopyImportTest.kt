@@ -416,10 +416,10 @@ class PlaylistCopyImportTest {
             Files.deleteIfExists(path)
             val database = getDatabaseBuilder(path.toFile()).build()
             val ids = listOf("vid-one", "vid-two")
-            val destinationSongs = mutableListOf<String>()
-            var creates = 0
-            var adds = 0
+            val destinationSongs = mutableMapOf<String, MutableList<String>>()
             val failBrowse = AtomicBoolean(true)
+            val failFirstAdd = AtomicBoolean(false)
+            var creates = 0
             val client =
                 HttpClient(
                     MockEngine { request ->
@@ -427,12 +427,14 @@ class PlaylistCopyImportTest {
                         val bodyJson = runCatching { Json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
                         val actions = bodyJson?.get("actions")?.jsonArray
                         val browseId = bodyJson?.get("browseId")?.jsonPrimitive?.content
+                        val title = bodyJson?.get("title")?.jsonPrimitive?.content
                         val (content, status) =
                             when {
-                                request.url.toString().contains("playlist/create") ||
-                                    bodyJson?.get("title")?.jsonPrimitive?.content == "Combined" -> {
+                                request.url.toString().contains("playlist/create") || title != null -> {
                                     creates++
-                                    """{"playlistId":"VLPLvk"}""" to HttpStatusCode.OK
+                                    val id = "PL$creates"
+                                    destinationSongs[id] = mutableListOf()
+                                    """{"playlistId":"VL$id"}""" to HttpStatusCode.OK
                                 }
 
                                 actions == null && ids.any { it in bodyText } -> {
@@ -442,23 +444,39 @@ class PlaylistCopyImportTest {
                                     }}}]}""" to HttpStatusCode.OK
                                 }
 
-                                browseId == "VLPLvk" -> {
+                                browseId?.removePrefix("VL") in destinationSongs -> {
                                     if (failBrowse.get()) {
                                         "{}" to HttpStatusCode.ServiceUnavailable
                                     } else {
-                                        playlist(destinationSongs) to HttpStatusCode.OK
+                                        playlist(destinationSongs.getValue(browseId!!.removePrefix("VL"))) to HttpStatusCode.OK
                                     }
                                 }
 
                                 actions != null -> {
+                                    val playlistId =
+                                        bodyJson
+                                            ?.get("playlistId")
+                                            ?.jsonPrimitive
+                                            ?.content
+                                            ?.removePrefix("VL")
+                                    val songs = destinationSongs.getValue(requireNotNull(playlistId))
+                                    var failed = false
                                     for (element in actions) {
                                         val action = element.jsonObject
                                         if (action["action"]?.jsonPrimitive?.content == "ACTION_ADD_VIDEO") {
-                                            adds++
-                                            destinationSongs += requireNotNull(action["addedVideoId"]).jsonPrimitive.content
+                                            val addedId = requireNotNull(action["addedVideoId"]).jsonPrimitive.content
+                                            if (addedId == ids.first() && failFirstAdd.get()) {
+                                                failed = true
+                                                break
+                                            }
+                                            songs += addedId
                                         }
                                     }
-                                    """{"status":"STATUS_SUCCEEDED"}""" to HttpStatusCode.OK
+                                    if (failed) {
+                                        "{}" to HttpStatusCode.ServiceUnavailable
+                                    } else {
+                                        """{"status":"STATUS_SUCCEEDED"}""" to HttpStatusCode.OK
+                                    }
                                 }
 
                                 else -> {
@@ -488,22 +506,58 @@ class PlaylistCopyImportTest {
                 assertEquals(2, review.exact)
                 assertTrue(runCatching { transfer.save(review, emptyMap()) { _, _ -> } }.isFailure)
                 assertEquals(1, creates)
-                assertEquals(0, adds)
-                assertTrue(destinationSongs.isEmpty())
+                assertTrue(destinationSongs.getValue("PL1").isEmpty())
+                val created = requireNotNull(database.dao().findPlaylistByName("Combined"))
+                assertTrue(database.dao().playlistSongMaps(created.id, 0).isEmpty())
+
                 failBrowse.set(false)
-                val result = transfer.save(review, emptyMap()) { _, _ -> }
-                assertEquals(2, result.saved)
-                assertEquals(1, result.playlists)
+                val firstRetry = transfer.save(review, emptyMap()) { _, _ -> }
+                assertEquals(2, firstRetry.saved)
+                assertEquals(1, firstRetry.playlists)
                 assertEquals(1, creates)
-                assertEquals(2, adds)
-                assertEquals(ids, destinationSongs)
-                val playlist = requireNotNull(database.dao().findPlaylistByName("Combined"))
-                assertEquals(ids, database.dao().playlistSongMaps(playlist.id, 0).map { it.songId })
-                val repeated = transfer.save(review, emptyMap()) { _, _ -> }
-                assertEquals(2, repeated.saved)
-                assertEquals(1, repeated.playlists)
+                assertEquals(ids, destinationSongs.getValue("PL1"))
+                assertEquals(ids, database.dao().playlistSongMaps(created.id, 0).map { it.songId })
+                val firstRepeated = transfer.save(review, emptyMap()) { _, _ -> }
+                assertEquals(2, firstRepeated.saved)
+                assertEquals(1, firstRepeated.playlists)
                 assertEquals(1, creates)
-                assertEquals(2, adds)
+                assertEquals(ids, destinationSongs.getValue("PL1"))
+                assertEquals(ids, database.dao().playlistSongMaps(created.id, 0).map { it.songId })
+
+                val orderedName = "Ordered"
+                val orderedReview = transfer.analyze(collections, orderedName) { _, _ -> }
+                assertEquals(2, orderedReview.exact)
+                failFirstAdd.set(true)
+                val failedProgress = mutableListOf<Pair<Int, Int>>()
+                val failure =
+                    assertFailsWith<PlaylistImportManager.IncompleteImportException> {
+                        transfer.save(orderedReview, emptyMap()) { done, total -> failedProgress += done to total }
+                    }
+                assertEquals(0, failure.importedSongCount)
+                assertEquals(2, failure.failedSongCount)
+                assertEquals(listOf(1 to 2), failedProgress)
+                assertEquals(2, creates)
+                assertTrue(destinationSongs.getValue("PL2").isEmpty())
+                val ordered = requireNotNull(database.dao().findPlaylistByName(orderedName))
+                assertTrue(database.dao().playlistSongMaps(ordered.id, 0).isEmpty())
+                assertEquals(ids, database.dao().playlistSongMaps(created.id, 0).map { it.songId })
+
+                failFirstAdd.set(false)
+                val retryProgress = mutableListOf<Pair<Int, Int>>()
+                val orderedRetry = transfer.save(orderedReview, emptyMap()) { done, total -> retryProgress += done to total }
+                assertEquals(2, orderedRetry.saved)
+                assertEquals(1, orderedRetry.playlists)
+                assertEquals(listOf(1 to 2, 2 to 2), retryProgress)
+                assertEquals(2, creates)
+                assertEquals(ids, destinationSongs.getValue("PL2"))
+                assertEquals(ordered.id, requireNotNull(database.dao().findPlaylistByName(orderedName)).id)
+                assertEquals(ids, database.dao().playlistSongMaps(ordered.id, 0).map { it.songId })
+                val orderedRepeated = transfer.save(orderedReview, emptyMap()) { _, _ -> }
+                assertEquals(2, orderedRepeated.saved)
+                assertEquals(1, orderedRepeated.playlists)
+                assertEquals(2, creates)
+                assertEquals(ids, destinationSongs.getValue("PL2"))
+                assertEquals(ids, database.dao().playlistSongMaps(ordered.id, 0).map { it.songId })
             } finally {
                 Settings.replaceSharedForTest(null)
                 tube.close()

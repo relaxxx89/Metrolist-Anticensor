@@ -58,6 +58,11 @@ on:
         required: false
         default: ''
         type: string
+      fork-version-code:
+        description: Explicit fork Android versionCode override, base*1000+build
+        required: false
+        default: ''
+        type: string
     secrets:
       GRADLE_ENCRYPTION_KEY:
         required: false
@@ -103,6 +108,7 @@ jobs:
         shell: bash
         env:
           APP_VERSION_OVERRIDE: ${{ inputs.app-version }}
+          FORK_VERSION_CODE: ${{ inputs.fork-version-code }}
           BUILD_VARIANT: ${{ inputs.variant }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           UPLOAD_SENTRY: ${{ inputs.upload-sentry }}
@@ -132,6 +138,13 @@ jobs:
           }
           if [[ -n "$APP_VERSION_OVERRIDE" ]]; then
             echo "ORG_GRADLE_PROJECT_appVersion=$version" >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$FORK_VERSION_CODE" ]]; then
+            if [[ ! "$FORK_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( FORK_VERSION_CODE > 2147483647 )); then
+              echo "Invalid forkVersionCode: $FORK_VERSION_CODE" >&2
+              exit 1
+            fi
+            echo "fork_version_code=$FORK_VERSION_CODE" >> "$GITHUB_OUTPUT"
           fi
 
           if [[ "$UPLOAD_SENTRY" == "true" ]]; then
@@ -192,6 +205,7 @@ jobs:
         shell: bash
         env:
           BUILD_VARIANT: ${{ inputs.variant }}
+          FORK_VERSION_CODE: ${{ steps.config.outputs.fork_version_code }}
           ASSEMBLE: ${{ inputs.assemble }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           # FOSS compiles committed Last.fm constants and must not see CI overrides.
@@ -237,6 +251,9 @@ jobs:
             if [[ "$ASSEMBLE" == "true" ]]; then
               tasks+=(":androidApp:assemble$gradle_variant_task")
             fi
+          fi
+          if [[ -n "$FORK_VERSION_CODE" ]]; then
+            extra_args+=("-PforkVersionCode=$FORK_VERSION_CODE")
           fi
           # gradle.properties caps local builds at 4 workers and 4 GiB; the CI runner has 8 vCPUs.
           ./gradlew "${tasks[@]}" --no-daemon --max-workers="$(nproc)" \

@@ -357,6 +357,7 @@ private fun PlayerView.applyChoppedScrewedGrade(enabled: Boolean) {
  * Duotone purple grade shared with the Compose chopped & screwed artwork filter.
  * Lazy so the API 31 RenderEffect class is only touched once [Build.VERSION_CODES.S] is checked.
  */
+@RequiresApi(Build.VERSION_CODES.S)
 private object ChoppedScrewedGrade {
     val effect: RenderEffect by lazy {
         RenderEffect.createColorFilterEffect(

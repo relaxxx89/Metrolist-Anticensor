@@ -44,6 +44,7 @@ import com.metrolist.shared.playback.QueueUndo
 import com.metrolist.shared.playback.SleepTimerState
 import com.metrolist.shared.playback.automix.MixPreviewSource
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.isRecommendationGeneratedQueueSource
 import com.metrolist.shared.playback.isRecommendedQueueSource
@@ -758,9 +759,7 @@ class PlayerConnection(
                             flowOf(0f)
                         }
 
-                        resource.profileId == CACHED_AUDIO_PROFILE_ID ||
-                            resource.profileId == "local-uncensor" ||
-                            resource.profileId == "soundcloud-uncensor" -> {
+                        resource.profileId == CACHED_AUDIO_PROFILE_ID || resource.isUncensorReplacement() -> {
                             flowOf(1f)
                         }
 

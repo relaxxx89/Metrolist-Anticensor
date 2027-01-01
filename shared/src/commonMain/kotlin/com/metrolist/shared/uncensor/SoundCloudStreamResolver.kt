@@ -34,10 +34,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlin.math.abs
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
 data class ResolvedSoundCloudTrack(
@@ -55,7 +52,7 @@ data class ResolvedSoundCloudTrack(
 
 object SoundCloudStreamResolver {
     const val PROFILE_ID = "soundcloud-uncensor"
-    const val HLS_MIME = "application/vnd.apple.mpegurl"
+    const val HLS_MIME = SoundCloudStreamPolicy.HLS_MIME
 
     private const val TAG = "SoundCloudStreamResolver"
     private const val API_URL = "https://api-v2.soundcloud.com"
@@ -67,10 +64,10 @@ object SoundCloudStreamResolver {
     private const val DEFAULT_TIMEOUT_MS = 20_000L
     private const val DOWNLOAD_REQUEST_TIMEOUT_MS = 600_000L
     private const val DOWNLOAD_CONNECT_TIMEOUT_MS = 30_000L
-    private const val MAX_CACHE_ENTRIES = 256
-    private val sessionTtlMs = 6.hours.inWholeMilliseconds
-    private val resolveTtlMs = 4.minutes.inWholeMilliseconds
-    private val failureTtlMs = 15.minutes.inWholeMilliseconds
+    private val sessionTtlMs = SoundCloudStreamPolicy.SESSION_TTL_MS
+    private val resolveTtlMs = SoundCloudStreamPolicy.RESOLVE_TTL_MS
+    private val failureTtlMs = SoundCloudStreamPolicy.DOWNLOAD_FAILURE_COOLDOWN_MS
+    private val streamFailureTtlMs = SoundCloudStreamPolicy.STREAM_FAILURE_COOLDOWN_MS
     private val json = Json { ignoreUnknownKeys = true }
     private val client: HttpClient by lazy { createHttpClient() }
 
@@ -79,7 +76,8 @@ object SoundCloudStreamResolver {
         val appVersion: String?,
         val fetchedAtMs: Long,
     ) {
-        fun isFresh(nowMs: Long = Clock.System.now().toEpochMilliseconds()): Boolean = fetchedAtMs > 0 && nowMs - fetchedAtMs < sessionTtlMs
+        fun isFresh(nowMs: Long = Clock.System.now().toEpochMilliseconds()): Boolean =
+            SoundCloudStreamPolicy.isResolveCacheFresh(fetchedAtMs, nowMs, sessionTtlMs)
     }
 
     private class AuthException(
@@ -171,6 +169,7 @@ object SoundCloudStreamResolver {
     private var session: Session? = null
     private val resolveCache = mutableMapOf<String, CachedResolve>()
     private val failureCache = mutableMapOf<String, Long>()
+    private val streamFailureCache = mutableMapOf<String, Long>()
 
     private sealed interface CachedLookup {
         data class Hit(
@@ -190,20 +189,34 @@ object SoundCloudStreamResolver {
         song: SongItem,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): ResolvedSoundCloudTrack? {
+        val cached = resolveResolved(song, timeoutMs, failureCache, failureTtlMs) ?: return null
+        return toResolvedTrack(cached)
+    }
+
+    private suspend fun resolveResolved(
+        song: SongItem,
+        timeoutMs: Long,
+        failures: MutableMap<String, Long>,
+        cooldownMs: Long,
+    ): CachedResolve? {
         val cached =
             try {
-                withTimeoutOrNull(timeoutMs) { resolveCached(song) }
+                withTimeoutOrNull(timeoutMs) { resolveCached(song, failures, cooldownMs) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 Logger.w(TAG, "Could not resolve a SoundCloud stream for ${song.title}", error)
-                markResolveFailure(song)
+                markResolveFailure(song, failures, cooldownMs)
                 return null
             }
         if (cached == null) {
-            markResolveFailure(song)
+            markResolveFailure(song, failures, cooldownMs)
             return null
         }
+        return cached
+    }
+
+    private fun toResolvedTrack(cached: CachedResolve): ResolvedSoundCloudTrack {
         val resolved = cached.resolved
         val hls = isHls(resolved)
         return ResolvedSoundCloudTrack(
@@ -272,7 +285,8 @@ object SoundCloudStreamResolver {
      * minutes so the preloaded next track and the actual play share one signed URL.
      */
     suspend fun streamResource(song: SongItem): PlaybackResource? {
-        val resolved = resolve(song) ?: return null
+        val cached = resolveResolved(song, DEFAULT_TIMEOUT_MS, streamFailureCache, streamFailureTtlMs) ?: return null
+        val resolved = toResolvedTrack(cached)
         return PlaybackResource(
             videoId = song.id,
             url = resolved.streamUrl,
@@ -290,42 +304,46 @@ object SoundCloudStreamResolver {
         )
     }
 
-    internal fun cacheExpiresAt(fetchedAtMs: Long): Instant = Instant.fromEpochMilliseconds(fetchedAtMs + resolveTtlMs)
+    internal fun cacheExpiresAt(fetchedAtMs: Long): Instant =
+        Instant.fromEpochMilliseconds(SoundCloudStreamPolicy.resolveExpiryEpochMs(fetchedAtMs, resolveTtlMs))
 
     private fun cacheKey(song: SongItem): String = "${song.id}\n${song.duration}"
 
-    private suspend fun markResolveFailure(song: SongItem) {
-        val now = Clock.System.now().toEpochMilliseconds()
+    private suspend fun markResolveFailure(
+        song: SongItem,
+        failures: MutableMap<String, Long>,
+        cooldownMs: Long,
+    ) {
         val key = cacheKey(song)
+        val now = Clock.System.now().toEpochMilliseconds()
         cacheLock.withLock {
-            val existing = failureCache[key]
-            // Keep the original failure timestamp so repeated lookups cannot extend the cooldown.
-            if (existing == null || now - existing >= failureTtlMs) {
-                failureCache[key] = now
-            }
-            failureCache.entries.removeAll { (_, failedAt) -> now - failedAt >= failureTtlMs }
-            while (failureCache.size > MAX_CACHE_ENTRIES) {
-                val oldest = failureCache.minByOrNull { it.value }?.key ?: break
-                failureCache.remove(oldest)
-            }
+            SoundCloudStreamPolicy.recordFailure(failures, key, now, cooldownMs)
         }
     }
 
-    private suspend fun resolveCached(song: SongItem): CachedResolve? {
+    private suspend fun resolveCached(
+        song: SongItem,
+        failures: MutableMap<String, Long>,
+        cooldownMs: Long,
+    ): CachedResolve? {
         val key = cacheKey(song)
         val now = Clock.System.now().toEpochMilliseconds()
         val lookup =
             cacheLock.withLock {
-                val existing = resolveCache[key]?.takeIf { now - it.fetchedAtMs < resolveTtlMs }
+                val existing =
+                    resolveCache[key]?.takeIf {
+                        SoundCloudStreamPolicy.isResolveCacheFresh(it.fetchedAtMs, now, resolveTtlMs)
+                    }
                 if (existing != null) {
+                    failures.remove(key)
                     CachedLookup.Hit(existing)
                 } else {
                     resolveCache.remove(key)
-                    val failedAt = failureCache[key]
-                    if (failedAt != null && now - failedAt < failureTtlMs) {
+                    val failedAt = failures[key]
+                    if (SoundCloudStreamPolicy.isFailureCooldownActive(failedAt, now, cooldownMs)) {
                         CachedLookup.Cooldown
                     } else {
-                        failureCache.remove(key)
+                        failures.remove(key)
                         CachedLookup.Miss
                     }
                 }
@@ -337,7 +355,7 @@ object SoundCloudStreamResolver {
         }
         val resolved = resolveTrackForSong(song)
         if (resolved == null) {
-            markResolveFailure(song)
+            markResolveFailure(song, failures, cooldownMs)
             return null
         }
         val contentLength =
@@ -352,14 +370,17 @@ object SoundCloudStreamResolver {
                     null
                 }
             }
-        val cached = CachedResolve(resolved, contentLength, Clock.System.now().toEpochMilliseconds())
+        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val cached = CachedResolve(resolved, contentLength, nowMs)
         cacheLock.withLock {
-            failureCache.remove(key)
+            failures.remove(key)
             resolveCache[key] = cached
-            while (resolveCache.size > MAX_CACHE_ENTRIES) {
-                val oldest = resolveCache.minByOrNull { it.value.fetchedAtMs }?.key ?: break
-                resolveCache.remove(oldest)
-            }
+            SoundCloudStreamPolicy.trimResolveCache(
+                cache = resolveCache,
+                nowMs = nowMs,
+                fetchedAtMs = { it.fetchedAtMs },
+                ttlMs = resolveTtlMs,
+            )
         }
         return cached
     }
@@ -514,8 +535,9 @@ object SoundCloudStreamResolver {
         val expectedMs = song.duration?.takeIf { it > 0 }?.times(1000)
         return tracks
             .filter { track ->
-                track.policy != "BLOCK" && track.media.transcodings.any(::isPlayableTranscoding) &&
-                    durationAcceptable(track, expectedMs)
+                !SoundCloudStreamPolicy.isRejectedTrackPolicy(track.policy) &&
+                    track.media.transcodings.any(::isPlayableTranscoding) &&
+                    SoundCloudStreamPolicy.durationAcceptable(expectedMs, track.durationMs)
             }.filter { track ->
                 val title = track.title.orEmpty()
                 val hints =
@@ -529,61 +551,28 @@ object SoundCloudStreamResolver {
                     UncensorMatcher.soundCloudExact(song, title, hints)
                 }
             }.sortedWith(
-                compareByDescending<ScTrack> { track -> track.media.transcodings.any { isPlayableTranscoding(it) && !it.snipped } }
-                    .thenByDescending { durationTier(it, expectedMs) }
+                compareByDescending<ScTrack> { track -> track.media.transcodings.any(::isPlayableTranscoding) }
+                    .thenByDescending { SoundCloudStreamPolicy.durationTier(expectedMs, it.durationMs) }
                     .thenByDescending { allowReupload && UncensorMatcher.hasUncensoredTag(it.title.orEmpty()) }
                     .thenByDescending { it.playback_count ?: 0L }
                     .thenByDescending { it.likes_count ?: 0L },
             )
     }
 
-    private fun durationAcceptable(
-        track: ScTrack,
-        expectedMs: Long?,
-    ): Boolean {
-        val expected = expectedMs?.takeIf { it >= 15_000 } ?: return true
-        val candidate = track.durationMs ?: return true
-        val maxDiff = maxOf(expected / 4, 20_000)
-        return abs(candidate - expected) <= maxDiff
-    }
+    private fun isPlayableTranscoding(transcoding: ScTranscoding): Boolean =
+        SoundCloudStreamPolicy.isPlayableTranscoding(
+            url = transcoding.url,
+            protocol = transcoding.format?.protocol,
+            snipped = transcoding.snipped,
+        )
 
-    private fun durationTier(
-        track: ScTrack,
-        expectedMs: Long?,
-    ): Int {
-        val expected = expectedMs?.takeIf { it >= 15_000 } ?: return 0
-        val candidate = track.durationMs ?: return 0
-        val diff = abs(candidate - expected)
-        return when {
-            diff <= 6_000 -> 2
-            diff <= 15_000 -> 1
-            else -> 0
-        }
-    }
-
-    private fun isPlayableTranscoding(transcoding: ScTranscoding): Boolean {
-        if (transcoding.url.isBlank()) return false
-        val protocol = transcoding.format?.protocol.orEmpty()
-        return !protocol.contains("encrypted") && (protocol == "hls" || protocol == "progressive")
-    }
-
-    private fun transcodingPriority(transcoding: ScTranscoding): Pair<Boolean, Int> {
-        val protocol = transcoding.format?.protocol.orEmpty()
-        val mime = transcoding.format?.mime_type.orEmpty()
-        val preset = transcoding.preset.orEmpty()
-        val isHlsMaster = mime == "audio/mpegurl"
-        val isMp3 = !isHlsMaster && (preset.contains("mp3") || mime.contains("audio/mpeg"))
-        val tier =
-            when {
-                protocol == "progressive" -> 5
-                protocol == "hls" && isMp3 -> 4
-                protocol == "hls" && !isHlsMaster && preset.contains("160") -> 3
-                protocol == "hls" && !isHlsMaster -> 2
-                protocol == "hls" -> 1
-                else -> 0
-            }
-        return !transcoding.snipped to tier
-    }
+    private fun transcodingPriority(transcoding: ScTranscoding): Pair<Boolean, Int> =
+        SoundCloudStreamPolicy.transcodingPriority(
+            protocol = transcoding.format?.protocol,
+            mimeType = transcoding.format?.mime_type,
+            preset = transcoding.preset,
+            snipped = transcoding.snipped,
+        )
 
     private fun playableTranscodingsSorted(transcodings: List<ScTranscoding>): List<ScTranscoding> {
         val playable = transcodings.filter(::isPlayableTranscoding).toMutableList()
@@ -599,11 +588,12 @@ object SoundCloudStreamResolver {
         return playable
     }
 
-    private fun isHls(resolved: ResolvedTrack): Boolean {
-        val mime = resolved.transcoding.format?.mime_type ?: ""
-        return mime.contains("mpegurl", ignoreCase = true) ||
-            resolved.streamUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
-    }
+    private fun isHls(resolved: ResolvedTrack): Boolean =
+        SoundCloudStreamPolicy.isHlsStream(
+            protocol = resolved.transcoding.format?.protocol,
+            mimeType = resolved.transcoding.format?.mime_type,
+            streamUrl = resolved.streamUrl,
+        )
 
     private fun transcodingMime(transcoding: ScTranscoding): String? =
         transcoding.format
@@ -771,7 +761,7 @@ object SoundCloudStreamResolver {
     }
 }
 
-internal const val MAX_HLS_SEGMENTS = 2000
+internal const val MAX_HLS_SEGMENTS = SoundCloudStreamPolicy.MAX_HLS_SEGMENTS
 
 internal fun parseHlsPlaylist(
     playlistUrl: String,

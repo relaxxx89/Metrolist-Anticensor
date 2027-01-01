@@ -113,6 +113,7 @@ import com.metrolist.shared.ui.settings.uncensorPlaybackLabel
 import com.metrolist.shared.uncensor.UncensorCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -120,12 +121,14 @@ import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.koinInject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.abs
 
 private const val MAX_RULES_IMPORT_BYTES = 10 * 1024 * 1024
+private const val DOWNLOAD_BIND_BATCH_SIZE = 32
 
 private class RulesFileTooLargeException : Exception()
 
@@ -460,11 +463,14 @@ internal fun UncensorSettingsSection() {
                                     boundBusy = true
                                     scope.launch {
                                         try {
-                                            val file =
+                                            val bound =
                                                 withContext(Dispatchers.IO) {
-                                                    SoundCloudUncensor.download(song, AndroidLocalUncensor.downloadDirectory(context))
+                                                    val file =
+                                                        SoundCloudUncensor.download(song, AndroidLocalUncensor.downloadDirectory(context))
+                                                            ?: return@withContext false
+                                                    AndroidLocalUncensor.bindDownloadedRecording(context, song, file)
                                                 }
-                                            if (file == null) showError() else AndroidLocalUncensor.requestRescan()
+                                            if (bound) AndroidLocalUncensor.requestRescan() else showError()
                                         } catch (error: CancellationException) {
                                             throw error
                                         } catch (_: Exception) {
@@ -784,6 +790,7 @@ private fun VirtualCensoredSection(
                                         scope.launch {
                                             onDownloading(true)
                                             var succeeded = 0
+                                            val pending = mutableListOf<Pair<SongItem, File>>()
                                             try {
                                                 for ((index, song) in targets.withIndex()) {
                                                     downloadState = VirtualDownloadState(index + 1, targets.size, song.title)
@@ -800,9 +807,26 @@ private fun VirtualCensoredSection(
                                                                 null
                                                             }
                                                         }
-                                                    if (file != null) succeeded++
+                                                    if (file != null) {
+                                                        pending += song to file
+                                                        if (pending.size >= DOWNLOAD_BIND_BATCH_SIZE) {
+                                                            succeeded +=
+                                                                withContext(Dispatchers.IO) {
+                                                                    AndroidLocalUncensor.bindDownloadedRecordings(context, pending)
+                                                                }
+                                                            pending.clear()
+                                                        }
+                                                    }
                                                 }
                                             } finally {
+                                                if (pending.isNotEmpty()) {
+                                                    val batch = pending.toList()
+                                                    pending.clear()
+                                                    succeeded +=
+                                                        withContext(NonCancellable + Dispatchers.IO) {
+                                                            AndroidLocalUncensor.bindDownloadedRecordings(context, batch)
+                                                        }
+                                                }
                                                 downloadState = null
                                                 onDownloading(false)
                                             }

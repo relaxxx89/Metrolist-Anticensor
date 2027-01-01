@@ -12,7 +12,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.metrolist.android.playback.PlayerConnection
@@ -31,6 +30,8 @@ import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.components.PlayerMenuAction
 import com.metrolist.shared.ui.icons.MetrolistIcons
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,7 +53,8 @@ internal fun rememberUncensorMenuActions(
     val enabled = settings.localUncensorEnabled
     if (!enabled || !AndroidLocalUncensor.supports(song)) return emptyList()
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val appContext = context.applicationContext
+    val applicationScope: CoroutineScope = koinInject()
     val playerConnection: PlayerConnection = koinInject()
     val rules = remember(settings.localUncensorRules) { AndroidLocalUncensor.rules() }
     val hasRule = song.id in rules
@@ -71,7 +73,7 @@ internal fun rememberUncensorMenuActions(
             value =
                 withContext(Dispatchers.IO) {
                     UncensorMenuState(
-                        localName = AndroidLocalUncensor.localMatchName(context, song),
+                        localName = AndroidLocalUncensor.localMatchName(appContext, song),
                         listed = runCatching { AndroidLocalUncensor.listed(song) }.getOrDefault(false),
                     )
                 }
@@ -82,7 +84,7 @@ internal fun rememberUncensorMenuActions(
         !excluded && menuState != null &&
             (
                 menuState.localName != null ||
-                    (song.id !in rules && settings.localUncensorAutoStream && menuState.listed)
+                    (!AndroidLocalUncensor.hasBlockingOverride(song.id, rules) && settings.localUncensorAutoStream && menuState.listed)
             )
     val errorText = stringResource(Res.string.uncensor_menu_error)
     val nextPlayText = stringResource(Res.string.uncensor_android_next_play)
@@ -106,24 +108,35 @@ internal fun rememberUncensorMenuActions(
                     !AndroidLocalUncensor.isReplacement(resource)
                 }
         if (needsRestart && !playerConnection.restartCurrentSongAtPosition()) {
-            Toast.makeText(context, nextPlayText, Toast.LENGTH_SHORT).show()
+            Toast.makeText(appContext, nextPlayText, Toast.LENGTH_SHORT).show()
         }
         playerConnection.invalidatePreloadedNextForUncensorChange()
         return true
     }
 
     fun launchSessionChoice(playOriginal: Boolean) {
-        scope.launch { applySessionChoice(playOriginal) }
+        applicationScope.launch(Dispatchers.Main.immediate) {
+            try {
+                applySessionChoice(playOriginal)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(appContext, errorText, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     fun action(block: suspend () -> Unit): () -> Unit =
         {
             onDismiss()
-            scope.launch {
+            applicationScope.launch(Dispatchers.Main.immediate) {
                 try {
                     block()
+                    playerConnection.invalidatePreloadedNextForUncensorChange()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
-                    Toast.makeText(context, errorText, Toast.LENGTH_SHORT).show()
+                    Toast.makeText(appContext, errorText, Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -132,10 +145,7 @@ internal fun rememberUncensorMenuActions(
             icon = MetrolistIcons.Outlined.Link,
             title = stringResource(Res.string.uncensor_menu_bind),
             description = resolvedName?.let { stringResource(Res.string.uncensor_menu_found, it) },
-            onClick = {
-                onDismiss()
-                onChooseFile()
-            },
+            onClick = onChooseFile,
         ),
         if (replacementAvailable && !sessionExcluded) {
             PlayerMenuAction(
@@ -160,7 +170,7 @@ internal fun rememberUncensorMenuActions(
                 title = stringResource(Res.string.uncensor_menu_exclude),
                 onClick =
                     action {
-                        withContext(Dispatchers.IO) { AndroidLocalUncensor.setRule(context, song.id, null) }
+                        withContext(Dispatchers.IO) { AndroidLocalUncensor.setRule(appContext, song.id, null) }
                     },
             )
         } else {

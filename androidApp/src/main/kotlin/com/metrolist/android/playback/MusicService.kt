@@ -151,6 +151,7 @@ import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.automix.MixPreviewSource
 import com.metrolist.shared.playback.enqueueOrStartQueue
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import com.metrolist.shared.playback.fromPlaylist
 import com.metrolist.shared.playback.isMediaTransportFailure
@@ -2077,7 +2078,7 @@ class MusicService :
         error: Throwable?,
     ): Boolean {
         if (!isMalformedAudioFailure(error)) return false
-        DirectPlaybackCache.discard(resource?.videoId ?: videoId)
+        if (resource?.isUncensorReplacement() != true) DirectPlaybackCache.discard(resource?.videoId ?: videoId)
         if (!isCorruptCachedAudioFailure(resource, error)) return false
         val removed = audioCacheManager.removeCorruptCache(videoId)
         PlaybackEventLog.warn(

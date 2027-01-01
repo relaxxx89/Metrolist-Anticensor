@@ -77,6 +77,7 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.ui.settings.StorageSettingRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.StringResource
@@ -100,6 +101,8 @@ private data class DownloadAllProgress(
     val total: Int,
     val title: String,
 )
+
+private const val DOWNLOAD_BIND_BATCH_SIZE = 32
 
 @Composable
 private fun LocalUncensorVirtualLibrary(
@@ -169,9 +172,10 @@ private fun LocalUncensorVirtualLibrary(
                 summary = null
                 scope.launch {
                     onDownloading(true)
+                    var done = 0
+                    var failed = 0
+                    val pending = mutableListOf<Pair<SongItem, File>>()
                     try {
-                        var done = 0
-                        var failed = 0
                         for ((index, song) in missing.withIndex()) {
                             progress = DownloadAllProgress(index, missing.size, song.title)
                             val file =
@@ -182,14 +186,33 @@ private fun LocalUncensorVirtualLibrary(
                                 } catch (_: Exception) {
                                     null
                                 }
-                            if (file != null) done++ else failed++
+                            if (file == null) {
+                                failed++
+                                continue
+                            }
+                            pending += song to file
+                            if (pending.size >= DOWNLOAD_BIND_BATCH_SIZE) {
+                                val usable = withContext(Dispatchers.IO) { LocalUncensor.bindDownloadedRecordings(pending) }
+                                done += usable
+                                failed += pending.size - usable
+                                pending.clear()
+                            }
                         }
-                        summary = done to failed
-                        revision++
                     } finally {
+                        if (pending.isNotEmpty()) {
+                            val batch = pending.toList()
+                            pending.clear()
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                val usable = LocalUncensor.bindDownloadedRecordings(batch)
+                                done += usable
+                                failed += batch.size - usable
+                            }
+                        }
                         progress = null
                         onDownloading(false)
                     }
+                    summary = done to failed
+                    revision++
                 }
             }
         },

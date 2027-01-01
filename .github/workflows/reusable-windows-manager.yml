@@ -19,6 +19,11 @@ on:
         description: Version embedded in the installer
         required: true
         type: string
+      manager-patch:
+        description: Git patch applied to the pinned MetrolistManager checkout
+        required: false
+        default: ''
+        type: string
       portable-artifact:
         description: x64 portable ZIP used by installer verification
         default: release-desktop-windows
@@ -61,6 +66,18 @@ jobs:
           ref: aa7e43b2123dc151ce1f5b17fd2f162c4c6f0cca
           path: manager-source
           persist-credentials: false
+
+      - name: Apply MetrolistManager patch
+        if: inputs.manager-patch != ''
+        shell: pwsh
+        env:
+          MANAGER_PATCH: ${{ inputs.manager-patch }}
+        run: |
+          $patch = (Resolve-Path $env:MANAGER_PATCH).Path
+          git -C manager-source apply --ignore-whitespace --check "$patch"
+          if ($LASTEXITCODE -ne 0) { throw "MetrolistManager patch does not apply to the pinned commit" }
+          git -C manager-source apply --ignore-whitespace "$patch"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to apply the MetrolistManager patch" }
 
       - name: Download portable artifact
         if: inputs.run-verification

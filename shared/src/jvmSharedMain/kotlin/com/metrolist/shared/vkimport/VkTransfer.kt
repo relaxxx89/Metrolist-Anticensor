@@ -184,6 +184,7 @@ class VkTransfer(
                             resolution = review.resolution.forMatches(target.matches),
                             destination = Destination.EXISTING(destination),
                             provider = null,
+                            stopOnFirstRemoteAddFailure = true,
                             onProgress = { _, _, _ ->
                                 processed++
                                 onProgress((base + processed).coerceAtMost(totalProgress), totalProgress)
