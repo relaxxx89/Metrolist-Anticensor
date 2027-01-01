@@ -85,6 +85,7 @@ import com.metrolist.shared.playback.PlaybackRecoveryBudget
 import com.metrolist.shared.playback.PlaybackRecoveryPolicy
 import com.metrolist.shared.playback.QueuePlaybackRequest
 import com.metrolist.shared.playback.SleepTimerController
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import com.metrolist.shared.playback.isAutoMixQueueSource
 import com.metrolist.shared.playback.isRecommendationGeneratedQueueSource
@@ -169,7 +170,10 @@ internal fun automaticCacheTracks(
     song: SongItem?,
     resource: PlaybackResource?,
     isPlaying: Boolean,
-): List<SongItem> = listOfNotNull(song).takeIf { song?.id == resource?.videoId && isPlaying }.orEmpty()
+): List<SongItem> =
+    listOfNotNull(song)
+        .takeIf { song?.id == resource?.videoId && resource?.isUncensorReplacement() != true && isPlaying }
+        .orEmpty()
 
 internal data class AutoLoadMoreTrigger(
     val sessionId: Long,

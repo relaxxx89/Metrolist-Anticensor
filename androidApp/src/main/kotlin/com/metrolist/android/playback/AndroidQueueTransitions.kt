@@ -24,6 +24,7 @@ import com.metrolist.shared.playback.automix.AUTOMIX_ARM_LEAD_MS
 import com.metrolist.shared.playback.automix.Automix
 import com.metrolist.shared.playback.automix.AutomixTransition
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.isMixingTransition
 import com.metrolist.shared.playback.knownNormalizationGain
 import com.metrolist.shared.playback.playbackCrossfadeDurationMs
@@ -752,7 +753,7 @@ internal class AndroidQueueTransitions(
                             preloadedNextResource
                         } else {
                             fetchPlaybackResource(candidate, false, true)
-                        } ?: continue
+                        }?.takeUnless { it.isUncensorReplacement() } ?: continue
                     if (sessionId != queue.queueSessionId || player.currentPlaybackInstanceId != expectedInstanceId ||
                         Settings.shared.audioQuality != audioQualitySetting
                     ) {
@@ -1031,8 +1032,11 @@ internal class AndroidQueueTransitions(
                             activeIds = ::activeSabrCacheIds,
                             resolve = {
                                 val direct =
-                                    player.currentPlaybackResource.value?.takeIf { it.videoId == song.id && !it.isSabr }
-                                        ?: nextTrackPreloadResource?.takeIf { it.videoId == song.id && !it.isSabr }
+                                    player.currentPlaybackResource.value?.takeIf {
+                                        it.videoId == song.id && !it.isSabr && !it.isUncensorReplacement()
+                                    } ?: nextTrackPreloadResource?.takeIf {
+                                        it.videoId == song.id && !it.isSabr && !it.isUncensorReplacement()
+                                    }
                                 val sabr = audioCacheManager.sabrPlaybackCache.candidate(song.id)
                                 if (direct != null) {
                                     direct
@@ -1044,7 +1048,9 @@ internal class AndroidQueueTransitions(
                                     deferredSabrCacheSongs.remove(song.id)
                                     null
                                 } else {
-                                    fetchPlaybackResource(song, false, true).also { if (it == null) cacheRetryPolicy.failed(song.id) }
+                                    fetchPlaybackResource(song, false, true)
+                                        ?.takeUnless { it.isUncensorReplacement() }
+                                        .also { if (it == null) cacheRetryPolicy.failed(song.id) }
                                 }
                             },
                             store = { resource ->

@@ -93,6 +93,7 @@ import com.metrolist.shared.playback.automix.AutomixTransition
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.HttpRangeInputStream
 import com.metrolist.shared.playback.ffmpeg.SabrInputStream
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import com.metrolist.shared.playback.knownNormalizationGain
 import com.metrolist.shared.playback.normalizationGain
@@ -4596,6 +4597,7 @@ private fun buildAudioMediaSource(
 ): MediaSource {
     val captured =
         if (Settings.shared.maxSongCacheSize != 0 &&
+            !resource.isUncensorReplacement() &&
             (
                 Settings.shared.devtoolsPlaybackClient == PlaybackClientCatalog.AUTOMATIC_ID ||
                     Settings.shared.devtoolsPlaybackClient == PlaybackClientCatalog.SABR_FIRST_ID
@@ -4817,7 +4819,7 @@ private fun buildDirectDataSourceFactory(
                 prefetchAhead = !video,
                 targetRequestDurationMs = if (video) null else 10_000L,
                 cacheCapture =
-                    if (!video && Settings.shared.maxSongCacheSize != 0) {
+                    if (!video && Settings.shared.maxSongCacheSize != 0 && !resource.isUncensorReplacement()) {
                         DirectPlaybackCache.begin(
                             resource,
                             playbackCaptureDirectory(context),

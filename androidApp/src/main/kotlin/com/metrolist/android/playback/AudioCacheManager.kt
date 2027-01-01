@@ -45,6 +45,7 @@ import com.metrolist.shared.playback.canReuseCachedAudio
 import com.metrolist.shared.playback.downloadSabrAudio
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
 import com.metrolist.shared.playback.ffmpeg.SabrInputStream
+import com.metrolist.shared.playback.ffmpeg.isUncensorReplacement
 import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import com.metrolist.shared.playback.hasIntactAudioContainer
 import com.metrolist.shared.playback.playbackAudioQuality
@@ -188,7 +189,8 @@ internal fun cacheableAudioResource(
     now: Instant = Clock.System.now(),
 ): PlaybackResource? =
     resource?.takeIf {
-        (it.isDirectFile || it.isSabr) && !it.isMuxedProgressive && it.profileId != CACHED_AUDIO_PROFILE_ID &&
+        !it.isUncensorReplacement() &&
+            (it.isDirectFile || it.isSabr) && !it.isMuxedProgressive && it.profileId != CACHED_AUDIO_PROFILE_ID &&
             !it.isPublisherPodcast && !it.url.startsWith("file:") &&
             (DirectPlaybackCache.hasComplete(it) || it.expiresAt?.let { expiry -> expiry > now + 60.seconds } != false)
     }
@@ -199,6 +201,9 @@ internal fun playbackCaptureDirectory(context: Context): File = File(context.cac
 internal fun playbackCaptureBudgetBytes(cacheSizeMb: Int): Long = if (cacheSizeMb < 0) 512L * 1024 * 1024 else cacheSizeMb * 1024L * 1024L
 
 internal fun requireDownloadableAudioResource(resource: PlaybackResource) {
+    if (resource.isUncensorReplacement()) {
+        throw DownloadTransferException(IllegalArgumentException("Resolved audio is not a downloadable file"))
+    }
     if (resource.isSabr) return
     if (resource.isPublisherPodcast || !resource.isDirectFile || !resource.url.startsWith("https://", ignoreCase = true)) {
         throw DownloadTransferException(IllegalArgumentException("Resolved audio is not a downloadable file"))
@@ -479,7 +484,7 @@ class AudioCacheManager(
                 target.isMixAudio(entry.fileSize)
             } else {
                 val session =
-                    playback ?: getSessionPreCachedResource(
+                    playback?.takeUnless { it.isUncensorReplacement() } ?: getSessionPreCachedResource(
                         song,
                         sessionFingerprint = GlobalYouTube.innerTube.sessionSnapshot().playbackSessionIdentityFingerprint(),
                     )
@@ -578,6 +583,7 @@ class AudioCacheManager(
         resource: PlaybackResource,
         audioQuality: AudioQuality? = playbackAudioQuality(),
     ): Boolean {
+        if (resource.isUncensorReplacement()) return false
         return try {
             val budget = currentPlaybackCaptureBudget()
             if (budget < 1024L) return false
@@ -615,7 +621,7 @@ class AudioCacheManager(
         playbackInstanceId: Long = 0L,
         isCurrentSong: Boolean = false,
     ) = withContext(Dispatchers.IO) {
-        if (Settings.shared.maxSongCacheSize == 0) return@withContext
+        if (Settings.shared.maxSongCacheSize == 0 || resource?.isUncensorReplacement() == true) return@withContext
         val generation = cacheGeneration.get()
         val sabrGeneration = sabrPlaybackCache.generation
         val sabrCandidate = sabrPlaybackCache.candidate(song.id)

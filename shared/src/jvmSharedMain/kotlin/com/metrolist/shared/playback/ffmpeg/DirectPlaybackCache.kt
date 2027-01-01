@@ -2,6 +2,7 @@ package com.metrolist.shared.playback.ffmpeg
 
 import com.metrolist.innertubex.extraction.AudioQuality
 import com.metrolist.shared.storage.AUDIO_RANGE_BYTES
+import com.metrolist.shared.uncensor.SoundCloudStreamResolver
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import com.metrolist.shared.youtube.playback.withFreshClientPlaybackNonce
 import kotlinx.coroutines.CancellationException
@@ -28,6 +29,15 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import kotlin.math.nextDown
 import kotlin.time.Duration.Companion.milliseconds
+
+private const val LOCAL_UNCENSOR_PROFILE_ID = "local-uncensor"
+private const val SOUNDCLOUD_CLIENT_NAME = "soundcloud"
+
+// Uncensor replacements reuse the song ID, so they must never share the YouTube recording's capture.
+fun PlaybackResource.isUncensorReplacement(): Boolean =
+    profileId == LOCAL_UNCENSOR_PROFILE_ID ||
+        profileId == SoundCloudStreamResolver.PROFILE_ID ||
+        clientName == SOUNDCLOUD_CLIENT_NAME
 
 object DirectPlaybackCache {
     private const val MAX_CAPTURES = 8
@@ -110,6 +120,7 @@ object DirectPlaybackCache {
         audioQuality: AudioQuality? = null,
         currentBudgetBytes: () -> Long = { budgetBytes },
     ): Capture? {
+        if (resource.isUncensorReplacement()) return null
         val effectiveBudget = minOf(budgetBytes, currentBudgetBytes())
         val size = resource.contentLengthBytes ?: return null
         if (!resource.isDirectFile || !resource.url.startsWith("https://") ||
@@ -183,6 +194,7 @@ object DirectPlaybackCache {
         expectedGeneration: Long? = null,
         currentBudgetBytes: () -> Long = { budgetBytes },
     ): Boolean {
+        if (resource.isUncensorReplacement()) return false
         if (expectedGeneration != null && expectedGeneration != cacheGeneration) return false
         val effectiveBudget = minOf(budgetBytes, currentBudgetBytes())
         val size = sourceFile.takeIf { it.isFile }?.length() ?: return false
@@ -275,10 +287,11 @@ object DirectPlaybackCache {
                 ?: return null
         val key = entry.key
         val match = entry.value
+        val resource = match.snapshotResource()?.takeUnless { it.isUncensorReplacement() } ?: return null
         // Promote to most-recently-used so background pre-caching does not evict the track about to start.
         captures.remove(key)
         captures[key] = match
-        return match.snapshotResource()?.withFreshClientPlaybackNonce()
+        return resource.withFreshClientPlaybackNonce()
     }
 
     /** Opens a leased local stream when [resource] is already completely captured on disk. */
@@ -362,7 +375,12 @@ object DirectPlaybackCache {
     fun coverage(resource: PlaybackResource): Flow<Float>? = find(resource)?.coverage()
 
     @Synchronized
-    private fun find(resource: PlaybackResource): Capture? = resource.contentLengthBytes?.let { captures[keyOf(resource)] }
+    private fun find(resource: PlaybackResource): Capture? =
+        if (resource.isUncensorReplacement()) {
+            null
+        } else {
+            resource.contentLengthBytes?.let { captures[keyOf(resource)] }
+        }
 
     class Capture internal constructor(
         private val directory: File,
