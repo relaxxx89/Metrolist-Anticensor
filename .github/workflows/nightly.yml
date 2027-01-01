@@ -22,6 +22,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       value: ${{ steps.version.outputs.value }}
+      android_version_code: ${{ steps.android_version_code.outputs.value }}
       installer: ${{ steps.version.outputs.installer }}
       changed: ${{ steps.changed.outputs.value }}
     steps:
@@ -41,6 +42,47 @@ jobs:
           # The Windows installer handles only stable base versions, so an alpha's nightly ships without it.
           [[ "${version%%+*}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && installer=true || installer=false
           echo "installer=$installer" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Android fork versionCode
+        id: android_version_code
+        if: github.repository == 'relaxxx89/Metrolist-Anticensor'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
+          version="${version%%+*}"
+          [[ -n "$version" ]] || { echo "Could not read appVersion from gradle.properties" >&2; exit 1; }
+          base="$(sed -nE 's/^[[:space:]]*versionCode = (.*\?: )?([0-9]+)[[:space:]]*$/\2/p' androidApp/build.gradle.kts | head -n 1)"
+          [[ "$base" =~ ^[1-9][0-9]{0,6}$ ]] || { echo "Could not read Android versionCode base from androidApp/build.gradle.kts" >&2; exit 1; }
+          # Fork releases number their tags vBASE-N, and Android packs that suffix into base*1000+N.
+          version_regex="${version//./\\.}"
+          latest=0
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')"
+          while IFS= read -r tag_name; do
+            [[ -n "$tag_name" ]] || continue
+            if [[ "$tag_name" =~ ^v${version_regex}-([1-9][0-9]*)$ ]]; then
+              suffix="${BASH_REMATCH[1]}"
+              if (( ${#suffix} > 3 )); then
+                echo "Unsupported fork build number in ${tag_name}: at most 999 is supported" >&2
+                exit 1
+              fi
+              number=$((10#$suffix))
+              (( number > latest )) && latest=$number
+            fi
+          done <<< "$releases"
+          value=$((10#$base * 1000 + latest))
+          if (( value > 2147483647 )); then
+            echo "Computed Android versionCode ${value} overflows the maximum" >&2
+            exit 1
+          fi
+          # The next fork build increments the suffix; equal version codes may update, so the latest
+          # published suffix stays installable over it without getting ahead of the next stable build.
+          echo "Android fork versionCode: base=${base} build=${latest} value=${value}"
+          echo "value=${value}" >> "$GITHUB_OUTPUT"
 
       - name: Skip a scheduled run when main has not moved
         id: changed
@@ -69,6 +111,7 @@ jobs:
       flex-scheduling: ${{ github.event_name == 'schedule' }}
       variant: release
       app-version: ${{ needs.version.outputs.value }}
+      fork-version-code: ${{ needs.version.outputs.android_version_code }}
       upload-artifact: true
       artifact-name: nightly-android
       require-signing: true
@@ -127,6 +170,7 @@ jobs:
       architectures: '["x64"]'
       flex-scheduling: ${{ github.event_name == 'schedule' }}
       version: ${{ needs.version.outputs.value }}
+      manager-patch: ${{ github.repository == 'relaxxx89/Metrolist-Anticensor' && '.github/patches/metrolist-manager-nightly.patch' || '' }}
       portable-artifact: desktop-native-windows-x64
 
   macos:

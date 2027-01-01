@@ -1,0 +1,38 @@
+diff --git a/src/MetrolistManager.Core/ReleaseTarget.cs b/src/MetrolistManager.Core/ReleaseTarget.cs
+index ae25350..c0b9a88 100644
+--- a/src/MetrolistManager.Core/ReleaseTarget.cs
++++ b/src/MetrolistManager.Core/ReleaseTarget.cs
+@@ -35,14 +35,15 @@ public static class TargetArchitectures
+ }
+ 
+ /// <summary>
+-/// The Metrolist release a manager build installs. The release workflow binds the version at build time. A version with
+-/// build metadata, such as 14.1.0+abc1234, is a nightly, which the "nightly" prerelease publishes under a fixed tag.
++/// The Metrolist Anticensor nightly release a manager build installs. The nightly workflow binds the version at build
++/// time. A version with build metadata, such as 14.1.0+abc1234, is a nightly, which the fork's "nightly" prerelease
++/// publishes under a fixed tag.
+ /// </summary>
+ public sealed record ReleaseTarget(string Version, TargetArchitecture Architecture)
+ {
+     public const string DevelopmentVersion = "0.0.0-dev";
+-    public const string RepositoryOwner = "MetrolistGroup";
+-    public const string RepositoryName = "Metrolist";
++    public const string RepositoryOwner = "relaxxx89";
++    public const string RepositoryName = "Metrolist-Anticensor";
+     public const string NightlyTag = "nightly";
+ 
+     public bool IsNightly => Version.Contains('+', StringComparison.Ordinal);
+diff --git a/tests/MetrolistManager.Tests/AppVersionTests.cs b/tests/MetrolistManager.Tests/AppVersionTests.cs
+index 9fc8e37..ef597b6 100644
+--- a/tests/MetrolistManager.Tests/AppVersionTests.cs
++++ b/tests/MetrolistManager.Tests/AppVersionTests.cs
+@@ -50,6 +50,9 @@ public sealed class AppVersionTests
+         Assert.Equal("Metrolist-Desktop-windows.zip", new ReleaseTarget("14.1.0", TargetArchitecture.X64).DesktopAssetName);
+         Assert.Equal("metrolist-desktop-windows-arm64-14.1.0.zip", new ReleaseTarget("14.1.0", TargetArchitecture.Arm64).DesktopAssetName);
+         Assert.Equal("v14.1.0", new ReleaseTarget("14.1.0", TargetArchitecture.Arm64).ReleaseTag);
++        Assert.Equal("relaxxx89", ReleaseTarget.RepositoryOwner);
++        Assert.Equal("Metrolist-Anticensor", ReleaseTarget.RepositoryName);
++        Assert.Equal("Metrolist-Desktop-windows.zip", new ReleaseTarget("14.1.0+91e22b2", TargetArchitecture.X64).DesktopAssetName);
+         Assert.Equal("nightly", new ReleaseTarget("14.1.0+91e22b2", TargetArchitecture.X64).ReleaseTag);
+         Assert.Throws<ManagerException>(() => new ReleaseTarget("14.1.0+91e22b2", TargetArchitecture.Arm64).Validate());
+     }
