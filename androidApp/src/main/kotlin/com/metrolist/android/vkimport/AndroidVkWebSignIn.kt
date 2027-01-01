@@ -6,9 +6,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Insets
+import android.graphics.Rect
 import android.os.Build
 import android.view.View
 import android.view.WindowInsets
+import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -66,6 +68,9 @@ import com.metrolist.shared.generated.resources.loading
 import com.metrolist.shared.generated.resources.login_webview_unavailable
 import com.metrolist.shared.generated.resources.try_again
 import com.metrolist.shared.generated.resources.vk_web_blocked_navigation
+import com.metrolist.shared.generated.resources.vk_web_debug_layer_none
+import com.metrolist.shared.generated.resources.vk_web_debug_layer_software
+import com.metrolist.shared.generated.resources.vk_web_debug_open_id
 import com.metrolist.shared.generated.resources.vk_web_debug_status
 import com.metrolist.shared.generated.resources.vk_web_error_browser
 import com.metrolist.shared.generated.resources.vk_web_open_desktop
@@ -87,8 +92,10 @@ import kotlin.coroutines.resume
 private const val VK_EVALUATE_TIMEOUT_MS = 10_000L
 private const val VK_SLOW_LOAD_TIMEOUT_MS = 10_000L
 private const val VK_DESKTOP_LANDING_URL = "https://vk.com/"
+private const val VK_ID_ENTRY_URL = "https://id.vk.com/"
 private const val VK_MAX_DIAGNOSTIC_URL_CHARS = 4096
 private const val VK_DEBUG_NONE = "-"
+private const val VK_DEBUG_ERROR_COUNT_CAP = 9
 
 // VK serves its desktop music markup to desktop user agents, which the shared row reader expects.
 private const val VK_DESKTOP_USER_AGENT =
@@ -101,6 +108,7 @@ private enum class VkEntry(
     SignIn(VkWebReader.SIGN_IN_URL, false),
     Music(VkWebReader.MUSIC_URL, true),
     Desktop(VK_DESKTOP_LANDING_URL, true),
+    IdEntry(VK_ID_ENTRY_URL, false),
 }
 
 private enum class VkBlockReason(
@@ -159,6 +167,10 @@ private data class VkDebugStatus(
     val contentHeight: Int = 0,
     val hardwareAccelerated: Boolean = false,
     val frameVisibility: Int = 0,
+    val globalVisibleHeight: Int = 0,
+    val subTransportErrors: Int = 0,
+    val subHttpErrors: Int = 0,
+    val jsErrors: Int = 0,
 )
 
 private class VkWebSessionState {
@@ -170,6 +182,7 @@ private class VkWebSessionState {
     var blockedReason by mutableStateOf<VkBlockReason?>(null)
     var debugStatus by mutableStateOf(VkDebugStatus())
     var idAuth by mutableStateOf(false)
+    var softwareLayer by mutableStateOf(false)
     var generation by mutableIntStateOf(0)
     var loadAttempt by mutableIntStateOf(0)
     var nativeUserAgent: String? = null
@@ -237,7 +250,14 @@ private class VkWebViewController(
     init {
         view.configureVkWebView()
         view.webViewClient = VkWebViewClient(this)
-        view.webChromeClient = WebChromeClient()
+        view.webChromeClient = VkWebChromeClient(this)
+        if (BuildConfig.DEBUG) {
+            view.setLayerType(
+                if (state.softwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE,
+                null,
+            )
+            view.invalidate()
+        }
     }
 
     fun start() {
@@ -265,6 +285,15 @@ private class VkWebViewController(
             }
     }
 
+    fun applySoftwareLayer(enabled: Boolean) {
+        if (!BuildConfig.DEBUG || !isActive()) return
+        view.setLayerType(
+            if (enabled) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_NONE,
+            null,
+        )
+        view.invalidate()
+    }
+
     fun isActive(): Boolean = !rendererGone && !disposed && state.activeController === this
 
     private fun isStaleUrl(url: String?): Boolean = url != null && view.url != null && url != view.url
@@ -275,6 +304,32 @@ private class VkWebViewController(
         state.debugStatus = state.debugStatus.copy(blocked = reason)
     }
 
+    private fun nextDebugErrorCount(value: Int): Int = (value + 1).coerceAtMost(VK_DEBUG_ERROR_COUNT_CAP)
+
+    fun onSubresourceTransportError() {
+        if (!BuildConfig.DEBUG || !isActive()) return
+        state.debugStatus =
+            state.debugStatus.copy(
+                subTransportErrors = nextDebugErrorCount(state.debugStatus.subTransportErrors),
+            )
+    }
+
+    fun onSubresourceHttpError() {
+        if (!BuildConfig.DEBUG || !isActive()) return
+        state.debugStatus =
+            state.debugStatus.copy(
+                subHttpErrors = nextDebugErrorCount(state.debugStatus.subHttpErrors),
+            )
+    }
+
+    fun onJsError() {
+        if (!BuildConfig.DEBUG || !isActive()) return
+        state.debugStatus =
+            state.debugStatus.copy(
+                jsErrors = nextDebugErrorCount(state.debugStatus.jsErrors),
+            )
+    }
+
     fun refreshDebugMetrics() {
         val visibility =
             (if (view.isAttachedToWindow) 1 else 0) or
@@ -282,6 +337,13 @@ private class VkWebViewController(
                 (if (view.windowVisibility == View.VISIBLE) 4 else 0) or
                 (if (view.isVisible) 8 else 0) or
                 (if (view.hasWindowFocus()) 16 else 0)
+        val globalVisibleHeight =
+            if (BuildConfig.DEBUG) {
+                val visibleRect = Rect()
+                if (view.getGlobalVisibleRect(visibleRect)) visibleRect.height().coerceAtLeast(0) else 0
+            } else {
+                0
+            }
         state.debugStatus =
             state.debugStatus.copy(
                 viewportHeight = view.height.coerceAtLeast(0),
@@ -289,6 +351,7 @@ private class VkWebViewController(
                 contentHeight = view.contentHeight.coerceAtLeast(0),
                 hardwareAccelerated = view.isHardwareAccelerated,
                 frameVisibility = visibility,
+                globalVisibleHeight = globalVisibleHeight,
             )
     }
 
@@ -314,6 +377,9 @@ private class VkWebViewController(
             state.debugStatus.copy(
                 host = category ?: state.debugStatus.host,
                 event = VkPageEvent.Started,
+                subTransportErrors = 0,
+                subHttpErrors = 0,
+                jsErrors = 0,
             )
         refreshDebugMetrics()
     }
@@ -325,7 +391,12 @@ private class VkWebViewController(
         state.debugStatus =
             state.debugStatus.copy(
                 host = category ?: state.debugStatus.host,
-                event = VkPageEvent.Committed,
+                event =
+                    if (state.debugStatus.event == VkPageEvent.Finished) {
+                        VkPageEvent.Finished
+                    } else {
+                        VkPageEvent.Committed
+                    },
             )
         refreshDebugMetrics()
     }
@@ -386,6 +457,17 @@ private class VkWebViewController(
     }
 }
 
+private class VkWebChromeClient(
+    private val controller: VkWebViewController,
+) : WebChromeClient() {
+    override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+        if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+            controller.onJsError()
+        }
+        return super.onConsoleMessage(consoleMessage)
+    }
+}
+
 private class VkWebViewClient(
     private val controller: VkWebViewController,
 ) : WebViewClient() {
@@ -428,7 +510,10 @@ private class VkWebViewClient(
         request: WebResourceRequest,
         error: WebResourceError,
     ) {
-        if (!request.isForMainFrame) return
+        if (!request.isForMainFrame) {
+            controller.onSubresourceTransportError()
+            return
+        }
         controller.onMainFrameError(request.url?.toString(), VkFailureKind.Transport)
     }
 
@@ -437,7 +522,11 @@ private class VkWebViewClient(
         request: WebResourceRequest,
         errorResponse: WebResourceResponse,
     ) {
-        if (!request.isForMainFrame || errorResponse.statusCode < 400) return
+        if (!request.isForMainFrame) {
+            controller.onSubresourceHttpError()
+            return
+        }
+        if (errorResponse.statusCode < 400) return
         controller.onMainFrameError(request.url?.toString(), VkFailureKind.Http(errorResponse.statusCode))
     }
 
@@ -514,6 +603,7 @@ internal fun AndroidVkWebSignIn(
     val openMusic: () -> Unit = remember { { loadEntry(VkEntry.Music) } }
     val reloadSignIn: () -> Unit = remember { { loadEntry(VkEntry.SignIn) } }
     val openDesktopVk: () -> Unit = remember { { loadEntry(VkEntry.Desktop) } }
+    val openIdEntry: () -> Unit = remember { { loadEntry(VkEntry.IdEntry) } }
     val retry: () -> Unit = remember { { loadEntry(state.entry) } }
 
     DisposableEffect(lifecycleOwner) {
@@ -556,6 +646,7 @@ internal fun AndroidVkWebSignIn(
                             debug.viewportHeight,
                             debug.scrollY,
                             debug.contentHeight,
+                            debug.globalVisibleHeight,
                             if (state.idAuth) 1 else 0,
                             if (debug.hardwareAccelerated) 1 else 0,
                             debug.frameVisibility,
@@ -563,6 +654,9 @@ internal fun AndroidVkWebSignIn(
                             debug.event?.code ?: VK_DEBUG_NONE,
                             debug.blocked?.code ?: VK_DEBUG_NONE,
                             debug.failure?.code ?: VK_DEBUG_NONE,
+                            debug.subTransportErrors,
+                            debug.subHttpErrors,
+                            debug.jsErrors,
                         ),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                         style = MaterialTheme.typography.labelSmall,
@@ -570,6 +664,36 @@ internal fun AndroidVkWebSignIn(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val enabled = !state.softwareLayer
+                                state.softwareLayer = enabled
+                                state.activeController?.applySoftwareLayer(enabled)
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (state.softwareLayer) {
+                                        Res.string.vk_web_debug_layer_software
+                                    } else {
+                                        Res.string.vk_web_debug_layer_none
+                                    },
+                                ),
+                            )
+                        }
+                        TextButton(
+                            onClick = openIdEntry,
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Text(stringResource(Res.string.vk_web_debug_open_id))
+                        }
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),

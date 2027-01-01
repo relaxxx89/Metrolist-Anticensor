@@ -5233,8 +5233,14 @@
     <string name="vk_web_open_desktop">Open desktop VK</string>
     <!-- Translators: Notice shown in the Android VK sign-in view when a link is blocked. -->
     <string name="vk_web_blocked_navigation">This link was blocked. Continue on this page or open the desktop VK page.</string>
-    <!-- Translators: Debug-only Android VK sign-in diagnostic lines. %1$d to %4$d are frame metrics, %5$d and %6$d are state flags, and %7$s to %10$s are short fixed status codes. -->
-    <string name="vk_web_debug_status">VK QA V=%1$d S=%2$d C=%3$d I=%4$d A=%5$d R=%6$d\nH=%7$s P=%8$s B=%9$s F=%10$s</string>
+    <!-- Translators: Debug-only Android VK sign-in diagnostic lines. %1$d to %4$d are frame metrics, %5$d and %6$d are state flags, %7$d is the visible rect height, %8$s to %11$s are short fixed status codes, and %12$d to %14$d are bounded subresource/script error counts. -->
+    <string name="vk_web_debug_status">VK QA V=%1$d S=%2$d C=%3$d G=%4$d I=%5$d A=%6$d R=%7$d\nH=%8$s P=%9$s B=%10$s F=%11$s E=%12$d/%13$d/%14$d</string>
+    <!-- Translators: Debug-only Android VK sign-in control showing no software drawing layer. -->
+    <string name="vk_web_debug_layer_none">Layer: NONE</string>
+    <!-- Translators: Debug-only Android VK sign-in control showing the software drawing layer. -->
+    <string name="vk_web_debug_layer_software">Layer: SOFTWARE</string>
+    <!-- Translators: Debug-only Android VK sign-in button that opens the official VK ID entry page. -->
+    <string name="vk_web_debug_open_id">Open id.vk.com</string>
     <!-- Translators: Message shown in the VK web view when the page takes too long to load. -->
     <string name="vk_web_slow_load">VK Music is taking a while to load. Check your connection and try again.</string>
     <!-- Translators: Button that reads the tracks shown on the open VK page. -->
