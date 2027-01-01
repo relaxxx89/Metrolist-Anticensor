@@ -7,6 +7,16 @@ package com.metrolist.shared.sharimue
 
 enum class SharimueSeedMode { RANDOM_EACH_PLAY, PER_TRACK }
 
+enum class SharimueFrequencyPreset(
+    val percent: Int,
+) {
+    SPARSE(50),
+    NORMAL(
+        SharimueDefaults.FREQUENCY_DEFAULT_PERCENT,
+    ),
+    FREQUENT(150),
+}
+
 /**
  * Escalating live-remix profile. Probabilities for overlays and manipulations are per scheduler
  * opportunity (bar boundary); overlay category weights are relative while manipulation fields are
@@ -354,8 +364,18 @@ data class SharimueConfig(
     val enabled: Boolean = false,
     val level: SharimueLevel = SharimueLevel.L2_SHARIMUE,
     val seedMode: SharimueSeedMode = SharimueSeedMode.RANDOM_EACH_PLAY,
+    // Percent of the level's original trigger pacing; 100 keeps the original schedule.
+    val frequencyPercent: Int = SharimueDefaults.FREQUENCY_DEFAULT_PERCENT,
+    // SIREN, HORN and SIGNAL lanes.
+    val sirensEnabled: Boolean = true,
+    // VOICE, PHRASE, HIT, MEME and PACK lanes.
+    val memesVoicesHitsEnabled: Boolean = true,
 )
 
 object SharimueDefaults {
+    const val FREQUENCY_MIN_PERCENT = 25
+    const val FREQUENCY_MAX_PERCENT = 200
+    const val FREQUENCY_STEP_PERCENT = 5
+    const val FREQUENCY_DEFAULT_PERCENT = 100
     val DEFAULT_CONFIG = SharimueConfig()
 }
