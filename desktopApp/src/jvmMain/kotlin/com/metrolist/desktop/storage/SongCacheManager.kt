@@ -26,6 +26,7 @@ import com.metrolist.shared.playback.canReuseCachedAudio
 import com.metrolist.shared.playback.downloadSabrAudio
 import com.metrolist.shared.playback.ffmpeg.CapturedPlaybackStream
 import com.metrolist.shared.playback.ffmpeg.DirectPlaybackCache
+import com.metrolist.shared.playback.hasIntactStoredAudio
 import com.metrolist.shared.playback.playbackAudioQuality
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTube
@@ -59,13 +60,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.DecodeSequenceMode
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.decodeToSequence
 import org.jetbrains.compose.resources.getString
 import org.koin.mp.KoinPlatform
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -139,6 +147,7 @@ object SongCacheManager {
     private val database: MusicDatabase? by lazy { KoinPlatform.getKoinOrNull()?.getOrNull<MusicDatabase>() }
     private const val DEFAULT_MAX_CACHE_SIZE_MB = 1024L
     private const val CACHE_INDEX_FILE_NAME = "cache_index_v1.json"
+    private const val CACHE_INDEX_BACKUP_PREFIX = "cache-index-unreadable-"
     private const val MAX_AUDIO_BYTES = 512L * 1024 * 1024
     private const val SESSION_CAPTURE_BUDGET_BYTES = 64L * 1024 * 1024
     private const val MAX_THUMBNAIL_BYTES = 16L * 1024 * 1024
@@ -162,6 +171,8 @@ object SongCacheManager {
     private var indexRetryJob: Job? = null
     private var accessSaveJob: Job? = null
     private var entriesById: Map<String, CachedSongEntry> = emptyMap()
+    private var indexPruneSafe = false
+    private var indexOverwriteAllowed = true
     private val downloadMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -186,8 +197,9 @@ object SongCacheManager {
     private val indexFile by lazy { File(cacheDir, CACHE_INDEX_FILE_NAME) }
 
     init {
-        val entries = readIndex()
-        publishIndex(entries, reconcileSizes = false)
+        val index = readIndex()
+        indexPruneSafe = index.pruneSafe
+        publishIndex(index.entries, reconcileSizes = false)
     }
 
     suspend fun reconcileStorage() =
@@ -196,7 +208,7 @@ object SongCacheManager {
             downloadMutex.withLock {
                 synchronized(indexLock) {
                     DirectPlaybackCache.reconcileDirectory(playbackCaptureDirectory())
-                    reconcileCacheDirectory(cacheDir, _cachedSongs.value)
+                    reconcileCacheDirectory(cacheDir, _cachedSongs.value, deleteUnreferenced = indexPruneSafe)
                     publishIndex(_cachedSongs.value)
                 }
             }
@@ -213,26 +225,107 @@ object SongCacheManager {
         return File(base, name).canonicalFile.also { require(it.parentFile == base) }
     }
 
-    private fun readIndex(): List<CachedSongEntry> =
+    private data class IndexRead(
+        val entries: List<CachedSongEntry>,
+        val pruneSafe: Boolean,
+    )
+
+    private fun readIndex(): IndexRead =
         synchronized(indexLock) {
             if (!indexFile.isFile) {
-                emptyList()
-            } else {
-                runCatching {
-                    json
-                        .decodeFromString<List<CachedSongEntry>>(indexFile.readText())
-                        .map {
-                            it.copy(
-                                filePath = PortableMode.rebase(it.filePath),
-                                thumbnailPath = it.thumbnailPath?.let(PortableMode::rebase),
-                            )
-                        }.filter {
-                            DownloadManager.isValidSongId(it.songId) &&
-                                safeFile(it.filePath) != null &&
-                                (it.thumbnailPath == null || safeFile(it.thumbnailPath) != null)
-                        }
-                }.getOrDefault(emptyList())
+                val hadBackup = hasPreservedIndexBackup()
+                val hadFiles = cacheDirectoryHasFiles()
+                if (!hadBackup && hadFiles && !preserveIndex(ByteArray(0))) indexOverwriteAllowed = false
+                return IndexRead(emptyList(), pruneSafe = !hadBackup && !hadFiles)
             }
+            val bytes = runCatching { indexFile.readBytes() }.getOrNull()
+            if (bytes == null) {
+                indexOverwriteAllowed = false
+                return IndexRead(emptyList(), pruneSafe = false)
+            }
+            try {
+                val raw = json.decodeFromString<List<CachedSongEntry>>(bytes.decodeToString())
+                val entries = raw.mapNotNull(::normalizeIndexEntry)
+                if (entries.size != raw.size) {
+                    if (!preserveIndex(bytes)) indexOverwriteAllowed = false
+                    AppLogger.warning("SongCacheManager", "Recovered ${entries.size} cached songs from an invalid cache index")
+                    return IndexRead(entries, pruneSafe = false)
+                }
+                IndexRead(entries, pruneSafe = !hasPreservedIndexBackup())
+            } catch (_: Exception) {
+                val recovered = recoverIndexEntries(bytes)
+                val preserved = preserveIndex(bytes)
+                if (!preserved) indexOverwriteAllowed = false
+                AppLogger.warning(
+                    "SongCacheManager",
+                    "Recovered ${recovered.size} cached songs from an unreadable cache index" +
+                        if (preserved) "; original index preserved" else "",
+                )
+                IndexRead(recovered, pruneSafe = false)
+            }
+        }
+
+    private fun normalizeIndexEntry(entry: CachedSongEntry): CachedSongEntry? =
+        entry
+            .copy(
+                filePath = PortableMode.rebase(entry.filePath),
+                thumbnailPath = entry.thumbnailPath?.let(PortableMode::rebase),
+            ).takeIf {
+                DownloadManager.isValidSongId(it.songId) &&
+                    safeFile(it.filePath) != null &&
+                    (it.thumbnailPath == null || safeFile(it.thumbnailPath) != null)
+            }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun recoverIndexEntries(bytes: ByteArray): List<CachedSongEntry> =
+        buildList {
+            try {
+                for (element in json.decodeToSequence<JsonElement>(bytes.inputStream(), DecodeSequenceMode.ARRAY_WRAPPED)) {
+                    try {
+                        normalizeIndexEntry(json.decodeFromJsonElement<CachedSongEntry>(element))?.let(::add)
+                    } catch (_: SerializationException) {
+                        // Keep valid cache entries next to a row with a missing or malformed field.
+                    }
+                }
+            } catch (_: SerializationException) {
+                // Keep complete records before a truncated or malformed array.
+            }
+        }
+
+    private fun cacheDirectoryHasFiles(): Boolean =
+        cacheDir.listFiles().orEmpty().any {
+            it.isFile && it.name != CACHE_INDEX_FILE_NAME && !it.name.startsWith(CACHE_INDEX_BACKUP_PREFIX)
+        }
+
+    private fun hasPreservedIndexBackup(): Boolean =
+        cacheDir.listFiles().orEmpty().any { it.isFile && it.name.startsWith(CACHE_INDEX_BACKUP_PREFIX) }
+
+    private fun preserveIndex(bytes: ByteArray): Boolean =
+        try {
+            val directory = cacheDir.toPath()
+            Files.newDirectoryStream(directory, "$CACHE_INDEX_BACKUP_PREFIX*.json").use { backups ->
+                for (backup in backups) {
+                    if (!Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)) continue
+                    try {
+                        if (Files.size(backup) == bytes.size.toLong() && Files.readAllBytes(backup).contentEquals(bytes)) {
+                            return true
+                        }
+                    } catch (_: IOException) {
+                        // An unreadable older backup cannot stand in for the current index.
+                    }
+                }
+            }
+            val backup = Files.createTempFile(directory, CACHE_INDEX_BACKUP_PREFIX, ".json")
+            try {
+                Files.write(backup, bytes)
+            } catch (error: IOException) {
+                Files.deleteIfExists(backup)
+                throw error
+            }
+            true
+        } catch (error: IOException) {
+            AppLogger.warning("SongCacheManager", "Could not preserve the unreadable cache index", error)
+            false
         }
 
     private fun publishIndex(
@@ -256,11 +349,12 @@ object SongCacheManager {
             }
         _cachedSongIds.value =
             entries
-                .filter {
+                .filter { entry ->
+                    val file = safeFile(entry.filePath)
                     if (reconcileSizes) {
-                        safeFile(it.filePath)?.let { file -> file.isFile && file.length() >= 1024 } == true
+                        file != null && file.isFile && file.length() >= 1024L && file.length() == entry.fileSize
                     } else {
-                        it.fileSize >= 1024L
+                        entry.fileSize >= 1024L
                     }
                 }.mapTo(mutableSetOf()) { it.songId }
         _cachedSongs.value = entries.sortedByDescending { it.cachedAt }
@@ -272,6 +366,10 @@ object SongCacheManager {
     ) {
         indexRetryJob?.cancel()
         indexRetryJob = null
+        if (!indexOverwriteAllowed) {
+            AppLogger.warning("SongCacheManager", "Keeping the unreadable song cache index because it could not be preserved")
+            return
+        }
         try {
             Files.createDirectories(cacheDir.toPath())
             val temp = File.createTempFile("$CACHE_INDEX_FILE_NAME.", ".tmp", cacheDir)
@@ -339,7 +437,7 @@ object SongCacheManager {
     private fun cachedEntry(songId: String): CachedSongEntry? =
         _cachedSongs.value
             .find { it.songId == songId }
-            ?.takeIf { entry -> safeFile(entry.filePath)?.let { it.isFile && it.length() >= 1024L } == true }
+            ?.takeIf { entry -> safeFile(entry.filePath)?.let { hasIntactStoredAudio(it, entry.fileSize) } == true }
 
     suspend fun getCachedPlaybackResource(
         songId: String,
@@ -349,7 +447,9 @@ object SongCacheManager {
             synchronized(indexLock) {
                 val entry =
                     entriesById[songId]
-                        ?.takeIf { safeFile(it.filePath)?.let { file -> file.isFile && file.length() >= 1024L } == true }
+                        ?.takeIf { entry ->
+                            safeFile(entry.filePath)?.let { file -> hasIntactStoredAudio(file, entry.fileSize) } == true
+                        }
                         ?: return@synchronized null
                 accessTimes.record(songId, System.currentTimeMillis())
                 _accessTimeRevision.value += 1L
@@ -484,7 +584,7 @@ object SongCacheManager {
             synchronized(indexLock) {
                 val entry = _cachedSongs.value.find { it.songId == resource.videoId } ?: return@synchronized false
                 if (!canReuseCachedAudio(resource, entry.itag, entry.mimeType, entry.codecs, entry.fileSize)) return@synchronized false
-                val source = safeFile(entry.filePath)?.takeIf { it.isFile && it.length() == entry.fileSize } ?: return@synchronized false
+                val source = safeFile(entry.filePath)?.takeIf { hasIntactStoredAudio(it, entry.fileSize) } ?: return@synchronized false
                 try {
                     source.copyTo(destination, overwrite = true)
                     true
