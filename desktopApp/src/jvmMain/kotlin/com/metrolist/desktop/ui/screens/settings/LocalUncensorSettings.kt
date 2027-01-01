@@ -316,11 +316,12 @@ internal fun LocalUncensorSettings(
                     enabled = !busy,
                     onClick = {
                         perform(Res.string.local_uncensor_error) {
-                            val file =
+                            val bound =
                                 withContext(Dispatchers.IO) {
-                                    SoundCloudUncensor.download(song, LocalUncensor.downloadDir)
+                                    val file = SoundCloudUncensor.download(song, LocalUncensor.downloadDir) ?: return@withContext false
+                                    LocalUncensor.bindDownloadedRecording(song, file)
                                 }
-                            require(file != null)
+                            require(bound)
                         }
                     },
                 )

@@ -96,7 +96,10 @@ internal object IosLocalUncensor {
     private const val MIN_AUDIO_BYTES = 1024L
     private const val MAX_AUDIO_BYTES = 512L * 1024L * 1024L
     private const val MAX_HLS_PLAYLIST_BYTES = 1_000_000
-    private const val HLS_SNIFF_BYTES = 64
+    private const val AUDIO_SNIFF_BYTES = 64
+
+    // 16 source bytes become at most 32 hex characters; with a 180-byte stem and suffixes this stays within 255 bytes.
+    private const val MAX_MANAGED_SONG_ID_BYTES = 16
     private val scanInterval = 30.seconds
     private val json = Json { ignoreUnknownKeys = true }
     private val httpClient by lazy { createHttpClient() }
@@ -198,6 +201,10 @@ internal object IosLocalUncensor {
 
     fun requestRescan() {
         synchronized(excludedLock) { excludedSongIds.clear() }
+        signalRescan()
+    }
+
+    private fun signalRescan() {
         rescanSignal.tryEmit(Unit)
     }
 
@@ -394,14 +401,15 @@ internal object IosLocalUncensor {
         }
     }
 
-    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>) {
+    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>?): Boolean =
         synchronized(rulesLock) {
-            val updated = transform(parseRulesLocked(Settings.shared.localUncensorRules))
+            val current = parseRulesLocked(Settings.shared.localUncensorRules)
+            val updated = transform(current) ?: return@synchronized false
             val encoded = json.encodeToString<Map<String, String?>>(updated)
             Settings.shared.localUncensorRules = encoded
             rulesCache = encoded to updated
+            true
         }
-    }
 
     fun setRule(
         id: String,
@@ -417,6 +425,7 @@ internal object IosLocalUncensor {
     }
 
     fun reset(id: String) {
+        synchronized(excludedLock) { excludedSongIds.remove(id) }
         updateRules { it - id }
         setSessionOriginal(id, original = false)
     }
@@ -431,16 +440,24 @@ internal object IosLocalUncensor {
         if (song.id in overrides) {
             val raw = overrides[song.id] ?: return null
             val name = raw.trim()
-            val path = resolveRelative(name) ?: return null
-            if (!isAudioFile(path, name)) return null
-            return Match(path, displayName(name), null)
+            val managed = isManagedRuleName(name, song.id)
+            val path = resolveRelative(name)
+            if (path != null && (if (managed) isUsableManagedFile(path, name) else isAudioFile(path, name))) {
+                return Match(path, displayName(name), null)
+            }
+            if (!managed) return null
+            // A missing or corrupt managed download behaves as an unbound song so automatic matching can continue.
         }
         val local = _library.value
         if (!listed(song)) return null
         val target = UncensorMatcher.song(song)
         val best =
             UncensorMatcher.best(target, song.duration, local.byTitle[target.lookup].orEmpty()) { recording ->
-                isAudioFile(recording.key, recording.name)
+                if (isManagedRuleName(recording.name, song.id)) {
+                    isUsableManagedFile(recording.key, recording.name)
+                } else {
+                    isAudioFile(recording.key, recording.name)
+                }
             }
         return best?.let { Match(it.key, it.name, it.seconds) }
     }
@@ -455,16 +472,21 @@ internal object IosLocalUncensor {
         return runCatching { matchFor(song, rules())?.name }.getOrNull()
     }
 
+    private fun canUseReplacement(song: SongItem): Boolean =
+        Settings.shared.localUncensorEnabled &&
+            supports(song) &&
+            !isExcluded(song.id) &&
+            !isSessionOriginal(song.id)
+
     fun shouldAttemptReplacement(
         song: SongItem,
         allowStream: Boolean,
     ): Boolean {
-        if (!Settings.shared.localUncensorEnabled || !supports(song)) return false
-        if (isExcluded(song.id)) return false
+        if (!canUseReplacement(song)) return false
         val overrides = rules()
         if (runCatching { matchFor(song, overrides) != null }.getOrDefault(false)) return true
         return allowStream && Settings.shared.localUncensorAutoStream &&
-            song.id !in overrides && listed(song)
+            !hasBlockingOverride(song, overrides) && listed(song)
     }
 
     fun isReplacement(resource: PlaybackResource?): Boolean =
@@ -562,28 +584,48 @@ internal object IosLocalUncensor {
         )
     }
 
+    private fun findMatch(
+        song: SongItem,
+        overrides: Map<String, String?>,
+    ): Match? =
+        try {
+            matchFor(song, overrides)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+
     suspend fun resource(
         song: SongItem,
         allowStream: Boolean = true,
     ): PlaybackResource? {
-        if (!Settings.shared.localUncensorEnabled || !supports(song)) return null
+        if (!canUseReplacement(song)) return null
         val overrides = rules()
-        val match =
-            try {
-                matchFor(song, overrides)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                null
-            }
+        val match = findMatch(song, overrides)
         if (match != null) {
+            if (!canUseReplacement(song)) return null
             Logger.d(TAG, "Using local replacement for ${song.id}: ${match.name}")
             return localResource(song, match)
         }
-        if (!allowStream || !Settings.shared.localUncensorAutoStream || song.id in overrides || !listed(song)) {
+        if (!allowStream || !Settings.shared.localUncensorAutoStream || hasBlockingOverride(song, overrides) || !listed(song)) {
             return null
         }
         val streamed = SoundCloudStreamResolver.streamResource(song) ?: return null
+        // Exclusion, session-original, settings and rules can change while the stream resolves.
+        if (!canUseReplacement(song)) return null
+        val latestOverrides = rules()
+        val latestMatch = findMatch(song, latestOverrides)
+        if (latestMatch != null) {
+            Logger.d(TAG, "Using local replacement for ${song.id}: ${latestMatch.name}")
+            return localResource(song, latestMatch)
+        }
+        if (hasBlockingOverride(song, latestOverrides) ||
+            !Settings.shared.localUncensorAutoStream ||
+            !listed(song)
+        ) {
+            return null
+        }
         val trackId = parseSoundCloudLoudnessIdentity(streamed.loudnessIdentity)
         val loudness = trackId?.let { loudnessFor("sc:$it", 0L, 0L) }
         return if (loudness != null) streamed.copy(perceptualLoudnessDb = loudness) else streamed
@@ -592,6 +634,18 @@ internal object IosLocalUncensor {
     suspend fun downloadFromSoundCloud(song: SongItem): Boolean =
         withContext(Dispatchers.IO) {
             val folder = ensureFolder() ?: return@withContext false
+            val rulesBefore = rules()
+            if (requiresResetBeforeDownload(song.id, song.id in rulesBefore, rulesBefore[song.id])) {
+                return@withContext false
+            }
+            val stem = fileStem(song)
+            val managedStem = managedSongStem(stem, song.id)
+            existingManagedDownload(song.id, rulesBefore)?.let { existing ->
+                synchronized(excludedLock) { excludedSongIds.remove(song.id) }
+                Logger.d(TAG, "Reusing managed download for ${song.id}: $existing")
+                signalRescan()
+                return@withContext true
+            }
             val resolved =
                 try {
                     SoundCloudStreamResolver.resolve(song)
@@ -604,7 +658,6 @@ internal object IosLocalUncensor {
             val isHls = resolved.isHls || resolved.mimeType.orEmpty().contains("mpegurl", ignoreCase = true)
             val progressiveExtension = soundCloudExtension(resolved.mimeType)
             if (!isHls && progressiveExtension == null) return@withContext false
-            val stem = fileStem(song)
             val temporaryPath = "$folder/.$stem-${NSUUID().UUIDString}.part"
             val fileManager = NSFileManager.defaultManager
             try {
@@ -627,19 +680,25 @@ internal object IosLocalUncensor {
                 val size = fileSize(temporaryPath)
                 check(size in MIN_AUDIO_BYTES..MAX_AUDIO_BYTES) { "Audio download has an invalid size" }
                 val extension =
-                    if (isHls) {
-                        checkNotNull(sniffHlsAudioExtension(temporaryPath)) { "SoundCloud HLS container is not supported" }
-                    } else {
-                        checkNotNull(progressiveExtension)
+                    checkNotNull(sniffAudioExtension(temporaryPath)) {
+                        if (isHls) {
+                            "SoundCloud HLS container is not supported"
+                        } else {
+                            "SoundCloud audio container is not supported"
+                        }
                     }
-                val destination = "$folder/$stem.$extension"
-                if (fileManager.fileExistsAtPath(destination)) {
+                check(extension in extensionSet) { "Unsupported audio extension" }
+                val destination =
+                    publishUniqueFile(temporaryPath, folder, managedStem, extension)
+                        ?: error("Could not publish audio file")
+                val destinationName = destination.substringAfterLast('/')
+                if (!isAudioFile(destination, destinationName)) {
                     fileManager.removeItemAtPath(destination, error = null)
+                    error("Downloaded audio file is not readable")
                 }
-                check(fileManager.moveItemAtPath(temporaryPath, toPath = destination, error = null)) {
-                    "Could not publish audio file"
-                }
-                requestRescan()
+                if (!bindDownloadedFile(song.id, destinationName, rulesBefore)) return@withContext false
+                synchronized(excludedLock) { excludedSongIds.remove(song.id) }
+                signalRescan()
                 true
             } catch (error: CancellationException) {
                 throw error
@@ -652,6 +711,108 @@ internal object IosLocalUncensor {
                 }
             }
         }
+
+    private fun managedSongStem(
+        stem: String,
+        songId: String,
+    ): String = "$stem [${managedSongTag(songId)}]"
+
+    private fun managedSongTag(songId: String): String {
+        val bytes = songId.encodeToByteArray()
+        return buildString {
+            for (index in 0 until minOf(bytes.size, MAX_MANAGED_SONG_ID_BYTES)) {
+                append((bytes[index].toInt() and 0xFF).toString(16).padStart(2, '0'))
+            }
+        }
+    }
+
+    private fun isManagedRuleName(
+        relativeName: String?,
+        songId: String,
+    ): Boolean {
+        val name = relativeName?.trim()?.takeIf(String::isNotEmpty) ?: return false
+        if ('/' in name) return false
+        if (name.substringAfterLast('.', "").lowercase() !in extensionSet) return false
+        val base = name.substringBeforeLast('.', "")
+        val marker = " [${managedSongTag(songId)}]"
+        val markerIndex = base.lastIndexOf(marker)
+        if (markerIndex <= 0) return false
+        val suffix = base.substring(markerIndex + marker.length)
+        if (suffix.isEmpty()) return true
+        if (!suffix.startsWith(" (") || !suffix.endsWith(")")) return false
+        val digits = suffix.substring(2, suffix.length - 1)
+        return digits.isNotEmpty() && digits.all(Char::isDigit)
+    }
+
+    private fun isUsableManagedFile(
+        path: String,
+        name: String,
+    ): Boolean {
+        if (!isAudioFile(path, name)) return false
+        if (fileSize(path) !in MIN_AUDIO_BYTES..MAX_AUDIO_BYTES) return false
+        val extension = name.substringAfterLast('.', "").lowercase()
+        return sniffAudioExtension(path) == extension
+    }
+
+    private fun isMissingManagedRule(
+        songId: String,
+        raw: String?,
+    ): Boolean {
+        if (!isManagedRuleName(raw, songId)) return false
+        val name = raw?.trim() ?: return true
+        val path = resolveRelative(name) ?: return true
+        return !isUsableManagedFile(path, name)
+    }
+
+    private fun hasBlockingOverride(
+        song: SongItem,
+        overrides: Map<String, String?>,
+    ): Boolean {
+        if (song.id !in overrides) return false
+        val raw = overrides[song.id] ?: return true
+        return !isMissingManagedRule(song.id, raw)
+    }
+
+    fun requiresResetBeforeDownload(
+        songId: String,
+        rulePresent: Boolean,
+        relativeName: String?,
+    ): Boolean {
+        if (!rulePresent) return false
+        val name = relativeName ?: return true
+        return !isManagedRuleName(name, songId)
+    }
+
+    private fun existingManagedDownload(
+        songId: String,
+        rulesBefore: Map<String, String?>,
+    ): String? {
+        val name = rulesBefore[songId]?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        if (!isManagedRuleName(name, songId)) return null
+        val path = resolveRelative(name) ?: return null
+        return name.takeIf { isUsableManagedFile(path, name) }
+    }
+
+    private fun bindDownloadedFile(
+        songId: String,
+        fileName: String,
+        rulesBefore: Map<String, String?>,
+    ): Boolean {
+        val previous = rulesBefore[songId]
+        if (songId in rulesBefore && !isManagedRuleName(previous, songId)) return false
+        return updateRules { current ->
+            val unchanged =
+                if (songId in rulesBefore) {
+                    songId in current && current[songId] == previous
+                } else {
+                    songId !in current
+                }
+            if (!unchanged) return@updateRules null
+            if (songId in current && !isManagedRuleName(current[songId], songId)) return@updateRules null
+            // Preserve manual bindings and exclusions; only a stale managed rule is replaced.
+            current + (songId to fileName)
+        }
+    }
 
     suspend fun importPickedFile(url: NSURL): String? =
         withContext(Dispatchers.IO) {
@@ -666,10 +827,7 @@ internal object IosLocalUncensor {
                 val size = fileSize(copied)
                 if (size < MIN_AUDIO_BYTES || size > MAX_AUDIO_BYTES) return@withContext null
                 val stem = sanitizeStem(originalName.substringBeforeLast('.', originalName)).ifBlank { "track" }
-                val destination = uniqueDestination(folder, "$stem.$extension")
-                if (!NSFileManager.defaultManager.moveItemAtPath(copied, toPath = destination, error = null)) {
-                    return@withContext null
-                }
+                val destination = publishUniqueFile(copied, folder, stem, extension) ?: return@withContext null
                 temporaryPath = null
                 destination.substringAfterLast('/')
             } finally {
@@ -677,19 +835,21 @@ internal object IosLocalUncensor {
             }
         }
 
-    private fun uniqueDestination(
+    private fun publishUniqueFile(
+        sourcePath: String,
         folder: String,
-        fileName: String,
-    ): String {
+        stem: String,
+        extension: String,
+    ): String? {
         val fileManager = NSFileManager.defaultManager
-        if (!fileManager.fileExistsAtPath("$folder/$fileName")) return "$folder/$fileName"
-        val stem = fileName.substringBeforeLast('.', fileName)
-        val extension = fileName.substringAfterLast('.', "")
-        var index = 1
+        var index = 0
         while (true) {
-            val candidate = if (extension.isEmpty()) "$stem ($index)" else "$stem ($index).$extension"
-            val path = "$folder/$candidate"
-            if (!fileManager.fileExistsAtPath(path)) return path
+            val suffix = if (index == 0) "" else " ($index)"
+            val destination = "$folder/$stem$suffix.$extension"
+            if (!fileManager.fileExistsAtPath(destination)) {
+                if (fileManager.moveItemAtPath(sourcePath, toPath = destination, error = null)) return destination
+                if (!fileManager.fileExistsAtPath(sourcePath) || !fileManager.fileExistsAtPath(destination)) return null
+            }
             index++
         }
     }
@@ -731,7 +891,7 @@ internal object IosLocalUncensor {
 
     // Conservative HLS support: an unencrypted media playlist or the first master-playlist variant,
     // a single EXT-X-MAP init segment, and shared playlist bounds. The assembled container is sniffed
-    // and saved as .mp3 or .m4a; other containers are rejected.
+    // and saved as .mp3, .m4a or .wav; other containers are rejected.
     private suspend fun downloadHls(
         manifestUrl: String,
         headers: Map<String, String>,
@@ -855,11 +1015,11 @@ internal object IosLocalUncensor {
         return null
     }
 
-    private fun sniffHlsAudioExtension(path: String): String? {
+    private fun sniffAudioExtension(path: String): String? {
         val file = NSFileHandle.fileHandleForReadingAtPath(path) ?: return null
         val header =
             try {
-                val data = file.readDataUpToLength(HLS_SNIFF_BYTES.toULong(), error = null)
+                val data = file.readDataUpToLength(AUDIO_SNIFF_BYTES.toULong(), error = null)
                 data?.let { loaded -> loaded.bytes?.readBytes(loaded.length.toInt()) }
             } finally {
                 file.closeFile()
@@ -873,6 +1033,7 @@ internal object IosLocalUncensor {
                 text.indices.all { header[offset + it] == text[it].code.toByte() }
         if (ascii(0, "ID3")) return "mp3"
         if (ascii(4, "ftyp")) return "m4a"
+        if (ascii(0, "RIFF") && ascii(8, "WAVE")) return "wav"
         if (header.size >= 2) {
             val first = header[0].toInt() and 0xFF
             val second = header[1].toInt() and 0xFF

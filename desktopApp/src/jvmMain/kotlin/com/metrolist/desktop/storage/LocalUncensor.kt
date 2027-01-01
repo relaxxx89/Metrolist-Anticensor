@@ -19,6 +19,7 @@ import com.metrolist.shared.playback.ffmpeg.measureLocalLoudnessDb
 import com.metrolist.shared.playback.ffmpeg.readLocalAudioTags
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
+import com.metrolist.shared.uncensor.isManagedUncensorDownload
 import com.metrolist.shared.utils.XdgUtils
 import com.metrolist.shared.utils.replaceText
 import com.metrolist.shared.youtube.playback.PlaybackResource
@@ -516,14 +517,15 @@ internal object LocalUncensor {
         return synchronized(rulesLock) { parseRulesLocked(Settings.shared.localUncensorRules) }
     }
 
-    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>) {
+    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>): Map<String, String?> {
         // The whole read-modify-write is serialized so concurrent setRule/reset
         // calls cannot overwrite each other's updates.
-        synchronized(rulesLock) {
+        return synchronized(rulesLock) {
             val updated = transform(parseRulesLocked(Settings.shared.localUncensorRules))
             val encoded = Json.encodeToString(updated)
             Settings.shared.localUncensorRules = encoded
             rulesCache = encoded to updated
+            updated
         }
     }
 
@@ -552,6 +554,43 @@ internal object LocalUncensor {
 
     fun reset(id: String) {
         updateRules { it - id }
+    }
+
+    fun bindDownloadedRecording(
+        song: SongItem,
+        file: File,
+    ): Boolean = bindDownloadedRecordings(listOf(song to file)) > 0
+
+    /**
+     * Validates downloaded files and persists automatic bindings in one atomic settings update.
+     * Existing manual bindings and exclusions win; stale automatic download bindings can be
+     * replaced by a successful new download.
+     * Returns how many entries resolve to a usable local file.
+     */
+    fun bindDownloadedRecordings(entries: List<Pair<SongItem, File>>): Int {
+        val candidates = LinkedHashMap<String, String>()
+        for ((song, file) in entries) {
+            if (!supports(song) || !isAudio(file)) continue
+            if (song.id !in candidates) candidates[song.id] = file.absolutePath
+        }
+        if (candidates.isEmpty()) return 0
+        val updated =
+            updateRules { current ->
+                val additions =
+                    candidates.filter { (songId, path) ->
+                        if (songId !in current) {
+                            true
+                        } else {
+                            val existing = current[songId]
+                            existing != null && isManagedDownloadRule(songId, existing) && existing != path
+                        }
+                    }
+                if (additions.isEmpty()) current else current + additions
+            }
+        return candidates.count { (songId, path) ->
+            val rule = updated[songId]
+            rule != null && (rule == path || isAudio(File(rule)))
+        }
     }
 
     fun exportRulesJson(): String = Json.encodeToString(rules())
@@ -587,11 +626,35 @@ internal object LocalUncensor {
         return attrs.isRegularFile && attrs.size() >= 1024 && Files.isReadable(file.toPath())
     }
 
+    // A missing automatic download binding behaves like an absent rule; manual overrides and exclusions still block.
+    private fun isManagedDownloadRule(
+        songId: String,
+        raw: String?,
+    ): Boolean {
+        if (raw == null) return false
+        val name = File(raw).name
+        return name.isNotBlank() && isManagedUncensorDownload(songId, name)
+    }
+
+    private fun hasBlockingOverride(
+        songId: String,
+        overrides: Map<String, String?>,
+    ): Boolean {
+        if (songId !in overrides) return false
+        val raw = overrides[songId] ?: return true
+        return !isManagedDownloadRule(songId, raw)
+    }
+
     private fun matchedFile(
         song: SongItem,
         overrides: Map<String, String?>,
     ): File? {
-        if (song.id in overrides) return overrides[song.id]?.let(::File)?.takeIf(::isAudio)
+        if (song.id in overrides) {
+            val raw = overrides[song.id] ?: return null
+            val file = File(raw)
+            if (isAudio(file)) return file
+            if (!isManagedDownloadRule(song.id, raw)) return null
+        }
         val local = index.value
         if (local.folder != folder || !listed(song)) return null
         val target = UncensorMatcher.song(song)
@@ -923,7 +986,7 @@ internal object LocalUncensor {
                 for (song in inCatalog) {
                     if (matchedFile(song, songRules) != null) {
                         matched++
-                    } else if (song.id !in songRules) {
+                    } else if (!hasBlockingOverride(song.id, songRules)) {
                         missing += song
                     }
                 }
@@ -977,7 +1040,20 @@ internal object LocalUncensor {
                 null
             }
         if (file != null) return localResource(song, file)
-        if (!Settings.shared.localUncensorAutoStream || song.id in overrides || !listed(song)) return null
-        return SoundCloudUncensor.streamResource(song)
+        if (!Settings.shared.localUncensorAutoStream || hasBlockingOverride(song.id, overrides) || !listed(song)) return null
+        val streamed = SoundCloudUncensor.streamResource(song)
+        // Settings, rules and local matches can change while network resolution is in flight.
+        if (!Settings.shared.localUncensorEnabled || !supports(song)) return null
+        val latestOverrides = rules()
+        val latestFile =
+            try {
+                matchedFile(song, latestOverrides)
+            } catch (_: Exception) {
+                null
+            }
+        if (latestFile != null) return localResource(song, latestFile)
+        if (streamed == null) return null
+        if (hasBlockingOverride(song.id, latestOverrides) || !Settings.shared.localUncensorAutoStream || !listed(song)) return null
+        return streamed
     }
 }

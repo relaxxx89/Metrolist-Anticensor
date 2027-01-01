@@ -220,6 +220,8 @@ fun IosUncensorSettingsPage(
                 if (IosLocalUncensor.supports(song)) {
                     val rulePath = rules[song.id]
                     val excluded = song.id in rules && rulePath == null
+                    val resetBeforeDownload =
+                        IosLocalUncensor.requiresResetBeforeDownload(song.id, song.id in rules, rulePath)
                     val ruleLabel = rulePath?.let { IosLocalUncensor.displayName(it) }
                     val matchedName = currentMatch?.second
                     val listed = currentMatch?.first == true
@@ -287,7 +289,7 @@ fun IosUncensorSettingsPage(
                             StorageSettingRow(
                                 stringResource(Res.string.local_uncensor_download),
                                 IosLocalUncensor.folderPath,
-                                enabled = !uncensorBusy,
+                                enabled = !uncensorBusy && !resetBeforeDownload,
                                 onClick = {
                                     uncensorBusy = true
                                     scope.launch {

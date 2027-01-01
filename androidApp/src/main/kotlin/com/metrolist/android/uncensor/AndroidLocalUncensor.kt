@@ -20,6 +20,7 @@ import com.metrolist.shared.model.isPodcast
 import com.metrolist.shared.model.isVideoSong
 import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.uncensor.UncensorCatalog
+import com.metrolist.shared.uncensor.isManagedUncensorDownload
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -456,14 +457,14 @@ internal object AndroidLocalUncensor {
         return synchronized(rulesLock) { parseRulesLocked(Settings.shared.localUncensorRules) }
     }
 
-    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>) {
+    private fun updateRules(transform: (Map<String, String?>) -> Map<String, String?>): Map<String, String?> =
         synchronized(rulesLock) {
             val updated = transform(parseRulesLocked(Settings.shared.localUncensorRules))
             val encoded = Json.encodeToString(updated)
             Settings.shared.localUncensorRules = encoded
             rulesCache = encoded to updated
+            updated
         }
-    }
 
     private val rulesExportJson = Json { prettyPrint = true }
 
@@ -481,15 +482,70 @@ internal object AndroidLocalUncensor {
         context: Context,
         id: String,
         uri: Uri?,
+        expectedRules: Map<String, String?>? = null,
     ) {
         if (uri != null) require(isAudioUri(context, uri))
-        clearSessionExclusion(id)
-        updateRules { it + (id to uri?.toString()) }
+        var applied = false
+        synchronized(rulesLock) {
+            val current = parseRulesLocked(Settings.shared.localUncensorRules)
+            val unchanged =
+                expectedRules == null ||
+                    ((id in current) == (id in expectedRules) && current[id] == expectedRules[id])
+            if (unchanged) {
+                val updated = current + (id to uri?.toString())
+                val encoded = Json.encodeToString(updated)
+                Settings.shared.localUncensorRules = encoded
+                rulesCache = encoded to updated
+                applied = true
+            }
+        }
+        if (applied) clearSessionExclusion(id)
     }
 
     fun reset(id: String) {
         clearSessionExclusion(id)
         updateRules { it - id }
+    }
+
+    fun bindDownloadedRecording(
+        context: Context,
+        song: SongItem,
+        file: File,
+    ): Boolean = bindDownloadedRecordings(context, listOf(song to file)) > 0
+
+    /**
+     * Validates downloaded files and persists automatic bindings in one atomic settings update.
+     * Existing manual bindings, exclusions and session choices win; stale automatic download
+     * bindings can be replaced by a successful new download.
+     * Returns how many entries resolve to a usable local file.
+     */
+    fun bindDownloadedRecordings(
+        context: Context,
+        entries: List<Pair<SongItem, File>>,
+    ): Int {
+        val candidates = LinkedHashMap<String, String>()
+        for ((song, file) in entries) {
+            if (!supports(song) || !isAudioFile(file)) continue
+            if (song.id !in candidates) candidates[song.id] = Uri.fromFile(file).toString()
+        }
+        if (candidates.isEmpty()) return 0
+        val updated =
+            updateRules { current ->
+                val additions =
+                    candidates.filter { (songId, uri) ->
+                        if (songId !in current) {
+                            true
+                        } else {
+                            val existing = current[songId]
+                            existing != null && isManagedDownloadRule(songId, existing) && existing != uri
+                        }
+                    }
+                if (additions.isEmpty()) current else current + additions
+            }
+        return candidates.count { (songId, uri) ->
+            val rule = updated[songId]
+            rule != null && (rule == uri || runCatching { isAudioUri(context, rule.toUri()) }.getOrDefault(false))
+        }
     }
 
     fun supports(song: SongItem): Boolean =
@@ -501,6 +557,27 @@ internal object AndroidLocalUncensor {
         val seconds: Long?,
     )
 
+    // A missing automatic download binding behaves like an absent rule; manual overrides and exclusions still block.
+    private fun isManagedDownloadRule(
+        songId: String,
+        raw: String?,
+    ): Boolean {
+        if (raw == null) return false
+        val uri = raw.toUri()
+        if (uri.scheme != "file") return false
+        val name = File(uri.path.orEmpty()).name
+        return name.isNotBlank() && isManagedUncensorDownload(songId, name)
+    }
+
+    internal fun hasBlockingOverride(
+        songId: String,
+        overrides: Map<String, String?>,
+    ): Boolean {
+        if (songId !in overrides) return false
+        val raw = overrides[songId] ?: return true
+        return !isManagedDownloadRule(songId, raw)
+    }
+
     private fun matchFor(
         context: Context,
         song: SongItem,
@@ -508,10 +585,11 @@ internal object AndroidLocalUncensor {
     ): Match? {
         if (song.id in overrides) {
             val raw = overrides[song.id] ?: return null
+            val managed = isManagedDownloadRule(song.id, raw)
             val uri = raw.toUri()
-            val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment ?: return null
-            if (!isAudioUri(context, uri, name)) return null
-            return Match(uri, name, null)
+            val name = queryDocumentMeta(context, uri).name ?: uri.lastPathSegment
+            if (name != null && isAudioUri(context, uri, name)) return Match(uri, name, null)
+            if (!managed) return null
         }
         val local = _library.value
         if (!listed(song)) return null
@@ -540,7 +618,7 @@ internal object AndroidLocalUncensor {
         val overrides = rules()
         if (runCatching { matchFor(context, song, overrides) != null }.getOrDefault(false)) return true
         return allowStream && Settings.shared.localUncensorAutoStream &&
-            song.id !in overrides && listed(song)
+            !hasBlockingOverride(song.id, overrides) && listed(song)
     }
 
     fun shouldAttemptReplacement(
@@ -671,7 +749,7 @@ internal object AndroidLocalUncensor {
             val hasMatch = runCatching { matchFor(context, song, overrides) != null }.getOrDefault(false)
             if (hasMatch) {
                 matchedSongs++
-            } else if (song.id !in overrides) {
+            } else if (!hasBlockingOverride(song.id, overrides)) {
                 missing += song
             }
         }
@@ -696,21 +774,34 @@ internal object AndroidLocalUncensor {
             Timber.tag("AndroidLocalUncensor").d("Using local replacement for %s: %s", song.id, match.name)
             return localResource(context, song, match)
         }
-        if (!allowStream || !Settings.shared.localUncensorAutoStream || song.id in overrides || !listed(song)) {
+        val blocked = hasBlockingOverride(song.id, overrides)
+        if (!allowStream || !Settings.shared.localUncensorAutoStream || blocked || !listed(song)) {
             Timber.tag("AndroidLocalUncensor").d(
                 "No replacement candidate for %s listed=%s allowStream=%s autoStream=%s excluded=%s",
                 song.id,
                 listed(song),
                 allowStream,
                 Settings.shared.localUncensorAutoStream,
-                song.id in overrides,
+                blocked,
             )
             return null
         }
         val streamed = SoundCloudUncensor.streamResource(song)
-        // The session exclusion can change while the network resolution is in flight.
-        if (isExcludedForSession(song.id)) {
+        // Settings, rules, the session exclusion and local matches can change while resolution is in flight.
+        if (!Settings.shared.localUncensorEnabled || !supports(song) || isExcludedForSession(song.id)) {
             Timber.tag("AndroidLocalUncensor").d("Discarding SoundCloud replacement for %s: original chosen", song.id)
+            return null
+        }
+        val latestOverrides = rules()
+        val latestMatch =
+            try {
+                matchFor(context, song, latestOverrides)
+            } catch (_: Exception) {
+                null
+            }
+        if (latestMatch != null) return localResource(context, song, latestMatch)
+        if (hasBlockingOverride(song.id, latestOverrides) || !Settings.shared.localUncensorAutoStream || !listed(song)) {
+            Timber.tag("AndroidLocalUncensor").d("Discarding SoundCloud replacement for %s: settings changed", song.id)
             return null
         }
         Timber.tag("AndroidLocalUncensor").d("SoundCloud replacement for %s: %s", song.id, streamed != null)

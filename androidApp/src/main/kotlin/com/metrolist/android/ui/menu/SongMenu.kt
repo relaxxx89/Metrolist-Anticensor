@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.metrolist.android.LocalListenTogetherManager
@@ -23,6 +24,7 @@ import com.metrolist.android.LocalPlaylistAdder
 import com.metrolist.android.listentogether.AndroidListenTogetherManager
 import com.metrolist.android.playback.PlayerConnection
 import com.metrolist.android.uncensor.AndroidLocalUncensor
+import com.metrolist.android.utils.launchSafely
 import com.metrolist.android.utils.shareText
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.generated.resources.Res
@@ -55,6 +57,8 @@ import com.metrolist.shared.ui.menu.MediaMenuSheetContent
 import com.metrolist.shared.ui.menu.rememberDeleteUploadAction
 import com.metrolist.shared.ui.menu.songMediaMenuModel
 import com.metrolist.shared.utils.ShareUrls
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -95,9 +99,11 @@ fun SongMenu(
     val dislikedText = stringResource(Res.string.disliked_song)
     val removedDislikeText = stringResource(Res.string.removed_dislike)
     val context = LocalContext.current
+    val appContext = context.applicationContext
     val shareSongText = stringResource(Res.string.share_song)
     val database: MusicDatabase = koinInject()
     val playerConnection: PlayerConnection = koinInject()
+    val applicationScope: CoroutineScope = koinInject()
     val downloadAction = rememberMediaDownloadAction(song, onDismiss, onDownload)
     val speedDialToggle = rememberSpeedDialToggle(song)
     val addToPlaylist = LocalPlaylistAdder.current
@@ -111,25 +117,43 @@ fun SongMenu(
     var showDetails by remember(song.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val uncensorErrorText = stringResource(Res.string.uncensor_menu_error)
-    var pendingUncensorSong by remember { mutableStateOf<SongItem?>(null) }
+    var pendingUncensorSongId by rememberSaveable { mutableStateOf<String?>(null) }
     val uncensorPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            val target = pendingUncensorSong
-            pendingUncensorSong = null
-            if (uri != null && target != null) {
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                scope.launch {
-                    val ok =
-                        runCatching {
-                            withContext(Dispatchers.IO) { AndroidLocalUncensor.setRule(context, target.id, uri) }
-                        }.isSuccess
-                    if (ok) {
-                        AndroidLocalUncensor.requestRescan()
-                    } else {
-                        Toast.makeText(context, uncensorErrorText, Toast.LENGTH_SHORT).show()
+            val targetId = pendingUncensorSongId
+            pendingUncensorSongId = null
+            onDismiss()
+            if (uri == null) return@rememberLauncherForActivityResult
+            if (targetId == null) {
+                Toast.makeText(appContext, uncensorErrorText, Toast.LENGTH_SHORT).show()
+                return@rememberLauncherForActivityResult
+            }
+            val expectedRules = AndroidLocalUncensor.rules()
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            applicationScope.launch(Dispatchers.Main.immediate) {
+                val bound =
+                    try {
+                        withContext(Dispatchers.IO) {
+                            AndroidLocalUncensor.setRule(
+                                appContext,
+                                targetId,
+                                uri,
+                                expectedRules = expectedRules,
+                            )
+                        }
+                        true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
                     }
+                if (bound) {
+                    AndroidLocalUncensor.requestRescan()
+                    playerConnection.invalidatePreloadedNextForUncensorChange()
+                } else {
+                    Toast.makeText(appContext, uncensorErrorText, Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -138,8 +162,15 @@ fun SongMenu(
             emptyList()
         } else {
             rememberUncensorMenuActions(song, onDismiss) {
-                pendingUncensorSong = song
-                uncensorPicker.launch(arrayOf("audio/*"))
+                pendingUncensorSongId = song.id
+                uncensorPicker.launchSafely(
+                    context = context,
+                    input = arrayOf("audio/*"),
+                    onUnavailable = {
+                        pendingUncensorSongId = null
+                        onDismiss()
+                    },
+                )
             }
         }
     val menuSheetState = rememberModalSheetState(confirmValueChange = { it != SheetValue.Hidden || !downloadAction.isConfirming() })
