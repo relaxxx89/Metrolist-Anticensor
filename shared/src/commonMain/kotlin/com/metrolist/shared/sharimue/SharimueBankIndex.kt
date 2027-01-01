@@ -3,7 +3,7 @@ package com.metrolist.shared.sharimue
 
 internal object SharimueBankIndex {
     const val BANK_SIZE: Int = 22540698
-    const val BANK_SHA256: String = "39069b1bf43498a5cd4fe92d5d1516ad5c7a47c30e0e71ea4ee4765b6467960d"
+    const val BANK_SHA256: String = "c7ff98104e03a95fe9331ed485f4c59303cbea3795ff492a0bb552196f9f9cd4"
     val offsets: IntArray =
         intArrayOf(
             0,

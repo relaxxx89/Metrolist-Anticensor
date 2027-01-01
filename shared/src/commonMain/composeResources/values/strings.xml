@@ -6528,6 +6528,17 @@
     <string name="sharimue_level_5">TOTAL PIZDOS</string>
     <string name="sharimue_seed_random">Otherwise, each play gets a new mix.</string>
     <string name="sharimue_seed_per_track">Same mix for each replay</string>
+    <string name="sharimue_frequency_title">Sound frequency</string>
+    <string name="sharimue_frequency_description">Scales how often scheduled sounds and effects trigger. Normal keeps the level's pacing; pitch and sound selection stay the same.</string>
+    <string name="sharimue_frequency_sparse">Sparse</string>
+    <string name="sharimue_frequency_normal">Normal</string>
+    <string name="sharimue_frequency_frequent">Frequent</string>
+    <string name="sharimue_sound_groups_title">Sound groups</string>
+    <string name="sharimue_sirens_title">Sirens &amp; alerts</string>
+    <string name="sharimue_sirens_hint">Siren bursts, horns and signals</string>
+    <string name="sharimue_memes_voices_hits_title">Voices, memes &amp; hits</string>
+    <string name="sharimue_memes_voices_hits_hint">Voices, phrases, memes, packs and hits</string>
+    <string name="sharimue_reset_sound_controls">Reset sound controls</string>
     <!-- Android uncensor settings, history, diagnostics, virtual list, rules transfer and session A/B actions. -->
     <string name="uncensor_android_setup_title">Setup checklist</string>
     <string name="uncensor_android_setup_folder_ok">Music folder: %1$s</string>

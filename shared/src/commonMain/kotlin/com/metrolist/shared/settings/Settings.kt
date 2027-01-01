@@ -240,8 +240,11 @@ import com.metrolist.shared.constants.ScrobblingEnabledKey
 import com.metrolist.shared.constants.SeekDurationSecondsKey
 import com.metrolist.shared.constants.SentryEnabledKey
 import com.metrolist.shared.constants.SharimueEnabledKey
+import com.metrolist.shared.constants.SharimueFrequencyPercentKey
 import com.metrolist.shared.constants.SharimueLevelKey
+import com.metrolist.shared.constants.SharimueMemesVoicesHitsEnabledKey
 import com.metrolist.shared.constants.SharimueSeedModeKey
+import com.metrolist.shared.constants.SharimueSirensEnabledKey
 import com.metrolist.shared.constants.ShowBottomNavHomeKey
 import com.metrolist.shared.constants.ShowBottomNavLibraryKey
 import com.metrolist.shared.constants.ShowBottomNavSearchKey
@@ -307,6 +310,7 @@ import com.metrolist.shared.model.SortDirection
 import com.metrolist.shared.playback.SleepTimerDefaults
 import com.metrolist.shared.remoteapi.DEFAULT_REMOTE_API_PORT
 import com.metrolist.shared.sharimue.SharimueConfig
+import com.metrolist.shared.sharimue.SharimueDefaults
 import com.metrolist.shared.sharimue.SharimueLevel
 import com.metrolist.shared.sharimue.SharimueSeedMode
 import com.metrolist.shared.update.ReleaseVersion
@@ -537,12 +541,22 @@ class Settings(
     var sharimueEnabled by preference(SharimueEnabledKey, false)
     var sharimueLevel by preference(SharimueLevelKey, 2)
     var sharimueSeedMode by preference(SharimueSeedModeKey, 0)
+    var sharimueFrequencyPercent by preference(SharimueFrequencyPercentKey, SharimueDefaults.FREQUENCY_DEFAULT_PERCENT)
+    var sharimueSirensEnabled by preference(SharimueSirensEnabledKey, true)
+    var sharimueMemesVoicesHitsEnabled by preference(SharimueMemesVoicesHitsEnabledKey, true)
 
     val sharimueConfig: SharimueConfig by derivedStateOf {
         SharimueConfig(
             enabled = sharimueEnabled,
             level = SharimueLevel.entries[sharimueLevel.coerceIn(1, SharimueLevel.entries.size) - 1],
             seedMode = SharimueSeedMode.entries[sharimueSeedMode.coerceIn(0, SharimueSeedMode.entries.lastIndex)],
+            frequencyPercent =
+                sharimueFrequencyPercent.coerceIn(
+                    SharimueDefaults.FREQUENCY_MIN_PERCENT,
+                    SharimueDefaults.FREQUENCY_MAX_PERCENT,
+                ),
+            sirensEnabled = sharimueSirensEnabled,
+            memesVoicesHitsEnabled = sharimueMemesVoicesHitsEnabled,
         )
     }
 

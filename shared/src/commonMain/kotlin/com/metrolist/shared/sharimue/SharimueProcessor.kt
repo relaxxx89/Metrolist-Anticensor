@@ -16,6 +16,7 @@ import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -398,7 +399,12 @@ class SharimueProcessor {
         if (bank.samples !== status.samples) adoptBank(status)
         if (bank.samples.isEmpty()) return false
         val track = trackStart
-        if (runningTrack !== track || runningConfig != config) {
+        val running = runningConfig
+        val scheduleChanged =
+            running == null ||
+                running.level != config.level ||
+                running.seedMode != config.seedMode
+        if (runningTrack !== track || scheduleChanged) {
             val key = track.key
             seed =
                 if (config.seedMode == SharimueSeedMode.PER_TRACK && key != null) {
@@ -408,8 +414,15 @@ class SharimueProcessor {
                 }
             resetMusicalState(playIntro = runningTrack === track || track.playIntro)
             runningTrack = track
-            runningConfig = config
+        } else {
+            val previousFrequency = frequencyScale(running)
+            val currentFrequency = frequencyScale(config)
+            if (previousFrequency != currentFrequency) {
+                rescalePendingSchedules(framesProcessed, previousFrequency / currentFrequency)
+            }
         }
+        // Frequency and sound-group controls apply live without restarting the schedule or reseeding.
+        runningConfig = config
         return true
     }
 
@@ -604,6 +617,57 @@ class SharimueProcessor {
         }
     }
 
+    private fun frequencyScale(config: SharimueConfig = appliedConfig): Float =
+        config.frequencyPercent.coerceIn(
+            SharimueDefaults.FREQUENCY_MIN_PERCENT,
+            SharimueDefaults.FREQUENCY_MAX_PERCENT,
+        ) / 100f
+
+    private fun rescalePendingSchedules(
+        currentFrame: Long,
+        ratio: Float,
+    ) {
+        nextSceneAtFrame = rescalePendingFrame(nextSceneAtFrame, currentFrame, ratio)
+        nextPhraseAtFrame = rescalePendingFrame(nextPhraseAtFrame, currentFrame, ratio)
+        nextMemeAtFrame = rescalePendingFrame(nextMemeAtFrame, currentFrame, ratio)
+        nextPackAtFrame = rescalePendingFrame(nextPackAtFrame, currentFrame, ratio)
+    }
+
+    private fun rescalePendingFrame(
+        scheduledFrame: Long,
+        currentFrame: Long,
+        ratio: Float,
+    ): Long {
+        if (scheduledFrame == NEVER_FRAME || scheduledFrame <= currentFrame) return scheduledFrame
+        val remaining = ((scheduledFrame - currentFrame) * ratio).roundToLong().coerceAtLeast(1L)
+        return currentFrame + remaining
+    }
+
+    private fun scaledSeconds(
+        seconds: Float,
+        scale: Float,
+    ): Float = if (scale == 1f) seconds else seconds / scale
+
+    private fun scaledChance(
+        probability: Float,
+        scale: Float,
+    ): Boolean = rng.chance(if (scale == 1f) probability else (probability * scale).coerceIn(0f, 1f))
+
+    private fun categoryEnabled(category: SharimueSampleCategory): Boolean =
+        when (category) {
+            SharimueSampleCategory.SIREN,
+            SharimueSampleCategory.HORN,
+            SharimueSampleCategory.SIGNAL,
+            -> appliedConfig.sirensEnabled
+
+            SharimueSampleCategory.VOICE,
+            SharimueSampleCategory.PHRASE,
+            SharimueSampleCategory.HIT,
+            SharimueSampleCategory.MEME,
+            SharimueSampleCategory.PACK,
+            -> appliedConfig.memesVoicesHitsEnabled
+        }
+
     private fun resetMusicalState(playIntro: Boolean) {
         val profile = appliedConfig.level.profile
         activeProfile = profile
@@ -636,22 +700,23 @@ class SharimueProcessor {
         }
 
         schedulerStartFrame = gateFrames
-        nextSceneAtFrame = schedulerStartFrame + rangeFrames(profile.sceneIntervalSec)
+        val frequency = frequencyScale()
+        nextSceneAtFrame = schedulerStartFrame + rangeFrames(profile.sceneIntervalSec, frequency)
         nextPhraseAtFrame =
             if (profile.phraseEverySec > 0f) {
-                schedulerStartFrame + secondsFrames(profile.phraseEverySec * rngRange(0.8f, 1.2f))
+                schedulerStartFrame + secondsFrames(scaledSeconds(profile.phraseEverySec * rngRange(0.8f, 1.2f), frequency))
             } else {
                 NEVER_FRAME
             }
         nextMemeAtFrame =
             if (profile.memeEverySec.endInclusive > 0f) {
-                schedulerStartFrame + rangeFrames(profile.memeEverySec)
+                schedulerStartFrame + rangeFrames(profile.memeEverySec, frequency)
             } else {
                 NEVER_FRAME
             }
         nextPackAtFrame =
             if (profile.packPerMin > 0f) {
-                schedulerStartFrame + secondsFrames(60f / profile.packPerMin * rngRange(0.7f, 1.3f))
+                schedulerStartFrame + secondsFrames(scaledSeconds(60f / profile.packPerMin * rngRange(0.7f, 1.3f), frequency))
             } else {
                 NEVER_FRAME
             }
@@ -675,8 +740,10 @@ class SharimueProcessor {
         if (nextMemeAtFrame != NEVER_FRAME && frame >= nextMemeAtFrame) {
             val interval = activeProfile.memeEverySec
             val periodic = interval.endInclusive > 0f
-            if (!periodic || rng.chance(activeProfile.memeProb)) launchMeme(frame, activeProfile)
-            nextMemeAtFrame = if (periodic) frame + rangeFrames(interval) else NEVER_FRAME
+            if (categoryEnabled(SharimueSampleCategory.MEME) && (!periodic || rng.chance(activeProfile.memeProb))) {
+                launchMeme(frame, activeProfile)
+            }
+            nextMemeAtFrame = if (periodic) frame + rangeFrames(interval, frequencyScale()) else NEVER_FRAME
         }
 
         if (ringL.isNotEmpty()) {
@@ -890,7 +957,13 @@ class SharimueProcessor {
 
     private fun secondsFrames(seconds: Float): Long = (seconds * sampleRate).roundToInt().toLong().coerceAtLeast(1L)
 
-    private fun rangeFrames(range: ClosedFloatingPointRange<Float>): Long = secondsFrames(rngRange(range.start, range.endInclusive))
+    private fun rangeFrames(
+        range: ClosedFloatingPointRange<Float>,
+        frequencyScale: Float = 1f,
+    ): Long {
+        val seconds = rngRange(range.start, range.endInclusive)
+        return secondsFrames(scaledSeconds(seconds, frequencyScale))
+    }
 
     private fun rngRange(
         min: Float,
@@ -901,26 +974,29 @@ class SharimueProcessor {
         frame: Long,
         profile: SharimueLevelProfile,
     ) {
+        val frequency = frequencyScale()
         if (pendingPhrase) {
             pendingPhrase = false
             launchSingle(SharimueSampleCategory.PHRASE, frame, foreground = true, ignoreCooldown = false)
-        } else if (profile.phraseEverySec > 0f && frame >= nextPhraseAtFrame) {
+        } else if (categoryEnabled(SharimueSampleCategory.PHRASE) && profile.phraseEverySec > 0f && frame >= nextPhraseAtFrame) {
             pendingPhrase = true
             startBassDrop(frame, currentBarFrames().coerceAtLeast(1L))
             lastFxFrame[FX_BASS_DROP] = frame
-            nextPhraseAtFrame = frame + secondsFrames(profile.phraseEverySec * rngRange(0.8f, 1.2f))
+            nextPhraseAtFrame =
+                frame + secondsFrames(scaledSeconds(profile.phraseEverySec * rngRange(0.8f, 1.2f), frequency))
         }
         if (frame >= nextSceneAtFrame) {
             launchScene(frame, profile)
-            nextSceneAtFrame = frame + rangeFrames(profile.sceneIntervalSec)
+            nextSceneAtFrame = frame + rangeFrames(profile.sceneIntervalSec, frequency)
         }
 
-        if (profile.packPerMin > 0f && frame >= nextPackAtFrame) {
+        if (categoryEnabled(SharimueSampleCategory.PACK) && profile.packPerMin > 0f && frame >= nextPackAtFrame) {
             val foreground = rng.chance(profile.packForegroundProb)
             launchPack(frame, foreground)
-            nextPackAtFrame = frame + secondsFrames(60f / profile.packPerMin * rngRange(0.7f, 1.3f))
+            nextPackAtFrame =
+                frame + secondsFrames(scaledSeconds(60f / profile.packPerMin * rngRange(0.7f, 1.3f), frequency))
         }
-        rollManipulations(frame, profile)
+        rollManipulations(frame, profile, frequency)
     }
 
     private fun launchScene(
@@ -928,14 +1004,16 @@ class SharimueProcessor {
         profile: SharimueLevelProfile,
     ) {
         // Memes are an additional lane, not a replacement for up to 90% of the regular scenes.
-        if (profile.memeEverySec.endInclusive == 0f && rng.chance(profile.memeProb)) {
+        val sirensEnabled = appliedConfig.sirensEnabled
+        val otherSoundsEnabled = appliedConfig.memesVoicesHitsEnabled
+        if (otherSoundsEnabled && profile.memeEverySec.endInclusive == 0f && rng.chance(profile.memeProb)) {
             nextMemeAtFrame = frame + beatsToFrames(2f)
         }
-        val sirenWeight = profile.sirenProb
-        val hornWeight = profile.hornProb
-        val signalWeight = profile.signalProb
-        val hitWeight = profile.hitProb
-        val voiceWeight = profile.voiceProb
+        val sirenWeight = if (sirensEnabled) profile.sirenProb else 0f
+        val hornWeight = if (sirensEnabled) profile.hornProb else 0f
+        val signalWeight = if (sirensEnabled) profile.signalProb else 0f
+        val hitWeight = if (otherSoundsEnabled) profile.hitProb else 0f
+        val voiceWeight = if (otherSoundsEnabled) profile.voiceProb else 0f
         val total = sirenWeight + hornWeight + signalWeight + hitWeight + voiceWeight
         if (total <= 0f) return
         var pick = rng.nextFloat() * total
@@ -967,6 +1045,7 @@ class SharimueProcessor {
         foreground: Boolean,
         ignoreCooldown: Boolean,
     ): Boolean {
+        if (!categoryEnabled(category)) return false
         if (!ignoreCooldown && !categoryCooldownPassed(category, frame)) return false
         val sample = pickSample(category, frame) ?: return false
         val activated = activateVoice(sample, overlayGain(sample, category, foreground), rateFor(sample, 1f), false, foreground)
@@ -978,6 +1057,7 @@ class SharimueProcessor {
         frame: Long,
         profile: SharimueLevelProfile,
     ): Boolean {
+        if (!categoryEnabled(SharimueSampleCategory.VOICE)) return false
         if (!categoryCooldownPassed(SharimueSampleCategory.VOICE, frame)) return false
         val count = if (rng.chance(profile.voiceOverlapProb)) 2 else 1
         var launched = false
@@ -996,6 +1076,7 @@ class SharimueProcessor {
         frame: Long,
         profile: SharimueLevelProfile,
     ): Boolean {
+        if (!categoryEnabled(SharimueSampleCategory.SIREN)) return false
         if (!categoryCooldownPassed(SharimueSampleCategory.SIREN, frame)) return false
         val total =
             when {
@@ -1031,6 +1112,7 @@ class SharimueProcessor {
         frame: Long,
         profile: SharimueLevelProfile,
     ) {
+        if (!categoryEnabled(SharimueSampleCategory.MEME)) return
         if (!categoryCooldownPassed(SharimueSampleCategory.MEME, frame)) return
         val foreground = rng.chance(profile.memeForegroundProb)
         if (launchVoiceMixReplacement(frame, profile, SharimueSampleCategory.MEME, foreground)) {
@@ -1049,6 +1131,7 @@ class SharimueProcessor {
         frame: Long,
         foreground: Boolean,
     ) {
+        if (!categoryEnabled(SharimueSampleCategory.PACK)) return
         if (!categoryCooldownPassed(SharimueSampleCategory.PACK, frame)) return
         val profile = activeProfile
         if (launchVoiceMixReplacement(frame, profile, SharimueSampleCategory.PACK, foreground)) {
@@ -1070,6 +1153,7 @@ class SharimueProcessor {
         slotCategory: SharimueSampleCategory,
         foreground: Boolean,
     ): Boolean {
+        if (!categoryEnabled(slotCategory) || !categoryEnabled(SharimueSampleCategory.VOICE)) return false
         if (!voiceMixNeedsVoice(profile)) return false
         if (voiceMixReplacementCount() >= MAX_VOICE_MIX_REPLACEMENTS) return false
         val sample = pickSample(SharimueSampleCategory.VOICE, frame) ?: return false
@@ -1201,6 +1285,7 @@ class SharimueProcessor {
         slotCategory: SharimueSampleCategory = sample.def.category,
     ): Boolean {
         if (rate <= 0f || sample.samples.isEmpty()) return false
+        if (!categoryEnabled(slotCategory)) return false
         var slot: Voice? = null
         for (voice in voices) {
             if (!voice.active) {
@@ -1272,7 +1357,7 @@ class SharimueProcessor {
             val due = delayedDue[index]
             if (due >= 0L && frame >= due) {
                 val sample = delayedSamples[index]
-                if (sample != null) {
+                if (sample != null && categoryEnabled(sample.def.category)) {
                     activateVoice(
                         sample,
                         delayedGain[index],
@@ -1395,36 +1480,41 @@ class SharimueProcessor {
     private fun rollManipulations(
         frame: Long,
         profile: SharimueLevelProfile,
+        frequency: Float,
     ) {
         val barFrames = currentBarFrames().coerceAtLeast(1L)
         val maxStarts = if (profile.allowStackedFx) 2 else 1
         var started = 0
-        if (started < maxStarts && fxCooldownPassed(FX_BASS_DROP, frame, barFrames) && rng.chance(profile.bassDropProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_BASS_DROP, frame, barFrames) && scaledChance(profile.bassDropProb, frequency)) {
             startBassDrop(frame, beatsToFrames(2f + rng.nextInt(3).toFloat()))
             lastFxFrame[FX_BASS_DROP] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_TELEPHONE, frame, barFrames) && rng.chance(profile.telephoneProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_TELEPHONE, frame, barFrames) && scaledChance(profile.telephoneProb, frequency)) {
             startTelephone(frame, beatsToFrames(2f + rng.nextInt(3).toFloat()))
             lastFxFrame[FX_TELEPHONE] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_LP_DARKEN, frame, barFrames) && rng.chance(profile.lpDarkenProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_LP_DARKEN, frame, barFrames) && scaledChance(profile.lpDarkenProb, frequency)) {
             startLpDarken(frame, beatsToFrames(8f))
             lastFxFrame[FX_LP_DARKEN] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_BITCRUSH, frame, barFrames) && rng.chance(profile.bitcrushProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_BITCRUSH, frame, barFrames) && scaledChance(profile.bitcrushProb, frequency)) {
             startBitcrush(frame, beatsToFrames(2f + rng.nextInt(2).toFloat()))
             lastFxFrame[FX_BITCRUSH] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_RINGMOD, frame, barFrames) && rng.chance(profile.ringmodProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_RINGMOD, frame, barFrames) && scaledChance(profile.ringmodProb, frequency)) {
             startRingmod(frame, beatsToFrames(4f))
             lastFxFrame[FX_RINGMOD] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_WHISPER_BLAST, frame, barFrames) && rng.chance(profile.whisperBlastProb)) {
+        if (
+            started < maxStarts &&
+            fxCooldownPassed(FX_WHISPER_BLAST, frame, barFrames) &&
+            scaledChance(profile.whisperBlastProb, frequency)
+        ) {
             if (rng.chance(0.5f)) {
                 startWhisper(frame, beatsToFrames(8f))
             } else {
@@ -1433,24 +1523,28 @@ class SharimueProcessor {
             lastFxFrame[FX_WHISPER_BLAST] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_FAKE_ENDING, frame, barFrames) && rng.chance(profile.fakeEndingProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_FAKE_ENDING, frame, barFrames) && scaledChance(profile.fakeEndingProb, frequency)) {
             startFakeEnding(frame, secondsFrames(rngRange(2f, 3.5f)))
             lastFxFrame[FX_FAKE_ENDING] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_CHANNEL_TRICK, frame, barFrames) && rng.chance(profile.channelTrickProb)) {
+        if (
+            started < maxStarts &&
+            fxCooldownPassed(FX_CHANNEL_TRICK, frame, barFrames) &&
+            scaledChance(profile.channelTrickProb, frequency)
+        ) {
             startChannelTrick(frame, beatsToFrames(2f))
             lastFxFrame[FX_CHANNEL_TRICK] = frame
             started++
         }
-        if (started < maxStarts && fxCooldownPassed(FX_SILENCE_CUT, frame, barFrames) && rng.chance(profile.silenceCutProb)) {
+        if (started < maxStarts && fxCooldownPassed(FX_SILENCE_CUT, frame, barFrames) && scaledChance(profile.silenceCutProb, frequency)) {
             startSilenceCut(frame, secondsFrames(rngRange(0.6f, 1.5f)))
             lastFxFrame[FX_SILENCE_CUT] = frame
             started++
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_STUTTER, frame, barFrames) && rng.chance(profile.stutterProb)
+            fxCooldownPassed(FX_STUTTER, frame, barFrames) && scaledChance(profile.stutterProb, frequency)
         ) {
             if (startBeatStutter(frame)) {
                 lastFxFrame[FX_STUTTER] = frame
@@ -1459,7 +1553,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_FREEZE, frame, barFrames) && rng.chance(profile.freezeProb)
+            fxCooldownPassed(FX_FREEZE, frame, barFrames) && scaledChance(profile.freezeProb, frequency)
         ) {
             if (startFreezeDrone(frame)) {
                 lastFxFrame[FX_FREEZE] = frame
@@ -1468,7 +1562,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_WORD_LOOP, frame, barFrames) && rng.chance(profile.wordLoopProb)
+            fxCooldownPassed(FX_WORD_LOOP, frame, barFrames) && scaledChance(profile.wordLoopProb, frequency)
         ) {
             if (startWordLoop(frame)) {
                 lastFxFrame[FX_WORD_LOOP] = frame
@@ -1477,7 +1571,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_GLITCH, frame, barFrames) && rng.chance(profile.glitchProb)
+            fxCooldownPassed(FX_GLITCH, frame, barFrames) && scaledChance(profile.glitchProb, frequency)
         ) {
             if (startMicroGlitch(frame)) {
                 lastFxFrame[FX_GLITCH] = frame
@@ -1486,7 +1580,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_VARISPEED, frame, barFrames) && rng.chance(profile.varispeedBurstProb)
+            fxCooldownPassed(FX_VARISPEED, frame, barFrames) && scaledChance(profile.varispeedBurstProb, frequency)
         ) {
             if (startVarispeedBurst(frame)) {
                 lastFxFrame[FX_VARISPEED] = frame
@@ -1495,7 +1589,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_REVERSE, frame, barFrames) && rng.chance(profile.reverseSnippetProb)
+            fxCooldownPassed(FX_REVERSE, frame, barFrames) && scaledChance(profile.reverseSnippetProb, frequency)
         ) {
             if (startReverseSnippet(frame)) {
                 lastFxFrame[FX_REVERSE] = frame
@@ -1504,7 +1598,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_JUMP_BACK, frame, barFrames) && rng.chance(profile.jumpBackProb)
+            fxCooldownPassed(FX_JUMP_BACK, frame, barFrames) && scaledChance(profile.jumpBackProb, frequency)
         ) {
             if (startJumpBack(frame)) {
                 lastFxFrame[FX_JUMP_BACK] = frame
@@ -1513,7 +1607,7 @@ class SharimueProcessor {
         }
         if (
             started < maxStarts && !replayActiveAt(frame) &&
-            fxCooldownPassed(FX_SLICE_SHUFFLE, frame, barFrames) && rng.chance(profile.sliceShuffleProb)
+            fxCooldownPassed(FX_SLICE_SHUFFLE, frame, barFrames) && scaledChance(profile.sliceShuffleProb, frequency)
         ) {
             if (startSliceShuffle(frame)) {
                 lastFxFrame[FX_SLICE_SHUFFLE] = frame
